@@ -9,19 +9,27 @@ public class BuildingPlacer : MonoBehaviour
 
     private GameObject preview;
 
+    // Клетка, над которой сейчас находится preview
+    private Vector2Int currentCell;
+
+
     public void SelectBuilding()
     {
+        // Если уже есть preview — удаляем его
         if (preview != null)
             Destroy(preview);
 
+        // Проверяем, назначен ли prefab
         if (buildingPrefab == null)
         {
             Debug.LogError("Не назначен Building Prefab.");
             return;
         }
 
+        // Создаём preview
         preview = Instantiate(buildingPrefab);
     }
+
 
     private void Update()
     {
@@ -32,24 +40,42 @@ public class BuildingPlacer : MonoBehaviour
 
         if (Physics.Raycast(ray, out RaycastHit hit))
         {
-            // Определяем, в какую клетку попала мышь
-            Vector2Int cell = gridManager.WorldToCell(hit.point);
+            // Определяем клетку под мышью
+            currentCell = gridManager.WorldToCell(hit.point);
 
-            // Получаем центр этой клетки
-            Vector3 cellPosition = gridManager.CellToWorld(cell);
+            // Получаем центр клетки
+            Vector3 cellPosition =
+                gridManager.CellToWorld(currentCell);
 
-            // Перемещаем preview
+            // Перемещаем preview в центр клетки
             preview.transform.position =
                 cellPosition + Vector3.up * buildingOffsetY;
         }
 
-        // ЛКМ — поставить здание
+
+        // ЛКМ — построить
         if (Input.GetMouseButtonDown(0))
         {
-            preview = null;
+            // Проверяем, свободна ли клетка
+            if (gridManager.IsCellFree(currentCell))
+            {
+                // Помечаем клетку как занятую зданием
+                gridManager.SetCellType(
+                    currentCell,
+                    CellType.Building
+                );
+
+                // Preview превращается в настоящее здание
+                preview = null;
+            }
+            else
+            {
+                Debug.Log("Эта клетка уже занята!");
+            }
         }
 
-        // ПКМ — отмена
+
+        // ПКМ — отменить строительство
         if (Input.GetMouseButtonDown(1))
         {
             Destroy(preview);
