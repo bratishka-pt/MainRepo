@@ -90,6 +90,8 @@ namespace ColonyPrototype
         public int garrisonWorkers;
         public int garrisonWorkersPresent;
         public int garrisonReady;
+        public int garrisonOnBreak;
+        public int garrisonReturning;
         public int courierWorkers;
         public int constructionWorkers;
         public int farmCapacity;
@@ -132,6 +134,8 @@ namespace ColonyPrototype
         public ColonyBattleState battle = new ColonyBattleState();
 
         public int WorkPercent => satisfaction < 30 ? 50 : satisfaction < 60 ? 75 : 100;
+        public bool GarrisonOnAlert => !ended && (battle.active ||
+            (nextRaidTick > 0 && nextRaidTick - tick <= ColonySimulation.RaidWarningTicks));
 
         public bool HasResearch(ResearchKind research) => (researchMask & (1 << (int)research)) != 0;
     }
@@ -154,7 +158,7 @@ namespace ColonyPrototype
         private const int HarvestPerFarmer = 4;
         private const int RaidInterval = 8;
         private const int RaidCount = 3;
-        private const int RaidWarningTicks = 2;
+        internal const int RaidWarningTicks = 2;
         private const int RaidClosureTicks = 2;
         private const int Reserve = 3;
         private const int CounterattackSortie = 1;
@@ -258,6 +262,8 @@ namespace ColonyPrototype
                 return false;
 
             State.tick++;
+            if (State.GarrisonOnAlert)
+                logistics.RecallGarrisonRest();
             HarvestAndFeed();
             UpdatePopulation();
             if (State.population == 0)
@@ -510,9 +516,11 @@ namespace ColonyPrototype
             if (State.tick + 2 > RaidInterval * RaidCount)
                 return Reject("Отряд не успеет вернуться до окончания сценария.", out error);
 
+            if (!logistics.TrySendOnSortie(2))
+                return Reject("Дождитесь возвращения смены, чтобы оставить дежурных на блокпосту.");
+
             State.sortieKind = kind;
             State.sortieEndsAt = State.tick + 2;
-            logistics.SendOnSortie(2);
             ReassignWorkers();
             State.eventText = "Два бойца ушли с базы. До возвращения они не участвуют в обороне.";
             return Accept(out error);
@@ -820,6 +828,8 @@ namespace ColonyPrototype
             State.garrisonStock = 0;
             State.garrisonWorkersPresent = 0;
             State.garrisonReady = logistics.ReadyGarrison;
+            State.garrisonOnBreak = logistics.GarrisonOnBreak;
+            State.garrisonReturning = logistics.GarrisonReturning;
             int potentialHarvest = 0;
             int outpostRations = 0;
             int remainingRations = State.garrisonRationLimit;

@@ -71,6 +71,8 @@ namespace ColonyPrototype
             public bool HasRoute;
             public bool AtAssignment;
             public bool Rationed;
+            public bool ReturningFromRest;
+            public int LastGuardRestTick = -1;
             public Deployment Deployment;
             public int NextStep;
             public readonly List<int> Route = new List<int>();
@@ -141,7 +143,11 @@ namespace ColonyPrototype
             for (int index = 0; index < slots.Count; index++)
             {
                 var (job, site) = slots[index];
-                int match = available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site);
+                int match = job == ColonyJob.Garrison
+                    ? available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site && walker.AtAssignment)
+                    : -1;
+                if (match < 0)
+                    match = available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site);
                 if (match < 0)
                     continue;
 
@@ -172,6 +178,7 @@ namespace ColonyPrototype
                     walker.AtAssignment = false;
                     walker.Rationed = false;
                     CancelRest(walker);
+                    walker.ReturningFromRest = false;
                 }
 
                 walkers.Add(walker);
@@ -180,6 +187,11 @@ namespace ColonyPrototype
 
             foreach (Walker walker in available)
                 RecoverBag(walker);
+            foreach (Walker walker in walkers)
+            {
+                if (IsGuardOnBreak(walker) && WorkersAt(walker.JobSite, ColonyJob.Garrison) < DutyMinimum(walker.JobSite))
+                    EndRest(walker);
+            }
 
             if (state.courierWorkers == 0)
                 state.logistics.courierStatus = "Для доставки нужна ферма или блокпост и свободный колонист.";
@@ -245,6 +257,8 @@ namespace ColonyPrototype
                     bool wasAtAssignment = walker.AtAssignment;
                     changed |= Move(walker, WorkDestination(walker), seconds, out walker.AtAssignment, walker.JobSite);
                     changed |= wasAtAssignment != walker.AtAssignment;
+                    if (walker.AtAssignment)
+                        walker.ReturningFromRest = false;
                 }
             }
 
@@ -252,6 +266,17 @@ namespace ColonyPrototype
         }
 
         internal int RestingColonists => CountWalkers(walker => walker.Person.resting);
+        internal int GarrisonOnBreak => CountWalkers(IsGuardOnBreak);
+        internal int GarrisonReturning => CountWalkers(walker => walker.ReturningFromRest);
+
+        internal void RecallGarrisonRest()
+        {
+            foreach (Walker walker in walkers)
+            {
+                if (IsGuardOnBreak(walker))
+                    EndRest(walker);
+            }
+        }
 
         internal int TakeCompletedRestVisits()
         {
@@ -273,6 +298,17 @@ namespace ColonyPrototype
                     continue;
 
                 int seats = ColonySimulation.RestPlacesPerModule - CountWalkers(walker => walker.RestSite == room);
+                while (!state.GarrisonOnAlert && seats > 0)
+                {
+                    Walker guard = FindGuardForRest(room, survey);
+                    if (guard == null)
+                        break;
+
+                    BeginRest(guard, room);
+                    guard.LastGuardRestTick = state.tick;
+                    seats--;
+                }
+
                 for (int pass = 0; pass < 2 && seats > 0; pass++)
                 {
                     for (int offset = 0; offset < walkers.Count && seats > 0; offset++)
@@ -285,13 +321,39 @@ namespace ColonyPrototype
                             !CanTakeBreak(walker, room, survey, idle))
                             continue;
 
-                        walker.RestSite = room;
-                        walker.RestTime = RestDuration;
-                        walker.AtAssignment = false;
+                        BeginRest(walker, room);
                         seats--;
                     }
                 }
             }
+        }
+
+        private Walker FindGuardForRest(ColonyBuilding room, Walker survey)
+        {
+            Walker next = null;
+            foreach (Walker walker in walkers)
+            {
+                if (walker.Person.job != ColonyJob.Garrison || !walker.AtAssignment || walker.RestSite != null ||
+                    (next != null && walker.LastGuardRestTick >= next.LastGuardRestTick))
+                    continue;
+
+                ColonyBuilding post = walker.JobSite;
+                if (WorkersAt(post, ColonyJob.Garrison) > DutyMinimum(post) && CanTakeBreak(walker, room, survey, false))
+                    next = walker;
+            }
+            return next;
+        }
+
+        private static bool IsGuardOnBreak(Walker walker) =>
+            walker.Person.job == ColonyJob.Garrison && walker.RestSite != null;
+
+        private static int DutyMinimum(ColonyBuilding post) => Math.Max(1, (post.assignedWorkers + 1) / 2);
+
+        private static void BeginRest(Walker walker, ColonyBuilding room)
+        {
+            walker.RestSite = room;
+            walker.RestTime = RestDuration;
+            walker.AtAssignment = false;
         }
 
         private bool CanTakeBreak(Walker walker, ColonyBuilding room, Walker survey, bool idle)
@@ -322,7 +384,7 @@ namespace ColonyPrototype
             int goal = Index(room);
             if (!PrepareRoute(walker, goal, room))
             {
-                CancelRest(walker);
+                EndRest(walker);
                 return true;
             }
 
@@ -346,8 +408,14 @@ namespace ColonyPrototype
                 return moved;
 
             completedRestVisits++;
-            CancelRest(walker);
+            EndRest(walker);
             return true;
+        }
+
+        private static void EndRest(Walker walker)
+        {
+            walker.ReturningFromRest = IsGuardOnBreak(walker);
+            CancelRest(walker);
         }
 
         private static void CancelRest(Walker walker)
@@ -411,18 +479,38 @@ namespace ColonyPrototype
             return used;
         }
 
-        internal void SendOnSortie(int count)
+        internal bool TrySendOnSortie(int count)
         {
+            var crew = new List<Walker>(count);
             foreach (Walker walker in walkers)
             {
-                if (count == 0)
-                    return;
-                if (IsReadyGarrison(walker))
+                if (!IsReadyGarrison(walker))
+                    continue;
+
+                ColonyBuilding post = walker.JobSite;
+                bool shiftAway = walkers.Exists(guard => guard.JobSite == post &&
+                    (IsGuardOnBreak(guard) || guard.ReturningFromRest));
+                if (shiftAway)
                 {
-                    Detach(walker, Deployment.Sortie);
-                    count--;
+                    int leaving = 1;
+                    foreach (Walker chosen in crew)
+                    {
+                        if (chosen.JobSite == post)
+                            leaving++;
+                    }
+                    if (WorkersAt(post, ColonyJob.Garrison) - leaving < DutyMinimum(post))
+                        continue;
+                }
+
+                crew.Add(walker);
+                if (crew.Count == count)
+                {
+                    foreach (Walker chosen in crew)
+                        Detach(chosen, Deployment.Sortie);
+                    return true;
                 }
             }
+            return false;
         }
 
         internal void ReturnFromSortie()
@@ -500,6 +588,7 @@ namespace ColonyPrototype
             walker.Deployment = deployment;
             walker.Person.detached = true;
             walker.AtAssignment = false;
+            walker.ReturningFromRest = false;
         }
 
         private static void ReturnToPost(Walker walker)

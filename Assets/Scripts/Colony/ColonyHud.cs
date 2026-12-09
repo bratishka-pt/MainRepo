@@ -340,6 +340,15 @@ namespace ColonyPrototype
             GUILayout.Label("Гарнизон", heading);
             GUILayout.Label($"Позиция · {SectorName(state.protectedSector)}", body);
             GUILayout.Label($"На постах {state.garrisonWorkersPresent}/{state.garrisonWorkers} · готовы к бою {state.garrisonReady}", body);
+            if (!state.ended && !state.battle.active && state.restCapacity > 0 && state.garrisonWorkers > 0)
+            {
+                if (state.GarrisonOnAlert)
+                    GUILayout.Label(state.garrisonReturning > 0
+                        ? $"Тревога · возвращаются {state.garrisonReturning}"
+                        : "Тревога · смены остаются на постах", alert);
+                else
+                    GUILayout.Label($"На перерыве {state.garrisonOnBreak} · возвращаются {state.garrisonReturning}", quiet);
+            }
             if (state.garrisonWorkersPresent > 0 && state.garrisonRationLimit > 0)
                 GUILayout.Label($"Запас по норме · {state.garrisonReserveTicks} полн. такт.", body);
             GUILayout.Label(state.garrisonStatus, state.garrisonShortage > 0 ? alert : quiet);
