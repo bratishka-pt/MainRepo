@@ -1,0 +1,379 @@
+using System;
+using System.Net.Sockets;
+using UnityEngine;
+
+namespace ColonyPrototype
+{
+    public sealed class ColonyRuntime : MonoBehaviour
+    {
+        private const float TickDuration = 15f;
+        private const float MovementStep = 0.125f;
+        private const float PauseReservation = 30f;
+        private const int ProtocolVersion = 2;
+
+        [SerializeField] private Camera mapCamera;
+        [SerializeField] private Terrain terrain;
+        [SerializeField] private GridManager grid;
+        [SerializeField] private GameObject legacyInterface;
+        [SerializeField] private Material buildingMaterial;
+
+        private enum Mode { Menu, Solo, Host, Guest }
+        private enum MessageKind { Unknown, Order, Snapshot, Rejection }
+
+        [Serializable]
+        private sealed class SessionMessage
+        {
+            public int version;
+            public MessageKind kind;
+            public ColonyCommand command;
+            public ColonyState state;
+            public string error;
+            public float resumeLockSeconds;
+        }
+
+        private readonly ColonyHud hud = new ColonyHud();
+        private ColonyMapView map;
+        private CameraMovement cameraMovement;
+        private ColonySimulation simulation;
+        private ColonyLanSession lan;
+        private Mode mode;
+        private float timeToTick;
+        private float timeSinceMovementStep;
+        private float guestMayResumeAt;
+        private long peerId;
+        private bool cameraWasEnabled;
+        private bool ranInBackground;
+
+        public ColonyState State { get; private set; }
+        public ColonyRole Role { get; private set; } = ColonyRole.Solo;
+        public string Status { get; private set; } = "";
+        public bool IsInGame => mode != Mode.Menu;
+        public bool IsConnected => lan != null && lan.IsConnected;
+        public bool IsPlacing { get; private set; }
+        public BuildingKind SelectedBuilding { get; private set; }
+        public float ResumeLockedSeconds => mode == Mode.Guest && State != null && State.paused
+            ? Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup) : 0;
+
+        private void Awake()
+        {
+            legacyInterface.SetActive(false);
+            cameraMovement = mapCamera.GetComponent<CameraMovement>();
+            cameraWasEnabled = cameraMovement.enabled;
+            cameraMovement.enabled = false;
+            cameraMovement.IsPointerOverInterface = hud.IsOverPanel;
+            mapCamera.transform.SetPositionAndRotation(new Vector3(48, 23, 35), Quaternion.Euler(53, 0, 0));
+            ranInBackground = Application.runInBackground;
+            Application.runInBackground = true;
+            map = new ColonyMapView(grid, terrain, buildingMaterial, transform);
+        }
+
+        public void StartSolo()
+        {
+            Begin(Mode.Solo, ColonyRole.Solo);
+            CreateSimulation();
+        }
+
+        public void StartHost(int port)
+        {
+            Begin(Mode.Host, ColonyRole.Civilian);
+            try
+            {
+                lan = ColonyLanSession.Host(port);
+                CreateSimulation();
+                Status = $"Ожидаем военного игрока на порту {port}.";
+            }
+            catch (Exception error) when (error is SocketException || error is ArgumentException ||
+                                          error is InvalidOperationException)
+            {
+                Leave();
+                Status = "Не удалось открыть сессию. " + error.Message;
+            }
+        }
+
+        public void Join(string address, int port)
+        {
+            Begin(Mode.Guest, ColonyRole.Military);
+            try
+            {
+                lan = ColonyLanSession.Join(address, port);
+                Status = "Подключаемся к хосту.";
+            }
+            catch (Exception error) when (error is SocketException || error is ArgumentException ||
+                                          error is InvalidOperationException)
+            {
+                Leave();
+                Status = "Не удалось подключиться. " + error.Message;
+            }
+        }
+
+        public void Leave()
+        {
+            lan?.Dispose();
+            lan = null;
+            simulation = null;
+            State = null;
+            peerId = 0;
+            guestMayResumeAt = 0;
+            mode = Mode.Menu;
+            Status = "";
+            CancelPlacement();
+            map.Reset();
+            cameraMovement.enabled = false;
+        }
+
+        public void SelectBuilding(BuildingKind kind)
+        {
+            if (State == null || State.ended || Role == ColonyRole.Military)
+                return;
+
+            SelectedBuilding = kind;
+            IsPlacing = true;
+        }
+
+        public void CancelPlacement()
+        {
+            IsPlacing = false;
+            map?.HidePreview();
+        }
+
+        public void Send(ColonyCommand command)
+        {
+            if (State == null)
+                return;
+
+            // Send a desired pause state, so two simultaneous requests cannot cancel each other.
+            if (command.kind == CommandKind.TogglePause)
+                command.value = State.paused ? 0 : 1;
+
+            if (mode == Mode.Guest)
+            {
+                if (!IsConnected)
+                {
+                    Status = "Связь с хостом потеряна.";
+                    return;
+                }
+
+                SendMessage(new SessionMessage { kind = MessageKind.Order, command = command });
+                return;
+            }
+
+            if (!TryApply(Role, command, out string error))
+            {
+                Status = error;
+                return;
+            }
+
+            Status = mode == Mode.Host && !IsConnected ? "Ожидаем военного игрока." : "";
+            PresentState();
+        }
+
+        private void Begin(Mode nextMode, ColonyRole role)
+        {
+            Leave();
+            mode = nextMode;
+            Role = role;
+            timeToTick = TickDuration;
+            timeSinceMovementStep = 0f;
+            cameraMovement.enabled = cameraWasEnabled;
+        }
+
+        private void CreateSimulation()
+        {
+            simulation = new ColonySimulation();
+            State = simulation.State;
+            map.Render(State);
+        }
+
+        private bool TryApply(ColonyRole role, ColonyCommand command, out string error)
+        {
+            error = "";
+            if (command.kind != CommandKind.TogglePause)
+                return simulation.Apply(role, command, out error);
+
+            bool requestPause = command.value != 0;
+            if (State.paused == requestPause)
+                return true;
+
+            float now = Time.realtimeSinceStartup;
+            if (!requestPause && role == ColonyRole.Military && guestMayResumeAt > now)
+            {
+                error = $"Хост поставил паузу. Ожидайте ещё {Mathf.CeilToInt(guestMayResumeAt - now)} с.";
+                return false;
+            }
+
+            if (!simulation.Apply(role, command, out error))
+                return false;
+
+            // The host and the player who paused can resume immediately.
+            guestMayResumeAt = requestPause && role == ColonyRole.Civilian ? now + PauseReservation : 0;
+            return true;
+        }
+
+        private void PresentState()
+        {
+            map.Render(State);
+            if (mode == Mode.Host && IsConnected)
+                SendMessage(new SessionMessage
+                {
+                    kind = MessageKind.Snapshot,
+                    state = State,
+                    resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup)
+                });
+        }
+
+        private void SendMessage(SessionMessage message)
+        {
+            message.version = ProtocolVersion;
+            lan.Send(JsonUtility.ToJson(message));
+        }
+
+        private void Update()
+        {
+            PollSession();
+            if (State == null)
+                return;
+
+            if (mode == Mode.Solo && Input.GetKeyDown(KeyCode.Space) && !State.ended)
+                Send(new ColonyCommand { kind = CommandKind.TogglePause });
+
+            if (!State.paused && !State.ended && (mode == Mode.Solo || IsConnected))
+            {
+                float elapsed = Mathf.Min(Time.unscaledDeltaTime, MovementStep * 4f);
+                if (simulation != null)
+                    AdvanceSimulation(elapsed);
+
+                if (!State.ended)
+                    map.AnimatePeople(elapsed);
+            }
+
+            UpdatePlacement();
+        }
+
+        private void AdvanceSimulation(float elapsed)
+        {
+            timeSinceMovementStep += elapsed;
+            bool changed = false;
+            while (timeSinceMovementStep >= MovementStep)
+            {
+                timeSinceMovementStep -= MovementStep;
+                changed |= simulation.AdvanceLogistics(MovementStep);
+
+                timeToTick -= MovementStep;
+                if (timeToTick <= 0f)
+                {
+                    timeToTick += TickDuration;
+                    changed |= simulation.Advance();
+                    if (State.ended)
+                        break;
+                }
+            }
+
+            if (changed)
+                PresentState();
+        }
+
+        private void PollSession()
+        {
+            if (lan == null)
+                return;
+
+            while (lan.TryGetStatus(out string message))
+                Status = message;
+
+            if (mode == Mode.Host && IsConnected && peerId != lan.ConnectionId)
+            {
+                peerId = lan.ConnectionId;
+                PresentState();
+            }
+
+            // A burst of packets never takes ownership of an entire rendering frame.
+            for (int count = 0; count < 32 && lan.TryRead(out string payload); count++)
+                Receive(payload);
+        }
+
+        private void Receive(string payload)
+        {
+            SessionMessage message;
+            try
+            {
+                message = JsonUtility.FromJson<SessionMessage>(payload);
+            }
+            catch (ArgumentException)
+            {
+                Status = "Получено повреждённое сообщение.";
+                return;
+            }
+
+            if (message == null || message.version != ProtocolVersion)
+            {
+                if (mode == Mode.Host && IsConnected)
+                    SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = "Версии игры не совпадают." });
+                Status = "Версии игры не совпадают.";
+                return;
+            }
+
+            if (mode == Mode.Host && message.kind == MessageKind.Order && message.command != null)
+            {
+                // Every request arriving from the LAN peer is a military order.
+                if (TryApply(ColonyRole.Military, message.command, out string error))
+                    PresentState();
+                else if (IsConnected)
+                    SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = error });
+            }
+            else if (mode == Mode.Guest)
+            {
+                if (message.kind == MessageKind.Snapshot && message.state != null)
+                {
+                    State = message.state;
+                    guestMayResumeAt = Time.realtimeSinceStartup + message.resumeLockSeconds;
+                    Status = "";
+                    map.Render(State);
+                }
+                else if (message.kind == MessageKind.Rejection && !string.IsNullOrEmpty(message.error))
+                {
+                    Status = message.error;
+                }
+            }
+        }
+
+        private void UpdatePlacement()
+        {
+            if (!IsPlacing)
+                return;
+
+            if (State.ended || Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1))
+            {
+                CancelPlacement();
+                return;
+            }
+
+            Vector3 pointer = Input.mousePosition;
+            if (hud.IsOverPanel(pointer) ||
+                !map.TryPickCell(mapCamera.ScreenPointToRay(pointer), out Vector2Int cell))
+            {
+                map.HidePreview();
+                return;
+            }
+
+            map.ShowPreview(cell, SelectedBuilding);
+            if (Input.GetMouseButtonDown(0))
+                Send(new ColonyCommand { kind = CommandKind.Place, building = SelectedBuilding, x = cell.x, z = cell.y });
+        }
+
+        private void OnGUI() => hud.Draw(this);
+
+        private void OnDestroy()
+        {
+            lan?.Dispose();
+            map?.Dispose();
+            if (cameraMovement != null)
+            {
+                cameraMovement.IsPointerOverInterface = null;
+                cameraMovement.enabled = cameraWasEnabled;
+            }
+            if (legacyInterface != null)
+                legacyInterface.SetActive(true);
+            Application.runInBackground = ranInBackground;
+        }
+    }
+}

@@ -1256,6 +1256,7 @@ GameObject:
   m_Component:
   - component: {fileID: 1881790895}
   - component: {fileID: 1881790896}
+  - component: {fileID: 1881790897}
   m_Layer: 0
   m_Name: GameManager
   m_TagString: Untagged
@@ -1293,6 +1294,23 @@ MonoBehaviour:
   buildingPrefab: {fileID: 6472416556030644652, guid: 0644b01552d65174cae9edc151066c2e, type: 3}
   buildingOffsetY: 0.5
   gridManager: {fileID: 744928828}
+--- !u!114 &1881790897
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1881790894}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 362da41f57724a5c937f31513bb166cc, type: 3}
+  m_Name:
+  m_EditorClassIdentifier: Assembly-CSharp::ColonyPrototype.ColonyRuntime
+  mapCamera: {fileID: 330585545}
+  terrain: {fileID: 1647717040}
+  grid: {fileID: 744928828}
+  legacyInterface: {fileID: 1524656198}
+  buildingMaterial: {fileID: 2100000, guid: d7e1387c251d77e429c44eed44d92a96, type: 2}
 --- !u!1 &2072113571
 GameObject:
   m_ObjectHideFlags: 0

@@ -1,0 +1,397 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace ColonyPrototype
+{
+    internal sealed class ColonyMapView : IDisposable
+    {
+        private static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
+        private static readonly Vector2Int[] Sectors =
+        {
+            new Vector2Int(50, 63), new Vector2Int(60, 53), new Vector2Int(40, 53)
+        };
+        private static readonly Vector2Int Settlement = new Vector2Int(50, 53);
+        private static readonly Vector2Int Landing = new Vector2Int(ColonyLogistics.LandingX, ColonyLogistics.LandingZ);
+        private static readonly Color RaidColor = new Color(0.9f, 0.26f, 0.23f);
+        private static readonly Color GarrisonColor = new Color(0.87f, 0.73f, 0.32f);
+        private static readonly Color TrailColor = new Color(0.53f, 0.35f, 0.21f);
+        private static readonly Vector3 PersonSize = new Vector3(0.27f, 0.58f, 0.27f);
+
+        private readonly GridManager grid;
+        private readonly Terrain terrain;
+        private readonly TerrainCollider ground;
+        private readonly Material material;
+        private readonly Transform root;
+        private readonly Vector3 cellOrigin;
+        private readonly float cellSize;
+        private readonly Renderer[] markers = new Renderer[Sectors.Length];
+        private readonly Renderer[] squads = new Renderer[Sectors.Length];
+        private readonly MaterialPropertyBlock color = new MaterialPropertyBlock();
+        private readonly Dictionary<Vector2Int, GameObject> buildings = new Dictionary<Vector2Int, GameObject>();
+        private readonly Dictionary<Vector2Int, Renderer> trails = new Dictionary<Vector2Int, Renderer>();
+        private readonly Dictionary<int, PersonView> people = new Dictionary<int, PersonView>();
+        private readonly HashSet<Vector2Int> occupied = new HashSet<Vector2Int>();
+        private readonly HashSet<int> visiblePeople = new HashSet<int>();
+        private readonly List<Vector2Int> removed = new List<Vector2Int>();
+        private readonly List<int> removedPeople = new List<int>();
+        private readonly Renderer landingTile;
+        private readonly Renderer preview;
+
+        private sealed class PersonView
+        {
+            public readonly Renderer Body;
+            public readonly GameObject Cargo;
+            public Vector3 Target;
+            public ColonyJob Job;
+
+            public PersonView(Renderer body, GameObject cargo, Vector3 target, ColonyJob job)
+            {
+                Body = body;
+                Cargo = cargo;
+                Target = target;
+                Job = job;
+            }
+        }
+
+        internal ColonyMapView(GridManager grid, Terrain terrain, Material buildingMaterial, Transform parent)
+        {
+            this.grid = grid;
+            this.terrain = terrain;
+            ground = terrain.GetComponent<TerrainCollider>();
+            material = buildingMaterial;
+            cellOrigin = grid.CellToWorld(Vector2Int.zero);
+            cellSize = grid.CellToWorld(Vector2Int.right).x - cellOrigin.x;
+            root = new GameObject("Colony map").transform;
+            root.SetParent(parent, false);
+            preview = Box("Placement preview", root);
+
+            landingTile = Box("Landing tile and warehouse", root);
+            PlaceBox(landingTile, Ground(Landing), new Vector3(cellSize, 0.13f, cellSize));
+            Tint(landingTile, new Color(0.22f, 0.48f, 0.82f));
+            landingTile.gameObject.SetActive(false);
+
+            for (int i = 0; i < Sectors.Length; i++)
+            {
+                markers[i] = Box($"Sector {i + 1}", root);
+                markers[i].transform.position = Ground(Sectors[i]) + Vector3.up * 0.08f;
+                markers[i].transform.localScale = new Vector3(2.7f, 0.13f, 2.7f);
+                squads[i] = Box($"Garrison {i + 1}", root);
+            }
+
+            Reset();
+        }
+
+        internal bool TryPickCell(Ray ray, out Vector2Int cell)
+        {
+            cell = default;
+            if (!ground.Raycast(ray, out RaycastHit point, 500))
+                return false;
+
+            cell = grid.WorldToCell(point.point);
+            return grid.GetCellType(cell) != CellType.OutOfBounds;
+        }
+
+        internal void ShowPreview(Vector2Int cell, BuildingKind kind)
+        {
+            preview.gameObject.SetActive(true);
+            PlaceBox(preview, Ground(cell), MainShape(kind));
+            Tint(preview, grid.IsCellFree(cell) ? BuildingColor(kind) : RaidColor);
+        }
+
+        internal void HidePreview()
+        {
+            preview.gameObject.SetActive(false);
+        }
+
+        internal void Render(ColonyState state)
+        {
+            if (!landingTile.gameObject.activeSelf)
+            {
+                grid.SetCellType(Landing, CellType.Building);
+                landingTile.gameObject.SetActive(true);
+            }
+
+            occupied.Clear();
+            foreach (ColonyBuilding building in state.buildings)
+            {
+                var cell = new Vector2Int(building.x, building.z);
+                occupied.Add(cell);
+                if (buildings.ContainsKey(cell))
+                    continue;
+
+                buildings.Add(cell, CreateBuilding(building.kind, cell));
+                grid.SetCellType(cell, building.kind == BuildingKind.Road ? CellType.Road : CellType.Building);
+            }
+
+            removed.Clear();
+            foreach (Vector2Int cell in buildings.Keys)
+            {
+                if (!occupied.Contains(cell))
+                    removed.Add(cell);
+            }
+
+            foreach (Vector2Int cell in removed)
+            {
+                Object.Destroy(buildings[cell]);
+                buildings.Remove(cell);
+                grid.SetCellType(cell, CellType.Empty);
+            }
+
+            RenderTrails(state.logistics.trails);
+            RenderPeople(state.logistics.people);
+            RenderFront(state);
+        }
+
+        private void RenderTrails(List<ColonyTrail> trailState)
+        {
+            occupied.Clear();
+            foreach (ColonyTrail trail in trailState)
+            {
+                var cell = new Vector2Int(trail.x, trail.z);
+                if (!grid.IsCellFree(cell))
+                    continue;
+
+                occupied.Add(cell);
+                if (trails.ContainsKey(cell))
+                    continue;
+
+                Renderer tile = Box($"Trail {cell.x},{cell.y}", root);
+                PlaceBox(tile, Ground(cell), new Vector3(cellSize, 0.028f, cellSize));
+                Tint(tile, TrailColor);
+                trails.Add(cell, tile);
+            }
+
+            removed.Clear();
+            foreach (Vector2Int cell in trails.Keys)
+            {
+                if (!occupied.Contains(cell))
+                    removed.Add(cell);
+            }
+
+            foreach (Vector2Int cell in removed)
+            {
+                Object.Destroy(trails[cell].gameObject);
+                trails.Remove(cell);
+            }
+        }
+
+        private void RenderPeople(List<ColonyPerson> personState)
+        {
+            visiblePeople.Clear();
+            foreach (ColonyPerson person in personState)
+            {
+                visiblePeople.Add(person.id);
+                Vector3 target = PersonPosition(person);
+                if (!people.TryGetValue(person.id, out PersonView view))
+                {
+                    Renderer body = Box($"Colonist {person.id}", root);
+                    body.transform.localScale = PersonSize;
+                    body.transform.position = target;
+                    Tint(body, PersonColor(person.job));
+
+                    Renderer cargo = Box("Food cargo", body.transform);
+                    cargo.transform.localPosition = new Vector3(0.65f, 0.06f, 0);
+                    cargo.transform.localScale = new Vector3(0.8f, 0.52f, 0.85f);
+                    Tint(cargo, new Color(0.91f, 0.53f, 0.19f));
+                    view = new PersonView(body, cargo.gameObject, target, person.job);
+                    people.Add(person.id, view);
+                }
+
+                view.Target = target;
+                if (view.Job != person.job)
+                {
+                    view.Job = person.job;
+                    Tint(view.Body, PersonColor(person.job));
+                }
+
+                view.Cargo.SetActive(person.cargo > 0);
+            }
+
+            removedPeople.Clear();
+            foreach (int id in people.Keys)
+            {
+                if (!visiblePeople.Contains(id))
+                    removedPeople.Add(id);
+            }
+
+            foreach (int id in removedPeople)
+            {
+                Object.Destroy(people[id].Body.gameObject);
+                people.Remove(id);
+            }
+        }
+
+        private Vector3 PersonPosition(ColonyPerson person)
+        {
+            Vector3 position = cellOrigin + new Vector3(person.x * cellSize, 0, person.z * cellSize);
+            bool onLandingTile = Mathf.Abs(person.x - Landing.x) < 0.45f && Mathf.Abs(person.z - Landing.y) < 0.45f;
+            if (person.job != ColonyJob.Courier)
+            {
+                const int PositionsAroundTile = 8;
+                float angle = (person.id % PositionsAroundTile) * (2f * Mathf.PI / PositionsAroundTile);
+                float radius = (onLandingTile ? 0.36f : 0.25f) * cellSize;
+                position += new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * radius;
+            }
+
+            position.y = SurfaceHeight(position) + PersonSize.y * 0.5f;
+            if (onLandingTile)
+                position.y += landingTile.transform.localScale.y;
+            return position;
+        }
+
+        internal void AnimatePeople(float dt)
+        {
+            float blend = 1f - Mathf.Exp(-20f * dt);
+            foreach (PersonView view in people.Values)
+            {
+                Transform body = view.Body.transform;
+                body.position = Vector3.Lerp(body.position, view.Target, blend);
+            }
+        }
+
+        private void RenderFront(ColonyState state)
+        {
+            for (int i = 0; i < Sectors.Length; i++)
+            {
+                bool defended = state.protectedSector == i || state.protectedSector == Sectors.Length;
+                bool threatened = !state.ended && state.incomingSector == i;
+                markers[i].gameObject.SetActive(!state.ended);
+                Tint(markers[i], threatened ? RaidColor : new Color(0.43f, 0.55f, 0.62f));
+
+                int fortifications = state.fortifications[i];
+                Vector2Int cell = Vector2Int.RoundToInt(Vector2.Lerp(Sectors[i], Settlement, defended ? 0.25f : 0.55f));
+                float height = 0.65f + 0.12f * fortifications;
+                squads[i].gameObject.SetActive(!state.ended && state.garrisonWorkers > 0 && defended);
+                PlaceBox(squads[i], Ground(cell), new Vector3(1.3f, height, 0.9f));
+                Tint(squads[i], GarrisonColor);
+            }
+        }
+
+        internal void Reset()
+        {
+            foreach (KeyValuePair<Vector2Int, GameObject> building in buildings)
+            {
+                Object.Destroy(building.Value);
+                grid.SetCellType(building.Key, CellType.Empty);
+            }
+
+            buildings.Clear();
+            foreach (Renderer tile in trails.Values)
+                Object.Destroy(tile.gameObject);
+            trails.Clear();
+
+            foreach (PersonView person in people.Values)
+                Object.Destroy(person.Body.gameObject);
+            people.Clear();
+
+            if (landingTile.gameObject.activeSelf)
+            {
+                grid.SetCellType(Landing, CellType.Empty);
+                landingTile.gameObject.SetActive(false);
+            }
+
+            HidePreview();
+            foreach (Renderer marker in markers)
+                marker.gameObject.SetActive(false);
+
+            foreach (Renderer squad in squads)
+                squad.gameObject.SetActive(false);
+        }
+
+        private GameObject CreateBuilding(BuildingKind kind, Vector2Int cell)
+        {
+            var building = new GameObject($"{kind} {cell.x},{cell.y}");
+            building.transform.SetParent(root, false);
+            Vector3 position = Ground(cell);
+            Vector3 size = MainShape(kind);
+            Color tint = BuildingColor(kind);
+            Renderer main = Box("Structure", building.transform);
+            PlaceBox(main, position, size);
+            Tint(main, tint);
+
+            if (kind != BuildingKind.Road)
+            {
+                Renderer top = Box("Top", building.transform);
+                var cap = new Vector3(size.x * 0.72f, kind == BuildingKind.Farm ? 0.08f : 0.24f, size.z * 0.72f);
+                PlaceBox(top, position + Vector3.up * size.y, cap);
+                Tint(top, Color.Lerp(tint, Color.white, 0.27f));
+            }
+
+            return building;
+        }
+
+        private Vector3 Ground(Vector2Int cell)
+        {
+            Vector3 position = grid.CellToWorld(cell);
+            position.y = SurfaceHeight(position);
+            return position;
+        }
+
+        private float SurfaceHeight(Vector3 position) => terrain.SampleHeight(position) + terrain.transform.position.y;
+
+        private Renderer Box(string name, Transform parent)
+        {
+            GameObject box = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            box.name = name;
+            box.transform.SetParent(parent, false);
+            box.layer = 2; // Ignore Raycast.
+            Object.Destroy(box.GetComponent<BoxCollider>());
+            Renderer renderer = box.GetComponent<Renderer>();
+            renderer.sharedMaterial = material;
+            return renderer;
+        }
+
+        private static void PlaceBox(Renderer renderer, Vector3 bottom, Vector3 size)
+        {
+            renderer.transform.position = bottom + Vector3.up * (size.y * 0.5f);
+            renderer.transform.localScale = size;
+        }
+
+        private void Tint(Renderer renderer, Color tint)
+        {
+            color.SetColor(BaseColor, tint);
+            renderer.SetPropertyBlock(color);
+        }
+
+        private static Vector3 MainShape(BuildingKind kind)
+        {
+            switch (kind)
+            {
+                case BuildingKind.Housing: return new Vector3(0.92f, 1.15f, 0.92f);
+                case BuildingKind.Farm: return new Vector3(0.92f, 0.31f, 0.92f);
+                case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
+                default: return new Vector3(0.98f, 0.08f, 0.98f);
+            }
+        }
+
+        private static Color BuildingColor(BuildingKind kind)
+        {
+            switch (kind)
+            {
+                case BuildingKind.Housing: return new Color(0.39f, 0.66f, 0.86f);
+                case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);
+                case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
+                default: return new Color(0.34f, 0.37f, 0.38f);
+            }
+        }
+
+        private static Color PersonColor(ColonyJob job)
+        {
+            switch (job)
+            {
+                case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);
+                case ColonyJob.Garrison: return GarrisonColor;
+                case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
+                default: return new Color(0.91f, 0.9f, 0.8f);
+            }
+        }
+
+        public void Dispose()
+        {
+            Reset();
+            Object.Destroy(root.gameObject);
+        }
+    }
+}

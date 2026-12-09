@@ -24,6 +24,8 @@ public class CameraMovement : MonoBehaviour
     float yaw;
     float pitch;
 
+    public System.Func<Vector2, bool> IsPointerOverInterface { get; set; }
+
     void Start()
     {
         Vector3 angles = transform.eulerAngles;
@@ -33,10 +35,13 @@ public class CameraMovement : MonoBehaviour
 
     void Update()
     {
+        bool usePointer = IsPointerOverInterface?.Invoke(Input.mousePosition) != true;
         MoveWithKeyboard();
-        DragWithMiddleMouse();
-        RotateCamera();
-        ZoomCamera();
+        if (usePointer)
+            DragWithMiddleMouse();
+        RotateCamera(usePointer);
+        if (usePointer)
+            ZoomCamera();
         ClampPosition();
     }
 
@@ -72,9 +77,9 @@ public class CameraMovement : MonoBehaviour
         transform.position += (right.normalized * x + forward.normalized * z);
     }
 
-    void RotateCamera()
+    void RotateCamera(bool usePointer)
     {
-        if (Input.GetMouseButton(1))
+        if (usePointer && Input.GetMouseButton(1))
         {
             yaw += Input.GetAxis("Mouse X") * rotationSpeed * Time.deltaTime;
             pitch -= Input.GetAxis("Mouse Y") * rotationSpeed * Time.deltaTime;
