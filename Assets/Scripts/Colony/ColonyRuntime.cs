@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Sockets;
 using UnityEngine;
 
@@ -9,7 +10,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 6;
+        private const int ProtocolVersion = 7;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -43,6 +44,7 @@ namespace ColonyPrototype
         private long peerId;
         private bool cameraWasEnabled;
         private bool ranInBackground;
+        private int selectedPersonId;
 
         public ColonyState State { get; private set; }
         public ColonyRole Role { get; private set; } = ColonyRole.Solo;
@@ -51,6 +53,8 @@ namespace ColonyPrototype
         public bool IsConnected => lan != null && lan.IsConnected;
         public bool IsPlacing { get; private set; }
         public bool SnapToGrid { get; private set; }
+        public ColonyPerson SelectedPerson => selectedPersonId > 0
+            ? State?.logistics.people.Find(person => person.id == selectedPersonId) : null;
         public BuildingKind SelectedBuilding { get; private set; }
         public float ResumeLockedSeconds => mode == Mode.Guest && State != null && State.paused
             ? Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup) : 0;
@@ -118,6 +122,7 @@ namespace ColonyPrototype
             mode = Mode.Menu;
             Status = "";
             CancelPlacement();
+            ClearPersonSelection();
             map.Reset();
             cameraMovement.enabled = false;
         }
@@ -129,6 +134,7 @@ namespace ColonyPrototype
 
             SelectedBuilding = kind;
             IsPlacing = true;
+            ClearPersonSelection();
         }
 
         public void CancelPlacement()
@@ -138,6 +144,8 @@ namespace ColonyPrototype
         }
 
         public void ToggleGrid() => SnapToGrid = !SnapToGrid;
+
+        public void ClearPersonSelection() => selectedPersonId = 0;
 
         public void Send(ColonyCommand command)
         {
@@ -182,9 +190,24 @@ namespace ColonyPrototype
 
         private void CreateSimulation()
         {
-            simulation = new ColonySimulation();
+            simulation = new ColonySimulation(LoadNames("Colony/CitizenFirstNames"), LoadNames("Colony/CitizenLastNames"));
             State = simulation.State;
             map.Render(State);
+        }
+
+        private static IReadOnlyList<string> LoadNames(string path)
+        {
+            var names = new List<string>();
+            TextAsset list = Resources.Load<TextAsset>(path);
+            if (list == null)
+                return names;
+            foreach (string line in list.text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string entry = line.Trim().TrimStart('\ufeff').Trim();
+                if (entry.Length > 0)
+                    names.Add(entry);
+            }
+            return names;
         }
 
         private bool TryApply(ColonyRole role, ColonyCommand command, out string error)
@@ -249,7 +272,8 @@ namespace ColonyPrototype
                     map.AnimatePeople(elapsed);
             }
 
-            UpdatePlacement();
+            UpdateMapInput();
+            map.ShowPersonSelection(selectedPersonId);
         }
 
         private void AdvanceSimulation(float elapsed)
@@ -339,20 +363,43 @@ namespace ColonyPrototype
             }
         }
 
-        private void UpdatePlacement()
+        private void UpdateMapInput()
         {
-            if (!IsPlacing)
-                return;
-
-            if (State.ended || Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1))
+            if (cameraMovement.IsFreelyRotating)
             {
-                CancelPlacement();
+                map.HidePreview();
+                return;
+            }
+
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (IsPlacing)
+                    CancelPlacement();
+                else
+                    ClearPersonSelection();
                 return;
             }
 
             Vector3 pointer = Input.mousePosition;
-            if (hud.IsOverPanel(pointer) ||
-                !map.TryPickPosition(mapCamera.ScreenPointToRay(pointer), SnapToGrid, out ColonyFootprint footprint))
+            if (hud.IsOverPanel(pointer))
+            {
+                map.HidePreview();
+                return;
+            }
+
+            Ray ray = mapCamera.ScreenPointToRay(pointer);
+            if (!IsPlacing)
+            {
+                if (Input.GetMouseButtonDown(0))
+                    selectedPersonId = map.TryPickPerson(ray, out int id) ? id : 0;
+                return;
+            }
+            if (State.ended)
+            {
+                CancelPlacement();
+                return;
+            }
+            if (!map.TryPickPosition(ray, SnapToGrid, out ColonyFootprint footprint))
             {
                 map.HidePreview();
                 return;

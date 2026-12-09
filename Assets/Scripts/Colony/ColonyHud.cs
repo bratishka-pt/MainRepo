@@ -6,7 +6,7 @@ namespace ColonyPrototype
     public sealed class ColonyHud
     {
         private const float Margin = 8f;
-        private const float CounterHeight = 42f;
+        private const float CounterHeight = 50f;
         private static readonly Color Panel = new Color(0.11f, 0.15f, 0.17f, 0.97f);
         private static readonly Color Surface = new Color(0.16f, 0.21f, 0.23f);
         private static readonly Color Ink = new Color(0.93f, 0.94f, 0.90f);
@@ -24,6 +24,7 @@ namespace ColonyPrototype
         private string address = "127.0.0.1";
         private string portText = "7777";
         private bool showingGame;
+        private bool showingPerson;
         private bool researchOpen;
         private Action pendingAction;
         private GUIStyle heading;
@@ -49,6 +50,16 @@ namespace ColonyPrototype
                 return new Rect(Screen.width - width - Margin, SidebarY, width, SidebarHeight);
             }
         }
+        private static Rect PersonRect
+        {
+            get
+            {
+                float width = Mathf.Min(300f, Screen.width - 2f * Margin);
+                const float height = 130f;
+                float y = Mathf.Max(Margin, FooterRect.yMin - height - Margin);
+                return new Rect((Screen.width - width) * 0.5f, y, width, height);
+            }
+        }
 
         public bool IsOverPanel(Vector2 pointer)
         {
@@ -57,7 +68,7 @@ namespace ColonyPrototype
 
             var point = new Vector2(pointer.x, Screen.height - pointer.y);
             return researchOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
-                || LeftRect.Contains(point) || RightRect.Contains(point);
+                || LeftRect.Contains(point) || RightRect.Contains(point) || (showingPerson && PersonRect.Contains(point));
         }
 
         public void Draw(ColonyRuntime game)
@@ -67,6 +78,8 @@ namespace ColonyPrototype
 
             ColonyState state = game.State;
             showingGame = game.IsInGame && state != null;
+            ColonyPerson person = game.SelectedPerson;
+            showingPerson = showingGame && !researchOpen && person != null;
             pendingAction = null;
             if (!showingGame)
             {
@@ -76,7 +89,8 @@ namespace ColonyPrototype
             else
             {
                 bool wasEnabled = GUI.enabled;
-                GUI.enabled = wasEnabled && !researchOpen;
+                bool overPersonWindow = showingPerson && PersonRect.Contains(Event.current.mousePosition);
+                GUI.enabled = wasEnabled && !researchOpen && !overPersonWindow;
                 DrawHeader(game, state);
                 if (SidebarHeight > 30f)
                 {
@@ -88,6 +102,8 @@ namespace ColonyPrototype
                 GUI.enabled = wasEnabled;
                 if (researchOpen)
                     DrawResearch(game, state);
+                else if (showingPerson)
+                    DrawPerson(game, person);
             }
 
             // Apply UI actions after drawing, so role and session changes cannot invalidate an IMGUI layout.
@@ -190,9 +206,9 @@ namespace ColonyPrototype
             GUILayout.EndHorizontal();
             GUILayout.EndArea();
 
-            DrawCounter(area, 0, "Простые пайки", $"{state.food}");
-            DrawCounter(area, 1, "Урожай на фермах", $"{state.farmStock}");
-            DrawCounter(area, 2, "Пайки на постах", $"{state.garrisonStock}");
+            DrawCounter(area, 0, ColonySimulation.FoodBrickName, $"{state.food}", multiline: true);
+            DrawCounter(area, 1, "Брикеты на фермах", $"{state.farmStock}");
+            DrawCounter(area, 2, "Брикеты на постах", $"{state.garrisonStock}");
             DrawCounter(area, 3, "Материалы", $"{state.materials}");
             DrawCounter(area, 4, "Жители / места", $"{state.population}/{state.housingCapacity}");
             DrawCounter(area, 5, "Чертежи", $"{state.blueprints}");
@@ -208,12 +224,13 @@ namespace ColonyPrototype
                 width - 4f, CounterHeight - 4f);
         }
 
-        private void DrawCounter(Rect header, int index, string label, string value)
+        private void DrawCounter(Rect header, int index, string label, string value, bool multiline = false)
         {
             Rect card = CounterRect(header, index);
             Fill(card, Surface);
-            GUI.Label(new Rect(card.x + 6f, card.y, card.width - 12f, 15f), label, quiet);
-            GUI.Label(new Rect(card.x + 6f, card.y + 13f, card.width - 12f, 23f), value, number);
+            float labelHeight = multiline ? 30f : 17f;
+            GUI.Label(new Rect(card.x + 6f, card.y, card.width - 12f, labelHeight), label, quiet);
+            GUI.Label(new Rect(card.x + 6f, card.y + labelHeight - 4f, card.width - 12f, 22f), value, number);
         }
 
         private void DrawSatisfaction(Rect header, ColonyState state)
@@ -259,9 +276,10 @@ namespace ColonyPrototype
             GUILayout.Label(state.logistics.courierStatus, quiet);
             GUILayout.Label(state.farmStatus, quiet);
             GUILayout.Label(state.cityStatus, quiet);
-            GUILayout.Label($"Рацион за такт · простые {state.basicFoodEaten} · мясные {state.meatEaten}", quiet);
+            GUILayout.Label($"{ColonySimulation.FoodBrickName} за такт · {state.basicFoodEaten}", quiet);
+            GUILayout.Label($"Мясные пайки за такт · {state.meatEaten}", quiet);
             if (state.basicFoodEaten > 0 || state.meatEaten > 0)
-                GUILayout.Label("Простые пайки снижают довольство. Мясные повышают.", quiet);
+                GUILayout.Label("Брикеты снижают довольство. Мясные пайки повышают.", quiet);
             if (state.HasResearch(ResearchKind.MeatProcessing))
                 GUILayout.Label($"Переработчики · на месте {state.processorWorkersPresent}/{state.processorWorkers} · готово за такт {state.meatPreparedThisTick}", body);
 
@@ -269,7 +287,7 @@ namespace ColonyPrototype
             {
                 DrawAdjustment(game, $"Городу · {state.cityRations}", CommandKind.CityRations,
                     state.cityRations > 0, state.cityRations < ColonySimulation.MaxRations);
-                DrawAdjustment(game, $"Гарнизону · {state.garrisonRationLimit}", CommandKind.GarrisonRations,
+                DrawAdjustment(game, $"Брикеты гарнизону · {state.garrisonRationLimit}", CommandKind.GarrisonRations,
                     state.garrisonRationLimit > 0, state.garrisonRationLimit < ColonySimulation.MaxRations);
             }
 
@@ -392,7 +410,7 @@ namespace ColonyPrototype
                 Send(game, CommandKind.Counterattack);
             if (GUILayout.Button("Разведка · чертёж", button))
                 Send(game, CommandKind.Recon, 0);
-            if (GUILayout.Button("Разведка · еда и материалы", button))
+            if (GUILayout.Button("Разведка · брикеты и материалы", button))
                 Send(game, CommandKind.Recon, 1);
             GUI.enabled = wasEnabled;
         }
@@ -417,6 +435,24 @@ namespace ColonyPrototype
             }
 
             GUI.Label(Inset(area, 7f), hint, style);
+        }
+
+        private void DrawPerson(ColonyRuntime game, ColonyPerson person)
+        {
+            Rect area = PersonRect;
+            Fill(area, Panel);
+            GUILayout.BeginArea(Inset(area, 10f));
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Житель", quiet);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("Закрыть", button, GUILayout.Width(68f)))
+                pendingAction = game.ClearPersonSelection;
+            GUILayout.EndHorizontal();
+            GUILayout.Label($"{person.firstName} {person.lastName}", heading);
+            GUILayout.Label($"Возраст (лет) · {person.age}", body);
+            if (!string.IsNullOrEmpty(person.workplace))
+                GUILayout.Label($"Место работы · {person.workplace}", body);
+            GUILayout.EndArea();
         }
 
         private void DrawResearch(ColonyRuntime game, ColonyState state)

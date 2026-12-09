@@ -144,6 +144,7 @@ namespace ColonyPrototype
     {
         public const int MapSize = 100;
         public const int MaxRations = 60;
+        internal const string FoodBrickName = "Низкокалорийные пищевые брикеты";
         internal const float TickDuration = 15f;
         internal const int RestPlacesPerModule = 3;
 
@@ -178,9 +179,13 @@ namespace ColonyPrototype
 
         public ColonyState State { get; } = new ColonyState();
 
-        public ColonySimulation()
+        public ColonySimulation() : this(null, null)
         {
-            logistics = new ColonyLogistics(State);
+        }
+
+        internal ColonySimulation(IReadOnlyList<string> firstNames, IReadOnlyList<string> lastNames)
+        {
+            logistics = new ColonyLogistics(State, firstNames, lastNames);
             combat = new ColonyCombat(State, logistics);
             ReassignWorkers();
             UpdateStatus();
@@ -510,7 +515,7 @@ namespace ColonyPrototype
             if (State.sortieKind != 0)
                 return Reject("Отряд уже находится на вылазке.", out error);
             if (logistics.ReadyGarrison < 2)
-                return Reject("Для вылазки нужны два бойца на блокпосту, получившие пайки.", out error);
+                return Reject("Для вылазки нужны два бойца на блокпосту, получившие брикеты.", out error);
             if (kind == CounterattackSortie && State.raidStrength <= 2)
                 return Reject("Угроза ближайшего налёта уже минимальна.", out error);
             if (State.tick + 2 > RaidInterval * RaidCount)
@@ -541,7 +546,7 @@ namespace ColonyPrototype
                 case SupplySortie:
                     State.food = Math.Min(ColonyLogistics.WarehouseCapacity, State.food + 12);
                     State.materials += 12;
-                    State.eventText = "Разведчики доставили припасы на склад корабля. Получено до 12 ед. еды и 12 ед. материалов.";
+                    State.eventText = "Разведчики доставили на склад корабля до 12 ед. пищевых брикетов и 12 ед. материалов.";
                     break;
             }
 
@@ -868,7 +873,7 @@ namespace ColonyPrototype
             else if (State.farmWorkersPresent == 0)
                 State.farmStatus = "Ферма ждёт прибытия рабочих.";
             else
-                State.farmStatus = $"При текущей явке следующий урожай — {potentialHarvest} ед.";
+                State.farmStatus = $"При текущей явке фермы дадут {potentialHarvest} ед. пищевых брикетов за такт.";
             if (disruptedHarvests > 0 && State.farmWorkersPresent > 0)
                 State.farmStatus += " После налёта урожай снижен вдвое.";
 
@@ -896,13 +901,13 @@ namespace ColonyPrototype
             else if (State.garrisonWorkersPresent == 0)
                 State.garrisonStatus = State.sortieKind != 0 ? "Отряд находится на вылазке." : "Блокпост ждёт прибытия бойцов.";
             else if (State.garrisonRationLimit < State.garrisonWorkersPresent)
-                State.garrisonStatus = $"Норма ниже потребности бойцов на месте. Дефицит пайков — {State.garrisonWorkersPresent - State.garrisonRationLimit}.";
+                State.garrisonStatus = $"Норма ниже потребности бойцов на месте. Дефицит брикетов — {State.garrisonWorkersPresent - State.garrisonRationLimit}.";
             else if (outpostRations < garrisonSupply)
-                State.garrisonStatus = $"Гарнизон ждёт доставку. Дефицит пайков на блокпостах — {garrisonSupply - outpostRations}.";
+                State.garrisonStatus = $"Гарнизон ждёт доставку. Дефицит брикетов на блокпостах — {garrisonSupply - outpostRations}.";
             else
-                State.garrisonStatus = $"Запас пайков — {State.garrisonStock}. Выдача идёт по тактам.";
+                State.garrisonStatus = $"Запас брикетов — {State.garrisonStock}. Выдача идёт по тактам.";
             if (!State.battle.active && State.garrisonShortage > 0)
-                State.garrisonStatus += $" Дефицит пайков за прошлый период — {State.garrisonShortage}.";
+                State.garrisonStatus += $" Дефицит брикетов за прошлый период — {State.garrisonShortage}.";
         }
 
         private static bool Accept(out string error)

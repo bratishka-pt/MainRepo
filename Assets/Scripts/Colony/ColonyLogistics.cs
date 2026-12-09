@@ -9,6 +9,10 @@ namespace ColonyPrototype
     public sealed class ColonyPerson
     {
         public int id;
+        public string firstName;
+        public string lastName;
+        public int age;
+        public string workplace;
         public float x;
         public float z;
         public ColonyJob job;
@@ -80,6 +84,9 @@ namespace ColonyPrototype
 
         private readonly ColonyState state;
         private readonly int startingPopulation;
+        private readonly IReadOnlyList<string> firstNames;
+        private readonly IReadOnlyList<string> lastNames;
+        private readonly Random identityRandom = new Random();
         private readonly List<Walker> walkers = new List<Walker>();
         private readonly bool[] blocked = new bool[CellCount];
         private readonly bool[] raidBlocked = new bool[CellCount];
@@ -92,9 +99,15 @@ namespace ColonyPrototype
         private int recoveredCargo;
         private int completedRestVisits;
 
-        public ColonyLogistics(ColonyState state)
+        public ColonyLogistics(ColonyState state) : this(state, null, null)
+        {
+        }
+
+        internal ColonyLogistics(ColonyState state, IReadOnlyList<string> firstNames, IReadOnlyList<string> lastNames)
         {
             this.state = state;
+            this.firstNames = firstNames;
+            this.lastNames = lastNames;
             startingPopulation = state.population;
         }
 
@@ -171,6 +184,7 @@ namespace ColonyPrototype
                     RecoverBag(walker);
                     walker.Person.job = job;
                     walker.JobSite = site;
+                    walker.Person.workplace = Workplace(job, site);
                     walker.Delivery = Delivery.Idle;
                     walker.DeliverySite = null;
                     walker.DeliveryRetry = 0f;
@@ -211,10 +225,32 @@ namespace ColonyPrototype
                 ? FindHousingEntrance(homes[(id - 1) % homes.Count]) : Landing;
             return new Walker
             {
-                Person = new ColonyPerson { id = id, x = spawn % MapSize, z = spawn / MapSize },
+                Person = new ColonyPerson
+                {
+                    id = id,
+                    firstName = PickName(firstNames, "Колонист"),
+                    lastName = PickName(lastNames, $"№{id}"),
+                    age = identityRandom.Next(20, 56),
+                    x = spawn % MapSize,
+                    z = spawn / MapSize
+                },
                 Cell = spawn,
                 Delay = Math.Min(0.65f, id * 0.08f)
             };
+        }
+
+        private string PickName(IReadOnlyList<string> names, string fallback) =>
+            names != null && names.Count > 0 ? names[identityRandom.Next(names.Count)] : fallback;
+
+        private static string Workplace(ColonyJob job, ColonyBuilding site)
+        {
+            if (job == ColonyJob.Courier)
+                return "Склад корабля";
+            if (job == ColonyJob.Idle || site == null)
+                return null;
+
+            string building = ColonyDevelopment.GetBuilding(site.kind).Name;
+            return job == ColonyJob.Builder ? $"Стройплощадка · {building}" : building;
         }
 
         private int FindHousingEntrance(ColonyBuilding housing)
@@ -640,7 +676,7 @@ namespace ColonyPrototype
             if (walker.Person.cargo > 0)
             {
                 walker.Delivery = Delivery.ReturnToWarehouse;
-                state.logistics.courierStatus = "Носильщик возвращает груз на склад.";
+                state.logistics.courierStatus = "Носильщик возвращает брикеты на склад.";
                 return true;
             }
 
@@ -658,7 +694,7 @@ namespace ColonyPrototype
 
                 walker.DeliverySite = building;
                 walker.Delivery = Delivery.CollectRations;
-                state.logistics.courierStatus = "Носильщик идёт на склад за пайками.";
+                state.logistics.courierStatus = "Носильщик идёт на склад за брикетами.";
                 return true;
             }
 
@@ -670,7 +706,7 @@ namespace ColonyPrototype
 
                 walker.DeliverySite = building;
                 walker.Delivery = Delivery.CollectHarvest;
-                state.logistics.courierStatus = "Носильщик идёт на ферму за урожаем.";
+                state.logistics.courierStatus = "Носильщик идёт на ферму за брикетами.";
                 return true;
             }
 
@@ -688,7 +724,7 @@ namespace ColonyPrototype
                     walker.DeliverySite.foodStock -= amount;
                     walker.Person.cargo = amount;
                     walker.Delivery = amount > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
-                    state.logistics.courierStatus = amount > 0 ? "Носильщик несёт урожай на склад." : "Носильщик ждёт места на складе.";
+                    state.logistics.courierStatus = amount > 0 ? "Носильщик несёт брикеты на склад." : "Носильщик ждёт места на складе.";
                     return amount > 0;
                 case Delivery.ReturnToWarehouse:
                     amount = Math.Min(walker.Person.cargo, WarehouseCapacity - state.food);
@@ -698,7 +734,7 @@ namespace ColonyPrototype
                     if (walker.Person.cargo > 0)
                         state.logistics.courierStatus = "Носильщик ждёт места на складе.";
                     else
-                        state.logistics.courierStatus = "Груз принят на складе.";
+                        state.logistics.courierStatus = "Брикеты приняты на складе.";
                     return amount > 0;
                 case Delivery.CollectRations:
                     amount = Math.Min(capacity, Math.Min(AvailableWarehouseFood(), MissingRations(walker.DeliverySite)));
@@ -706,7 +742,7 @@ namespace ColonyPrototype
                     walker.Person.cargo = amount;
                     walker.Delivery = amount > 0 ? Delivery.SupplyOutpost : Delivery.Idle;
                     if (amount > 0)
-                        state.logistics.courierStatus = "Носильщик несёт пайки на блокпост.";
+                        state.logistics.courierStatus = "Носильщик несёт пищевые брикеты на блокпост.";
                     return amount > 0;
                 case Delivery.SupplyOutpost:
                     amount = Math.Min(walker.Person.cargo, MissingRations(walker.DeliverySite));
@@ -714,7 +750,7 @@ namespace ColonyPrototype
                     walker.DeliverySite.foodStock += amount;
                     walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
                     state.logistics.courierStatus = walker.Person.cargo > 0
-                        ? "Носильщик возвращает лишние пайки на склад." : "Пайки доставлены на блокпост.";
+                        ? "Носильщик возвращает лишние брикеты на склад." : "Брикеты доставлены на блокпост.";
                     return amount > 0;
                 default:
                     return false;

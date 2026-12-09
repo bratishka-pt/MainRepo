@@ -42,6 +42,7 @@ namespace ColonyPrototype
         private readonly List<int> removedPeople = new List<int>();
         private readonly Renderer landingTile;
         private readonly Renderer preview;
+        private readonly Renderer personMarker;
         private bool raidAreaClosed;
 
         private sealed class BuildingView
@@ -74,6 +75,7 @@ namespace ColonyPrototype
         private sealed class FighterView
         {
             public Transform Model;
+            public Renderer Body;
             public Renderer Tracer;
             public Vector3 Target;
             public Quaternion Facing;
@@ -92,6 +94,9 @@ namespace ColonyPrototype
             root = new GameObject("Colony map").transform;
             root.SetParent(parent, false);
             preview = Box("Placement preview", root);
+            personMarker = Box("Selected resident", root);
+            personMarker.transform.localScale = new Vector3(0.19f, 0.13f, 0.19f);
+            Tint(personMarker, new Color(0.65f, 0.98f, 1f));
 
             landingTile = Box("Landing tile and warehouse", root);
             PlaceBox(landingTile, Ground(Landing), new Vector3(cellSize, 0.13f, cellSize));
@@ -121,6 +126,61 @@ namespace ColonyPrototype
             footprint = snapToGrid ? new ColonyFootprint(cell.x, cell.y) :
                 new ColonyFootprint((point.point.x - cellOrigin.x) / cellSize, (point.point.z - cellOrigin.z) / cellSize);
             return true;
+        }
+
+        internal bool TryPickPerson(Ray ray, out int id)
+        {
+            id = 0;
+            float distance = ground.Raycast(ray, out RaycastHit terrainHit, 500) ? terrainHit.distance : 500f;
+            foreach (BuildingView building in buildings.Values)
+            {
+                HitBefore(ray, building.Main.bounds, ref distance);
+                if (building.Top != null && building.Top.gameObject.activeSelf)
+                    HitBefore(ray, building.Top.bounds, ref distance);
+            }
+
+            foreach (KeyValuePair<int, PersonView> entry in people)
+            {
+                Bounds hitArea = entry.Value.Body.bounds;
+                hitArea.Expand(0.12f);
+                if (HitBefore(ray, hitArea, ref distance))
+                    id = entry.Key;
+            }
+            foreach (KeyValuePair<int, FighterView> entry in fighters)
+            {
+                if (entry.Key <= 0)
+                    continue;
+                Bounds hitArea = entry.Value.Body.bounds;
+                hitArea.Expand(0.22f);
+                if (HitBefore(ray, hitArea, ref distance))
+                    id = entry.Key;
+            }
+
+            return id > 0;
+        }
+
+        private static bool HitBefore(Ray ray, Bounds bounds, ref float nearest)
+        {
+            if (!bounds.IntersectRay(ray, out float distance) || distance >= nearest)
+                return false;
+            nearest = distance;
+            return true;
+        }
+
+        internal void ShowPersonSelection(int id)
+        {
+            Renderer selected = null;
+            if (id > 0 && people.TryGetValue(id, out PersonView person))
+                selected = person.Body;
+            else if (id > 0 && fighters.TryGetValue(id, out FighterView fighter))
+                selected = fighter.Body;
+
+            personMarker.gameObject.SetActive(selected != null);
+            if (selected != null)
+            {
+                Bounds bounds = selected.bounds;
+                personMarker.transform.position = bounds.center + Vector3.up * (bounds.extents.y + 0.33f);
+            }
         }
 
         internal void ShowPreview(ColonyFootprint footprint, BuildingKind kind, bool canPlace)
@@ -410,7 +470,7 @@ namespace ColonyPrototype
             var model = new GameObject(fighter.attacker ? $"Raider {fighter.id}" : $"Defender {fighter.id}");
             model.transform.SetParent(root, false);
             model.transform.SetPositionAndRotation(position, rotation);
-            FighterPart(model.transform, "Body", new Vector3(0f, 0.38f, 0f),
+            Renderer body = FighterPart(model.transform, "Body", new Vector3(0f, 0.38f, 0f),
                 new Vector3(0.38f, 0.55f, 0.27f), uniform);
             FighterPart(model.transform, "Helmet", new Vector3(0f, 0.73f, 0f),
                 new Vector3(0.28f, 0.23f, 0.26f), Color.Lerp(uniform, Color.white, 0.38f));
@@ -421,15 +481,16 @@ namespace ColonyPrototype
             tracer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             Tint(tracer, fighter.attacker ? new Color(1f, 0.40f, 0.32f) : new Color(1f, 0.92f, 0.57f));
             tracer.gameObject.SetActive(false);
-            return new FighterView { Model = model.transform, Target = position, Facing = rotation, Tracer = tracer };
+            return new FighterView { Model = model.transform, Body = body, Target = position, Facing = rotation, Tracer = tracer };
         }
 
-        private void FighterPart(Transform parent, string name, Vector3 position, Vector3 size, Color tint)
+        private Renderer FighterPart(Transform parent, string name, Vector3 position, Vector3 size, Color tint)
         {
             Renderer part = Box(name, parent);
             part.transform.localPosition = position;
             part.transform.localScale = size;
             Tint(part, tint);
+            return part;
         }
 
         private static void DrawShot(FighterView view, Vector3 from, Vector3 to)
@@ -506,6 +567,7 @@ namespace ColonyPrototype
             }
 
             HidePreview();
+            ShowPersonSelection(0);
             foreach (Renderer marker in markers)
                 marker.gameObject.SetActive(false);
 
