@@ -522,7 +522,7 @@ namespace ColonyPrototype
                 return Reject("Отряд не успеет вернуться до окончания сценария.", out error);
 
             if (!logistics.TrySendOnSortie(2))
-                return Reject("Дождитесь возвращения смены, чтобы оставить дежурных на блокпосту.");
+                return Reject("Дождитесь возвращения смены, чтобы оставить дежурных на блокпосту.", out error);
 
             State.sortieKind = kind;
             State.sortieEndsAt = State.tick + 2;
