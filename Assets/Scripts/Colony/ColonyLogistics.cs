@@ -671,6 +671,7 @@ namespace ColonyPrototype
                 return false;
 
             bool moved = false;
+            float workRate = walker.Person.job == ColonyJob.Courier ? state.WorkPercent / 100f : 1f;
             while (seconds > 0f && walker.NextStep < walker.Route.Count)
             {
                 int next = walker.Route[walker.NextStep];
@@ -679,7 +680,7 @@ namespace ColonyPrototype
                 float dx = x - walker.Person.x;
                 float dz = z - walker.Person.z;
                 float distance = (float)Math.Sqrt(dx * dx + dz * dz);
-                float speed = visits[next] >= TrailThreshold ? TrailSpeed : GroundSpeed;
+                float speed = (visits[next] >= TrailThreshold ? TrailSpeed : GroundSpeed) * workRate;
                 moved |= distance > ArrivalTolerance;
                 if (distance > seconds * speed + ArrivalTolerance)
                 {

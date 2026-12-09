@@ -128,6 +128,8 @@ namespace ColonyPrototype
         public ColonyRaidArea raidArea = new ColonyRaidArea();
         public ColonyBattleState battle = new ColonyBattleState();
 
+        public int WorkPercent => satisfaction < 30 ? 50 : satisfaction < 60 ? 75 : 100;
+
         public bool HasResearch(ResearchKind research) => (researchMask & (1 << (int)research)) != 0;
     }
 
@@ -141,6 +143,7 @@ namespace ColonyPrototype
         private const int PreparedMeatCapacity = 48;
         private const int MeatPerRaider = 8;
         private const int MeatPerWorker = 4;
+        private const int GrowthProgressRequired = 300;
         private const int WorkersPerSite = 4;
         private const int HarvestPerFarmer = 4;
         private const int RaidInterval = 8;
@@ -156,7 +159,7 @@ namespace ColonyPrototype
 
         private readonly ColonyLogistics logistics;
         private readonly ColonyCombat combat;
-        private int fedTicks;
+        private int growthProgress;
         private int hungryTicks;
         private int disruptedHarvests;
         private int nextRaidNumber;
@@ -324,6 +327,7 @@ namespace ColonyPrototype
             bool changed = false;
             bool completed = false;
             float workRate = State.HasResearch(ResearchKind.ModularAssembly) ? 1.5f : 1f;
+            workRate *= State.WorkPercent / 100f;
             foreach (ColonyBuilding building in State.buildings)
             {
                 if (building.IsComplete)
@@ -591,6 +595,7 @@ namespace ColonyPrototype
             State.garrisonShortage = presentGarrison - State.garrisonFed;
             if (disruptedHarvests > 0)
                 disruptedHarvests--;
+            UpdateSatisfaction();
         }
 
         private void PrepareRations()
@@ -604,8 +609,9 @@ namespace ColonyPrototype
                     if (building.kind == BuildingKind.MeatProcessor && building.IsComplete)
                         workers += logistics.WorkersAt(building, ColonyJob.Processor);
                 }
+                int capacity = workers * MeatPerWorker * State.WorkPercent / 100;
                 int prepared = Math.Min(State.rawAlienMeat,
-                    Math.Min(workers * MeatPerWorker, PreparedMeatCapacity - State.preparedMeat));
+                    Math.Min(capacity, PreparedMeatCapacity - State.preparedMeat));
                 State.rawAlienMeat -= prepared;
                 State.preparedMeat += prepared;
                 State.meatPreparedThisTick = prepared;
@@ -617,7 +623,10 @@ namespace ColonyPrototype
             State.cityFed = State.basicFoodEaten + State.meatEaten;
             State.preparedMeat -= State.meatEaten;
             State.food -= State.basicFoodEaten;
+        }
 
+        private void UpdateSatisfaction()
+        {
             int hungry = State.population - State.cityFed;
             int dietEffect = State.meatEaten * 6 - State.basicFoodEaten * 2 - hungry * 6;
             int change = (int)Math.Round(dietEffect / (double)State.population, MidpointRounding.AwayFromZero);
@@ -629,7 +638,7 @@ namespace ColonyPrototype
             workersPresent = logistics.WorkersAt(farm, ColonyJob.Farm);
             int yieldPerWorker = disruptedHarvests > 0 ? HarvestPerFarmer / 2 : HarvestPerFarmer;
             int freeStorage = Math.Max(0, FarmStorageCapacity - farm.foodStock);
-            return Math.Min(freeStorage, workersPresent * yieldPerWorker);
+            return Math.Min(freeStorage, workersPresent * yieldPerWorker * State.WorkPercent / 100);
         }
 
         private void UpdatePopulation()
@@ -637,10 +646,11 @@ namespace ColonyPrototype
             if (State.cityFed >= State.population)
             {
                 hungryTicks = 0;
-                if (++fedTicks >= 3 && State.population < State.housingCapacity)
+                growthProgress = Math.Min(GrowthProgressRequired, growthProgress + State.WorkPercent);
+                if (growthProgress >= GrowthProgressRequired && State.population < State.housingCapacity)
                 {
                     State.population++;
-                    fedTicks = 0;
+                    growthProgress = 0;
                     ReassignWorkers();
                     State.eventText = "Жильё и стабильное питание позволили колонии вырасти.";
                 }
@@ -648,7 +658,7 @@ namespace ColonyPrototype
                 return;
             }
 
-            fedTicks = 0;
+            growthProgress = 0;
             if (++hungryTicks < 2)
                 return;
 

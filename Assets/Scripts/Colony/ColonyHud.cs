@@ -197,7 +197,7 @@ namespace ColonyPrototype
             DrawCounter(area, 4, "Жители / места", $"{state.population}/{state.housingCapacity}");
             DrawCounter(area, 5, "Чертежи", $"{state.blueprints}");
             DrawCounter(area, 6, "Мясо · сыр. / гот.", $"{state.rawAlienMeat}/{state.preparedMeat}");
-            DrawSatisfaction(area, state.satisfaction);
+            DrawSatisfaction(area, state);
         }
 
         private static Rect CounterRect(Rect header, int index)
@@ -216,14 +216,14 @@ namespace ColonyPrototype
             GUI.Label(new Rect(card.x + 6f, card.y + 13f, card.width - 12f, 23f), value, number);
         }
 
-        private void DrawSatisfaction(Rect header, int satisfaction)
+        private void DrawSatisfaction(Rect header, ColonyState state)
         {
-            DrawCounter(header, 7, "Довольство", $"{satisfaction}%");
+            DrawCounter(header, 7, "Довольство", $"{state.satisfaction}%");
             Rect card = CounterRect(header, 7);
             var meter = new Rect(card.x + 6f, card.yMax - 5f, card.width - 12f, 3f);
             Fill(meter, Panel);
-            Color color = satisfaction < 30 ? Red : satisfaction < 60 ? Amber : Green;
-            Fill(new Rect(meter.x, meter.y, meter.width * satisfaction / 100f, meter.height), color);
+            Color color = state.WorkPercent <= 50 ? Red : state.WorkPercent < 100 ? Amber : Green;
+            Fill(new Rect(meter.x, meter.y, meter.width * state.satisfaction / 100f, meter.height), color);
         }
 
         private void DrawLeft(ColonyRuntime game, ColonyState state)
@@ -248,6 +248,7 @@ namespace ColonyPrototype
 
             DrawProjects(state);
             GUILayout.Label("Снабжение", heading);
+            GUILayout.Label($"Темп работы и роста · {state.WorkPercent}%", state.WorkPercent < 100 ? alert : quiet);
             GUILayout.Label($"На фермах {state.farmWorkersPresent} из {state.farmWorkers} назначенных", body);
             GUILayout.Label($"Носильщик {state.courierWorkers} · свободно {state.freeColonists}", body);
             GUILayout.Label(state.logistics.courierStatus, quiet);
