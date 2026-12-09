@@ -82,7 +82,8 @@ namespace ColonyPrototype
             new BuildingPlan("Ферма", 12, 2, 4, 10),
             new BuildingPlan("Блокпост", 16, 2, 8, 16),
             new BuildingPlan("Дорога", 2, 1, 2, 3),
-            new BuildingPlan("Переработчик мяса", 10, 2, 5, 11)
+            new BuildingPlan("Переработчик мяса", 10, 2, 5, 11),
+            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8)
         };
 
         private static readonly ResearchPlan[] Research =

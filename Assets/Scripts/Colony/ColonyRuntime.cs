@@ -6,10 +6,10 @@ namespace ColonyPrototype
 {
     public sealed class ColonyRuntime : MonoBehaviour
     {
-        private const float TickDuration = 15f;
+        private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 5;
+        private const int ProtocolVersion = 6;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;

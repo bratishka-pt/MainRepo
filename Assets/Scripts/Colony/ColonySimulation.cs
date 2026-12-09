@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace ColonyPrototype
 {
     public enum ColonyRole { Civilian, Military, Solo }
-    public enum BuildingKind { Housing, Farm, Outpost, Road, MeatProcessor }
+    public enum BuildingKind { Housing, Farm, Outpost, Road, MeatProcessor, Recreation }
 
     public enum CommandKind
     {
@@ -78,6 +78,9 @@ namespace ColonyPrototype
         public int basicFoodEaten;
         public int meatEaten;
         public int satisfaction = 70;
+        public int restCapacity;
+        public int restingColonists;
+        public int completedRestVisits;
         public int materials = 48;
         public int freeColonists = 6;
         public int farmWorkers;
@@ -137,6 +140,8 @@ namespace ColonyPrototype
     {
         public const int MapSize = 100;
         public const int MaxRations = 60;
+        internal const float TickDuration = 15f;
+        internal const int RestPlacesPerModule = 3;
 
         private const int FarmStorageCapacity = 32;
         private const int RawMeatCapacity = 72;
@@ -144,6 +149,7 @@ namespace ColonyPrototype
         private const int MeatPerRaider = 8;
         private const int MeatPerWorker = 4;
         private const int GrowthProgressRequired = 300;
+        private const int RestRecoveryPerVisit = 12;
         private const int WorkersPerSite = 4;
         private const int HarvestPerFarmer = 4;
         private const int RaidInterval = 8;
@@ -269,6 +275,8 @@ namespace ColonyPrototype
                 if (!State.ended && !State.battle.active && State.nextRaidTick > 0 && State.tick >= State.nextRaidTick)
                     BeginRaid();
                 UpdateRaidWarning();
+                if (!State.ended)
+                    logistics.ScheduleRest();
             }
 
             UpdateStatus();
@@ -375,6 +383,9 @@ namespace ColonyPrototype
                     break;
                 case BuildingKind.MeatProcessor:
                     State.processorCapacity++;
+                    break;
+                case BuildingKind.Recreation:
+                    State.restCapacity += RestPlacesPerModule;
                     break;
             }
 
@@ -627,9 +638,11 @@ namespace ColonyPrototype
 
         private void UpdateSatisfaction()
         {
+            State.completedRestVisits = logistics.TakeCompletedRestVisits();
             int hungry = State.population - State.cityFed;
             int dietEffect = State.meatEaten * 6 - State.basicFoodEaten * 2 - hungry * 6;
-            int change = (int)Math.Round(dietEffect / (double)State.population, MidpointRounding.AwayFromZero);
+            int restEffect = State.completedRestVisits * RestRecoveryPerVisit;
+            int change = (int)Math.Round((dietEffect + restEffect) / (double)State.population, MidpointRounding.AwayFromZero);
             State.satisfaction = Math.Min(100, Math.Max(0, State.satisfaction + change));
         }
 
@@ -800,6 +813,7 @@ namespace ColonyPrototype
 
         private void UpdateStatus()
         {
+            State.restingColonists = logistics.RestingColonists;
             State.farmStock = 0;
             State.farmWorkersPresent = 0;
             State.processorWorkersPresent = 0;

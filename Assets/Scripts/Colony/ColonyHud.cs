@@ -16,7 +16,7 @@ namespace ColonyPrototype
         private static readonly Color Green = new Color(0.57f, 0.82f, 0.64f);
         private static readonly string[] SectorNames = { "Север", "Восток", "Запад", "Резерв" };
         private static readonly BuildingKind[] Buildable =
-            { BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost, BuildingKind.MeatProcessor };
+            { BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost, BuildingKind.Recreation, BuildingKind.MeatProcessor };
 
         private Vector2 leftScroll;
         private Vector2 rightScroll;
@@ -249,6 +249,11 @@ namespace ColonyPrototype
             DrawProjects(state);
             GUILayout.Label("Снабжение", heading);
             GUILayout.Label($"Темп работы и роста · {state.WorkPercent}%", state.WorkPercent < 100 ? alert : quiet);
+            if (state.restCapacity > 0)
+            {
+                GUILayout.Label($"На отдыхе {state.restingColonists}/{state.restCapacity}", body);
+                GUILayout.Label($"Отдохнули за такт · {state.completedRestVisits}", quiet);
+            }
             GUILayout.Label($"На фермах {state.farmWorkersPresent} из {state.farmWorkers} назначенных", body);
             GUILayout.Label($"Носильщик {state.courierWorkers} · свободно {state.freeColonists}", body);
             GUILayout.Label(state.logistics.courierStatus, quiet);

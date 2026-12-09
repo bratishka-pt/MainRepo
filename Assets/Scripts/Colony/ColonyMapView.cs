@@ -59,13 +59,15 @@ namespace ColonyPrototype
             public readonly GameObject Cargo;
             public Vector3 Target;
             public ColonyJob Job;
+            public bool Resting;
 
-            public PersonView(Renderer body, GameObject cargo, Vector3 target, ColonyJob job)
+            public PersonView(Renderer body, GameObject cargo, Vector3 target, ColonyJob job, bool resting)
             {
                 Body = body;
                 Cargo = cargo;
                 Target = target;
                 Job = job;
+                Resting = resting;
             }
         }
 
@@ -282,21 +284,22 @@ namespace ColonyPrototype
                     Renderer body = Box($"Colonist {person.id}", root);
                     body.transform.localScale = PersonSize;
                     body.transform.position = target;
-                    Tint(body, PersonColor(person.job));
+                    Tint(body, PersonColor(person.job, person.resting));
 
                     Renderer cargo = Box("Food cargo", body.transform);
                     cargo.transform.localPosition = new Vector3(0.65f, 0.06f, 0);
                     cargo.transform.localScale = new Vector3(0.8f, 0.52f, 0.85f);
                     Tint(cargo, new Color(0.91f, 0.53f, 0.19f));
-                    view = new PersonView(body, cargo.gameObject, target, person.job);
+                    view = new PersonView(body, cargo.gameObject, target, person.job, person.resting);
                     people.Add(person.id, view);
                 }
 
                 view.Target = target;
-                if (view.Job != person.job)
+                if (view.Job != person.job || view.Resting != person.resting)
                 {
                     view.Job = person.job;
-                    Tint(view.Body, PersonColor(person.job));
+                    view.Resting = person.resting;
+                    Tint(view.Body, PersonColor(person.job, person.resting));
                 }
 
                 view.Cargo.SetActive(person.cargo > 0);
@@ -599,6 +602,7 @@ namespace ColonyPrototype
                 case BuildingKind.Farm: return new Vector3(0.92f, 0.31f, 0.92f);
                 case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
                 case BuildingKind.MeatProcessor: return new Vector3(0.92f, 0.78f, 0.92f);
+                case BuildingKind.Recreation: return new Vector3(0.86f, 0.56f, 0.86f);
                 default: return new Vector3(0.98f, 0.08f, 0.98f);
             }
         }
@@ -611,12 +615,16 @@ namespace ColonyPrototype
                 case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);
                 case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
                 case BuildingKind.MeatProcessor: return new Color(0.68f, 0.49f, 0.72f);
+                case BuildingKind.Recreation: return new Color(0.26f, 0.62f, 0.54f);
                 default: return new Color(0.34f, 0.37f, 0.38f);
             }
         }
 
-        private static Color PersonColor(ColonyJob job)
+        private static Color PersonColor(ColonyJob job, bool resting)
         {
+            if (resting)
+                return new Color(0.57f, 0.98f, 0.78f);
+
             switch (job)
             {
                 case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);

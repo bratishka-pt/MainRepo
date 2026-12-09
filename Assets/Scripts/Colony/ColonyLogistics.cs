@@ -14,6 +14,7 @@ namespace ColonyPrototype
         public ColonyJob job;
         public int cargo;
         public bool detached;
+        public bool resting;
     }
 
     [Serializable]
@@ -45,6 +46,8 @@ namespace ColonyPrototype
         private const byte TrailThreshold = 3;
         private const float GroundSpeed = 2.7f;
         private const float TrailSpeed = 4.5f;
+        private const float RestDuration = 3f;
+        private const float RestReturnMargin = 1.5f;
         private const float ArrivalTolerance = 0.0001f;
         private static readonly int[] LandingNeighbors = { Landing - 1, Landing + 1, Landing - MapSize, Landing + MapSize };
 
@@ -55,11 +58,13 @@ namespace ColonyPrototype
         {
             public ColonyPerson Person;
             public ColonyBuilding JobSite;
+            public ColonyBuilding RestSite;
             public ColonyBuilding DeliverySite;
             public int Cell;
             public Delivery Delivery;
             public float Delay;
             public float DeliveryRetry;
+            public float RestTime;
             public int Goal = -1;
             public ColonyBuilding GoalSite;
             public int RouteRevision = -1;
@@ -83,6 +88,7 @@ namespace ColonyPrototype
         private int routeRevision;
         private int nextPersonId;
         private int recoveredCargo;
+        private int completedRestVisits;
 
         public ColonyLogistics(ColonyState state)
         {
@@ -165,6 +171,7 @@ namespace ColonyPrototype
                     walker.Goal = -1;
                     walker.AtAssignment = false;
                     walker.Rationed = false;
+                    CancelRest(walker);
                 }
 
                 walkers.Add(walker);
@@ -229,7 +236,9 @@ namespace ColonyPrototype
                     continue;
                 }
 
-                if (walker.Person.job == ColonyJob.Courier)
+                if (walker.RestSite != null)
+                    changed |= AdvanceRest(walker, seconds);
+                else if (walker.Person.job == ColonyJob.Courier)
                     changed |= AdvanceCourier(walker, seconds);
                 else
                 {
@@ -240,6 +249,111 @@ namespace ColonyPrototype
             }
 
             return changed || previousStatus != state.logistics.courierStatus;
+        }
+
+        internal int RestingColonists => CountWalkers(walker => walker.Person.resting);
+
+        internal int TakeCompletedRestVisits()
+        {
+            int visitsCompleted = completedRestVisits;
+            completedRestVisits = 0;
+            return visitsCompleted;
+        }
+
+        internal void ScheduleRest()
+        {
+            if (state.restCapacity == 0 || walkers.Count == 0)
+                return;
+
+            var survey = new Walker();
+            int start = state.tick % walkers.Count;
+            foreach (ColonyBuilding room in state.buildings)
+            {
+                if (!room.IsComplete || room.kind != BuildingKind.Recreation)
+                    continue;
+
+                int seats = ColonySimulation.RestPlacesPerModule - CountWalkers(walker => walker.RestSite == room);
+                for (int pass = 0; pass < 2 && seats > 0; pass++)
+                {
+                    for (int offset = 0; offset < walkers.Count && seats > 0; offset++)
+                    {
+                        Walker walker = walkers[(start + offset) % walkers.Count];
+                        bool idle = walker.Person.job == ColonyJob.Idle;
+                        bool betweenShifts = walker.AtAssignment &&
+                            (walker.Person.job == ColonyJob.Farm || walker.Person.job == ColonyJob.Processor);
+                        if (walker.RestSite != null || (pass == 0 ? !idle : !betweenShifts) ||
+                            !CanTakeBreak(walker, room, survey, idle))
+                            continue;
+
+                        walker.RestSite = room;
+                        walker.RestTime = RestDuration;
+                        walker.AtAssignment = false;
+                        seats--;
+                    }
+                }
+            }
+        }
+
+        private bool CanTakeBreak(Walker walker, ColonyBuilding room, Walker survey, bool idle)
+        {
+            survey.Cell = walker.Cell;
+            survey.Goal = -1;
+            if (!PrepareRoute(survey, Index(room), room))
+                return false;
+            if (idle)
+                return true;
+
+            int outward = survey.Route.Count - 1;
+            survey.Cell = survey.Route[outward];
+            survey.Goal = -1;
+            ColonyBuilding work = walker.JobSite;
+            if (!PrepareRoute(survey, Index(work), work))
+                return false;
+
+            // Only schedule a working colonist when there is time to walk back before the next work tick.
+            int roundTrip = outward + survey.Route.Count - 1;
+            float breakWindow = ColonySimulation.TickDuration - RestDuration - RestReturnMargin;
+            return roundTrip / GroundSpeed <= breakWindow;
+        }
+
+        private bool AdvanceRest(Walker walker, float seconds)
+        {
+            ColonyBuilding room = walker.RestSite;
+            int goal = Index(room);
+            if (!PrepareRoute(walker, goal, room))
+            {
+                CancelRest(walker);
+                return true;
+            }
+
+            bool moved = Move(walker, goal, seconds, out bool arrived, room);
+            if (!arrived)
+            {
+                if (!walker.Person.resting)
+                    return moved;
+                walker.Person.resting = false;
+                walker.RestTime = RestDuration;
+                return true;
+            }
+            if (!walker.Person.resting)
+            {
+                walker.Person.resting = true;
+                return true;
+            }
+
+            walker.RestTime -= seconds;
+            if (walker.RestTime > 0f)
+                return moved;
+
+            completedRestVisits++;
+            CancelRest(walker);
+            return true;
+        }
+
+        private static void CancelRest(Walker walker)
+        {
+            walker.RestSite = null;
+            walker.Person.resting = false;
         }
 
         private int WorkDestination(Walker walker)
