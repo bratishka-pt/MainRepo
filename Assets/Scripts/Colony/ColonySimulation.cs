@@ -9,7 +9,7 @@ namespace ColonyPrototype
     public enum CommandKind
     {
         Place, FarmWorkers, GarrisonWorkers, CityRations,
-        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations
+        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research
     }
 
     [Serializable]
@@ -30,6 +30,30 @@ namespace ColonyPrototype
         public int z;
         public int foodStock;
         public int assignedWorkers;
+        public float workLeft;
+        public int builders;
+        public int buildersPresent;
+
+        public bool IsComplete => workLeft <= 0f;
+    }
+
+    [Serializable]
+    public sealed class ColonyRaidArea
+    {
+        public List<ColonyTrail> tiles = new List<ColonyTrail>();
+        public int opensAtTick;
+        public bool IsClosed => opensAtTick > 0;
+
+        public bool Contains(int x, int z)
+        {
+            foreach (ColonyTrail tile in tiles)
+            {
+                if (tile.x == x && tile.z == z)
+                    return true;
+            }
+
+            return false;
+        }
     }
 
     [Serializable]
@@ -40,10 +64,15 @@ namespace ColonyPrototype
         public int population = 6;
         public int housingCapacity = 6;
         public int food = 24;
+        public int materials = 48;
         public int freeColonists = 6;
         public int farmWorkers;
+        public int farmWorkersPresent;
         public int garrisonWorkers;
+        public int garrisonWorkersPresent;
+        public int garrisonReady;
         public int courierWorkers;
+        public int constructionWorkers;
         public int farmCapacity;
         public int garrisonCapacity;
         public int cityRations = 8;
@@ -52,6 +81,7 @@ namespace ColonyPrototype
         public int foodProduced;
         public int farmStock;
         public int garrisonStock;
+        public int garrisonReserveTicks;
         public int cityFed;
         public int garrisonFed;
         public int cityShortage;
@@ -60,7 +90,9 @@ namespace ColonyPrototype
         public int fortification;
         public int[] fortifications = new int[3];
         public int blueprints;
-        public bool technologyUnlocked;
+        public int researchMask;
+        public int activeResearch = -1;
+        public int researchEndsAtTick;
         public int sortieKind;
         public int sortieEndsAt;
         public int nextRaidTick = 8;
@@ -76,6 +108,10 @@ namespace ColonyPrototype
         public string garrisonStatus;
         public List<ColonyBuilding> buildings = new List<ColonyBuilding>();
         public ColonyLogisticsState logistics = new ColonyLogisticsState();
+        public ColonyRaidArea raidArea = new ColonyRaidArea();
+        public ColonyBattleState battle = new ColonyBattleState();
+
+        public bool HasResearch(ResearchKind research) => (researchMask & (1 << (int)research)) != 0;
     }
 
     public sealed class ColonySimulation
@@ -89,6 +125,8 @@ namespace ColonyPrototype
         private const int HarvestPerFarmer = 4;
         private const int RaidInterval = 8;
         private const int RaidCount = 3;
+        private const int RaidWarningTicks = 2;
+        private const int RaidClosureTicks = 2;
         private const int Reserve = 3;
         private const int CounterattackSortie = 1;
         private const int BlueprintSortie = 2;
@@ -98,11 +136,13 @@ namespace ColonyPrototype
 
         private readonly bool[,] occupied = new bool[MapSize, MapSize];
         private readonly ColonyLogistics logistics;
+        private readonly ColonyCombat combat;
         private int fedTicks;
         private int hungryTicks;
         private int disruptedHarvests;
         private int nextRaidNumber;
         private int nextFortificationTick;
+        private string finalRaidReport;
 
         public ColonyState State { get; } = new ColonyState();
 
@@ -110,6 +150,7 @@ namespace ColonyPrototype
         {
             occupied[ColonyLogistics.LandingX, ColonyLogistics.LandingZ] = true;
             logistics = new ColonyLogistics(State);
+            combat = new ColonyCombat(State, logistics);
             ReassignWorkers();
             UpdateStatus();
         }
@@ -154,6 +195,9 @@ namespace ColonyPrototype
                     int objective = command.value == 0 ? BlueprintSortie : SupplySortie;
                     applied = BeginSortie(objective, out error);
                     break;
+                case CommandKind.Research:
+                    applied = BeginResearch((ResearchKind)command.value, out error);
+                    break;
                 case CommandKind.TogglePause:
                     State.paused = !State.paused;
                     return Accept(out error);
@@ -168,11 +212,17 @@ namespace ColonyPrototype
 
         public bool AdvanceLogistics(float seconds)
         {
-            if (State.paused || State.ended || seconds <= 0 || !logistics.Advance(seconds))
+            if (State.paused || State.ended || seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds))
                 return false;
 
-            UpdateStatus();
-            return true;
+            bool moved = logistics.Advance(seconds);
+            bool built = AdvanceConstruction(seconds);
+            bool fighting = State.battle.active;
+            if (fighting)
+                AdvanceBattle(seconds);
+            if (moved || built || fighting)
+                UpdateStatus();
+            return moved || built || fighting;
         }
 
         public bool Advance()
@@ -191,8 +241,13 @@ namespace ColonyPrototype
             {
                 if (State.sortieKind != 0 && State.tick >= State.sortieEndsAt)
                     FinishSortie();
-                if (State.tick >= State.nextRaidTick)
-                    ResolveRaid();
+                if (State.activeResearch >= 0 && State.tick >= State.researchEndsAtTick)
+                    FinishResearch();
+                if (State.raidArea.IsClosed && State.tick >= State.raidArea.opensAtTick)
+                    OpenRaidArea();
+                if (!State.ended && !State.battle.active && State.nextRaidTick > 0 && State.tick >= State.nextRaidTick)
+                    BeginRaid();
+                UpdateRaidWarning();
             }
 
             UpdateStatus();
@@ -213,6 +268,7 @@ namespace ColonyPrototype
                 case CommandKind.Fortify:
                 case CommandKind.Counterattack:
                 case CommandKind.Recon:
+                case CommandKind.Research:
                     return role == ColonyRole.Military || role == ColonyRole.Solo;
                 case CommandKind.TogglePause:
                     return role == ColonyRole.Civilian || role == ColonyRole.Military || role == ColonyRole.Solo;
@@ -227,10 +283,70 @@ namespace ColonyPrototype
                 return Reject("Постройка за пределами карты.", out error);
             if (occupied[command.x, command.z])
                 return Reject("Клетка уже занята.", out error);
+            if (State.raidArea.IsClosed && State.raidArea.Contains(command.x, command.z))
+                return Reject("По перекрытому участку нельзя вести стройку.", out error);
             if (State.buildings.Count >= MaxBuildings)
                 return Reject("Достигнут предел построек сценария.", out error);
 
-            switch (command.building)
+            BuildingPlan plan = ColonyDevelopment.GetBuilding(command.building);
+            if (plan == null)
+                return Reject("Неизвестный тип постройки.", out error);
+            if (State.materials < plan.Materials)
+                return Reject($"Для проекта «{plan.Name}» нужно {plan.Materials} ед. материалов.", out error);
+
+            State.materials -= plan.Materials;
+            occupied[command.x, command.z] = true;
+            State.buildings.Add(new ColonyBuilding
+            {
+                kind = command.building,
+                x = command.x,
+                z = command.z,
+                workLeft = plan.TotalWork
+            });
+            ReassignWorkers();
+            return Accept(out error);
+        }
+
+        private bool AdvanceConstruction(float seconds)
+        {
+            bool changed = false;
+            bool completed = false;
+            float workRate = State.HasResearch(ResearchKind.ModularAssembly) ? 1.5f : 1f;
+            foreach (ColonyBuilding building in State.buildings)
+            {
+                if (building.IsComplete)
+                    continue;
+
+                int present = logistics.WorkersAt(building, ColonyJob.Builder);
+                changed |= building.buildersPresent != present;
+                building.buildersPresent = present;
+                if (present == 0)
+                    continue;
+
+                building.workLeft = Math.Max(0f, building.workLeft - present * seconds * workRate);
+                changed = true;
+                if (!building.IsComplete)
+                    continue;
+
+                building.builders = 0;
+                building.buildersPresent = 0;
+                CompleteBuilding(building);
+                completed = true;
+            }
+
+            if (completed)
+            {
+                logistics.RefreshBuildingObstacles();
+                ReassignWorkers();
+                UpdateRaidWarning();
+            }
+
+            return changed;
+        }
+
+        private void CompleteBuilding(ColonyBuilding building)
+        {
+            switch (building.kind)
             {
                 case BuildingKind.Housing:
                     State.housingCapacity += 6;
@@ -241,45 +357,42 @@ namespace ColonyPrototype
                 case BuildingKind.Outpost:
                     State.garrisonCapacity += WorkersPerSite;
                     break;
-                case BuildingKind.Road:
-                    break;
-                default:
-                    return Reject("Неизвестный тип постройки.", out error);
             }
 
-            occupied[command.x, command.z] = true;
-            State.buildings.Add(new ColonyBuilding { kind = command.building, x = command.x, z = command.z });
-            ReassignWorkers();
-            return Accept(out error);
+            State.eventText = $"Строительство завершено — «{ColonyDevelopment.GetBuilding(building.kind).Name}».";
         }
 
         private void ReassignWorkers()
         {
             bool needsCourier = State.farmCapacity > 0 || State.garrisonCapacity > 0;
-            State.courierWorkers = State.population > 0 && needsCourier ? 1 : 0;
-            int available = State.population - State.courierWorkers;
-
-            int sortieCrew = State.sortieKind == 0 ? 0 : Math.Min(2, Math.Min(available, State.garrisonCapacity));
-            available -= sortieCrew;
-            int postCapacity = State.garrisonCapacity - sortieCrew;
+            int deployed = logistics.DeployedGarrison;
+            State.courierWorkers = State.population > deployed && needsCourier ? 1 : 0;
+            int available = State.population - State.courierWorkers - deployed;
+            int postCapacity = State.garrisonCapacity - deployed;
             // Staff enough farmers for the colony and the first outpost before filling remaining jobs.
             int foodDemand = State.population + Math.Min(State.garrisonCapacity, WorkersPerSite);
             int preferredFarmCrew = Math.Max(3, (foodDemand + HarvestPerFarmer - 1) / HarvestPerFarmer);
-            int reserveForPost = postCapacity > 0 && sortieCrew == 0 && available >= 2 ? 1 : 0;
-            int farmCrew = Math.Min(State.farmCapacity, Math.Min(preferredFarmCrew, available - reserveForPost));
+            int reserveForBuilders = State.buildings.Exists(building => !building.IsComplete) && available > 0 ? 1 : 0;
+            int reserveForPost = postCapacity > 0 && deployed == 0 && available - reserveForBuilders >= 2 ? 1 : 0;
+            int farmCrew = Math.Min(State.farmCapacity, Math.Min(preferredFarmCrew, available - reserveForPost - reserveForBuilders));
             available -= farmCrew;
+            State.constructionWorkers = AssignBuilders(available - reserveForPost);
+            available -= State.constructionWorkers;
             int postCrew = Math.Min(postCapacity, available);
             available -= postCrew;
             farmCrew += Math.Min(State.farmCapacity - farmCrew, available);
 
             State.farmWorkers = farmCrew;
-            State.garrisonWorkers = postCrew + sortieCrew;
-            State.freeColonists = State.population - State.courierWorkers - State.farmWorkers - State.garrisonWorkers;
+            State.garrisonWorkers = postCrew + deployed;
+            State.freeColonists = State.population - State.courierWorkers - State.farmWorkers
+                - State.garrisonWorkers - State.constructionWorkers;
 
             int farmersLeft = State.farmWorkers;
-            int defendersLeft = State.garrisonWorkers;
+            int defendersLeft = postCrew;
             foreach (ColonyBuilding building in State.buildings)
             {
+                if (!building.IsComplete)
+                    continue;
                 if (building.kind == BuildingKind.Farm)
                 {
                     building.assignedWorkers = Math.Min(WorkersPerSite, farmersLeft);
@@ -287,12 +400,30 @@ namespace ColonyPrototype
                 }
                 else if (building.kind == BuildingKind.Outpost)
                 {
-                    building.assignedWorkers = Math.Min(WorkersPerSite, defendersLeft);
-                    defendersLeft -= building.assignedWorkers;
+                    int committed = logistics.DeployedAt(building);
+                    int assigned = Math.Min(WorkersPerSite - committed, defendersLeft);
+                    building.assignedWorkers = committed + assigned;
+                    defendersLeft -= assigned;
                 }
             }
 
             logistics.Reassign();
+        }
+
+        private int AssignBuilders(int available)
+        {
+            int assigned = 0;
+            foreach (ColonyBuilding building in State.buildings)
+            {
+                if (building.IsComplete)
+                    continue;
+
+                building.builders = Math.Min(available, ColonyDevelopment.GetBuilding(building.kind).CrewLimit);
+                available -= building.builders;
+                assigned += building.builders;
+            }
+
+            return assigned;
         }
 
         private static bool ChangeRations(ref int limit, int delta, out string error)
@@ -314,7 +445,9 @@ namespace ColonyPrototype
                 return Reject("Неизвестный сектор обороны.", out error);
             if (State.fortifications[sector] >= 3)
                 return Reject("Сектор уже укреплён до предела.", out error);
-            if (State.garrisonWorkers < 1 || State.garrisonFed < 1 || State.sortieKind != 0)
+            if (State.battle.active)
+                return Reject("Сектор можно укрепить после текущего боя.", out error);
+            if (logistics.ReadyGarrison < 1 || State.sortieKind != 0)
                 return Reject("Для укрепления нужен снабжённый гарнизон на базе.", out error);
             if (State.tick < nextFortificationTick)
                 return Reject("Предыдущее укрепление ещё строится.", out error);
@@ -328,12 +461,12 @@ namespace ColonyPrototype
 
         private bool BeginSortie(int kind, out string error)
         {
+            if (State.battle.active)
+                return Reject("Во время боя гарнизон занят обороной.", out error);
             if (State.sortieKind != 0)
                 return Reject("Отряд уже находится на вылазке.", out error);
-            if (Math.Min(State.garrisonWorkers, State.garrisonFed) < 2)
-                return Reject("Для вылазки нужны два бойца, получивших пайки.", out error);
-            if (kind == BlueprintSortie && State.technologyUnlocked)
-                return Reject("Технология укреплений уже изучена. Разведка может искать припасы.", out error);
+            if (logistics.ReadyGarrison < 2)
+                return Reject("Для вылазки нужны два бойца на блокпосту, получившие пайки.", out error);
             if (kind == CounterattackSortie && State.raidStrength <= 2)
                 return Reject("Угроза ближайшего налёта уже минимальна.", out error);
             if (State.tick + 2 > RaidInterval * RaidCount)
@@ -341,6 +474,8 @@ namespace ColonyPrototype
 
             State.sortieKind = kind;
             State.sortieEndsAt = State.tick + 2;
+            logistics.SendOnSortie(2);
+            ReassignWorkers();
             State.eventText = "Два бойца ушли с базы. До возвращения они не участвуют в обороне.";
             return Accept(out error);
         }
@@ -355,17 +490,47 @@ namespace ColonyPrototype
                     break;
                 case BlueprintSortie:
                     State.blueprints++;
-                    State.technologyUnlocked = true;
-                    State.eventText = "Разведчики принесли чертёж. Технология укреплений усилила оборону блокпоста.";
+                    State.eventText = "Разведчики доставили чертёж. Его можно потратить в дереве исследований.";
                     break;
                 case SupplySortie:
                     State.food = Math.Min(ColonyLogistics.WarehouseCapacity, State.food + 12);
-                    State.eventText = "Разведчики нашли вражеский склад. Припасы доставлены к месту высадки.";
+                    State.materials += 12;
+                    State.eventText = "Разведчики доставили припасы на склад корабля. Получено до 12 ед. еды и 12 ед. материалов.";
                     break;
             }
 
             State.sortieKind = 0;
             State.sortieEndsAt = 0;
+            logistics.ReturnFromSortie();
+            ReassignWorkers();
+        }
+
+        private bool BeginResearch(ResearchKind research, out string error)
+        {
+            ResearchPlan plan = ColonyDevelopment.GetResearch(research);
+            if (plan == null)
+                return Reject("Неизвестное исследование.", out error);
+            if (State.HasResearch(research) || State.activeResearch >= 0)
+                return Reject("Исследование уже завершено или колония изучает другую технологию.", out error);
+            if (plan.Requires.HasValue && !State.HasResearch(plan.Requires.Value))
+                return Reject($"Сначала завершите исследование «{ColonyDevelopment.GetResearch(plan.Requires.Value).Name}».", out error);
+            if (State.blueprints < ResearchPlan.BlueprintCost)
+                return Reject("Для исследования нужен чертёж из разведки.", out error);
+
+            State.blueprints -= ResearchPlan.BlueprintCost;
+            State.activeResearch = (int)research;
+            State.researchEndsAtTick = State.tick + plan.Duration;
+            State.eventText = $"Начато исследование «{plan.Name}».";
+            return Accept(out error);
+        }
+
+        private void FinishResearch()
+        {
+            ResearchKind research = (ResearchKind)State.activeResearch;
+            State.researchMask |= 1 << (int)research;
+            State.activeResearch = -1;
+            State.researchEndsAtTick = 0;
+            State.eventText = $"Исследование «{ColonyDevelopment.GetResearch(research).Name}» завершено.";
         }
 
         private void HarvestAndFeed()
@@ -374,20 +539,25 @@ namespace ColonyPrototype
             State.cityFed = Math.Min(State.food, Math.Min(State.population, State.cityRations));
             State.food -= State.cityFed;
             State.garrisonFed = 0;
+            int presentGarrison = 0;
             int remainingRations = State.garrisonRationLimit;
             foreach (ColonyBuilding building in State.buildings)
             {
+                if (!building.IsComplete)
+                    continue;
                 if (building.kind == BuildingKind.Farm)
                 {
-                    int harvest = GetNextHarvest(building);
+                    int harvest = GetNextHarvest(building, out _);
                     building.foodStock += harvest;
                     State.foodProduced += harvest;
                 }
                 else if (building.kind == BuildingKind.Outpost)
                 {
-                    int rations = Math.Min(building.assignedWorkers, remainingRations);
-                    remainingRations -= rations;
-                    int fed = Math.Min(building.foodStock, rations);
+                    int present = logistics.WorkersAt(building, ColonyJob.Garrison);
+                    presentGarrison += present;
+                    int rations = Math.Min(present, remainingRations);
+                    int fed = logistics.FeedGarrison(building, Math.Min(building.foodStock, rations));
+                    remainingRations -= fed;
                     building.foodStock -= fed;
                     State.garrisonFed += fed;
                 }
@@ -395,16 +565,17 @@ namespace ColonyPrototype
 
             State.garrisonRations = State.garrisonFed;
             State.cityShortage = State.population - State.cityFed;
-            State.garrisonShortage = State.garrisonWorkers - State.garrisonFed;
+            State.garrisonShortage = presentGarrison - State.garrisonFed;
             if (disruptedHarvests > 0)
                 disruptedHarvests--;
         }
 
-        private int GetNextHarvest(ColonyBuilding farm)
+        private int GetNextHarvest(ColonyBuilding farm, out int workersPresent)
         {
+            workersPresent = logistics.WorkersAt(farm, ColonyJob.Farm);
             int yieldPerWorker = disruptedHarvests > 0 ? HarvestPerFarmer / 2 : HarvestPerFarmer;
             int freeStorage = Math.Max(0, FarmStorageCapacity - farm.foodStock);
-            return Math.Min(freeStorage, farm.assignedWorkers * yieldPerWorker);
+            return Math.Min(freeStorage, workersPresent * yieldPerWorker);
         }
 
         private void UpdatePopulation()
@@ -428,58 +599,86 @@ namespace ColonyPrototype
                 return;
 
             hungryTicks = 0;
+            int lost = logistics.RemoveHungryPerson();
             State.population--;
+            if (State.battle.active && lost > 0)
+                combat.RemoveDefender(lost);
             ReassignWorkers();
             State.eventText = "Из-за двух периодов нехватки продовольствия колония потеряла одного жителя.";
-            if (State.sortieKind != 0 && State.garrisonWorkers < 2)
+            if (State.sortieKind != 0 && logistics.SortieCrew < 2)
             {
                 State.sortieKind = 0;
                 State.sortieEndsAt = 0;
+                logistics.ReturnFromSortie();
                 ReassignWorkers();
                 State.eventText += " Вылазка отменена: в отряде осталось меньше двух бойцов.";
             }
         }
 
-        private void ResolveRaid()
+        private void BeginRaid()
         {
-            int defenders = Math.Min(State.garrisonWorkers, State.garrisonFed);
-            if (State.sortieKind != 0)
-                defenders = Math.Max(0, defenders - 2);
-
-            int defense = defenders / 2;
-            if (State.protectedSector == State.incomingSector)
-                defense = defenders * 2;
-            else if (State.protectedSector == Reserve)
-                defense = defenders;
-            if (defenders > 0)
-            {
-                defense += State.fortifications[State.incomingSector];
-                if (State.technologyUnlocked)
-                    defense++;
-            }
-
+            combat.Begin(logistics.SendToBattle());
             string sector = SectorNames[State.incomingSector];
-            if (defense >= State.raidStrength)
+            State.eventText = $"Налёт на сектор «{sector}». В бой вышло {State.battle.defendersAlive} бойцов гарнизона.";
+        }
+
+        private void AdvanceBattle(float seconds)
+        {
+            BattleResult result = combat.Advance(seconds);
+            int losses = 0;
+            foreach (int id in combat.Casualties)
+            {
+                if (logistics.RemovePerson(id))
+                    losses++;
+            }
+            if (losses > 0)
+            {
+                State.population -= losses;
+                ReassignWorkers();
+            }
+            if (State.population == 0)
+                End(false, "Последние колонисты погибли, плацдарм потерян.");
+            else if (result != BattleResult.Fighting)
+                FinishRaid(result == BattleResult.Repelled);
+        }
+
+        private void FinishRaid(bool repelled)
+        {
+            State.battle.active = false;
+            logistics.ReturnFromBattle(State.battle.fighters);
+            ReassignWorkers();
+            string sector = SectorNames[State.incomingSector];
+            if (repelled)
             {
                 State.raidsSurvived++;
-                State.eventText = $"Налёт на сектор «{sector}» отражён. Оборона: {defense}, сила налёта: {State.raidStrength}.";
+                State.raidArea.tiles.Clear();
+                State.eventText = $"Налёт на сектор «{sector}» отражён.";
             }
             else
             {
                 State.raidBreaches++;
-                State.food = Math.Max(0, State.food - 4);
-                disruptedHarvests = 2;
-                State.eventText = $"Прорыв в секторе «{sector}». Часть запасов потеряна, урожай снижен на два периода.";
+                if (State.raidArea.tiles.Count > 0)
+                {
+                    State.raidArea.opensAtTick = State.tick + RaidClosureTicks;
+                    logistics.RefreshRaidObstacles();
+                    State.eventText = $"Прорыв в секторе «{sector}». Участок снабжения перекрыт на {RaidClosureTicks} такта.";
+                }
+                else
+                {
+                    State.food = Math.Max(0, State.food - 4);
+                    disruptedHarvests = 2;
+                    State.eventText = $"Прорыв в секторе «{sector}». Часть запасов потеряна, урожай снижен на два периода.";
+                }
             }
+            State.eventText += $" Потери гарнизона — {State.battle.defenderLosses}, нападающих — {State.battle.attackerLosses}.";
 
             nextRaidNumber++;
             if (nextRaidNumber == RaidCount)
             {
-                bool won = State.raidBreaches < 2 && State.garrisonFed > 0 && State.housingCapacity > 6;
-                string result = won
-                    ? "Экспедиция удержала плацдарм."
-                    : "Плацдарм не удержан. Нужны жилой модуль, снабжённый пост и не более одного прорыва.";
-                End(won, State.eventText + " " + result);
+                State.nextRaidTick = 0;
+                finalRaidReport = State.eventText;
+                if (!State.raidArea.IsClosed)
+                    FinishScenario();
                 return;
             }
 
@@ -488,44 +687,92 @@ namespace ColonyPrototype
             State.raidStrength = 4 + nextRaidNumber * 2;
         }
 
+        private void UpdateRaidWarning()
+        {
+            if (State.ended || State.battle.active || State.nextRaidTick <= 0 || State.nextRaidTick - State.tick > RaidWarningTicks ||
+                State.raidArea.tiles.Count > 0)
+                return;
+
+            if (logistics.TryMarkRaidArea(State.incomingSector, out int targetSector))
+                State.incomingSector = targetSector;
+        }
+
+        private void OpenRaidArea()
+        {
+            State.raidArea.opensAtTick = 0;
+            State.raidArea.tiles.Clear();
+            logistics.RefreshRaidObstacles();
+            if (State.nextRaidTick == 0)
+                FinishScenario();
+            else
+                State.eventText = "Участок снова проходим. Носильщик может вернуться на тропу.";
+        }
+
+        private void FinishScenario()
+        {
+            bool hasDefense = logistics.ReadyGarrison > 0 ||
+                (State.battle.defendersAlive > 0 && State.garrisonWorkers > 0);
+            bool won = State.raidBreaches < 2 && hasDefense && State.housingCapacity > 6;
+            string result = won
+                ? "Экспедиция удержала плацдарм."
+                : "Плацдарм не удержан. Нужны жилой модуль, снабжённый пост и не более одного прорыва.";
+            End(won, finalRaidReport + " " + result);
+        }
+
         private void End(bool won, string message)
         {
             State.won = won;
             State.ended = true;
             State.paused = true;
+            State.battle.active = false;
             State.eventText = message;
         }
 
         private void UpdateStatus()
         {
             State.farmStock = 0;
+            State.farmWorkersPresent = 0;
             State.garrisonStock = 0;
+            State.garrisonWorkersPresent = 0;
+            State.garrisonReady = logistics.ReadyGarrison;
             int potentialHarvest = 0;
             int outpostRations = 0;
             int remainingRations = State.garrisonRationLimit;
+            int reserveTicks = int.MaxValue;
             foreach (ColonyBuilding building in State.buildings)
             {
+                if (!building.IsComplete)
+                    continue;
                 if (building.kind == BuildingKind.Farm)
                 {
                     State.farmStock += building.foodStock;
-                    potentialHarvest += GetNextHarvest(building);
+                    potentialHarvest += GetNextHarvest(building, out int present);
+                    State.farmWorkersPresent += present;
                 }
                 else if (building.kind == BuildingKind.Outpost)
                 {
                     State.garrisonStock += building.foodStock;
-                    int rations = Math.Min(building.assignedWorkers, remainingRations);
-                    remainingRations -= rations;
-                    outpostRations += Math.Min(building.foodStock, rations);
+                    int present = logistics.WorkersAt(building, ColonyJob.Garrison);
+                    State.garrisonWorkersPresent += present;
+                    int rations = Math.Min(present, remainingRations);
+                    int delivered = Math.Min(building.foodStock, rations);
+                    remainingRations -= delivered;
+                    outpostRations += delivered;
+                    if (rations > 0)
+                        reserveTicks = Math.Min(reserveTicks, building.foodStock / rations);
                 }
             }
+            State.garrisonReserveTicks = reserveTicks == int.MaxValue ? 0 : reserveTicks;
 
             if (State.farmCapacity == 0)
                 State.farmStatus = "Ферму ещё предстоит построить.";
             else if (State.farmWorkers == 0)
                 State.farmStatus = "Ферма простаивает. Не хватает свободных колонистов.";
+            else if (State.farmWorkersPresent == 0)
+                State.farmStatus = "Ферма ждёт прибытия рабочих.";
             else
-                State.farmStatus = $"На фермах ждёт вывоза {State.farmStock} ед. еды. Следующий урожай — {potentialHarvest} ед.";
-            if (disruptedHarvests > 0 && State.farmWorkers > 0)
+                State.farmStatus = $"При текущей явке следующий урожай — {potentialHarvest} ед.";
+            if (disruptedHarvests > 0 && State.farmWorkersPresent > 0)
                 State.farmStatus += " После налёта урожай снижен вдвое.";
 
             int citySupply = Math.Min(State.cityRations, State.population);
@@ -540,18 +787,24 @@ namespace ColonyPrototype
             if (State.cityShortage > 0)
                 State.cityStatus += $" Дефицит пайков за прошлый период — {State.cityShortage}.";
 
-            int garrisonSupply = State.garrisonRationLimit - remainingRations;
+            int garrisonSupply = Math.Min(State.garrisonWorkersPresent, State.garrisonRationLimit);
             if (State.garrisonCapacity == 0)
                 State.garrisonStatus = "Блокпост ещё предстоит построить.";
             else if (State.garrisonWorkers == 0)
                 State.garrisonStatus = "На блокпосте нет бойцов. Назначению мешает нехватка жителей.";
-            else if (State.garrisonRationLimit < State.garrisonWorkers)
-                State.garrisonStatus = $"Норма для гарнизона ниже потребности. Дефицит пайков — {State.garrisonWorkers - State.garrisonRationLimit}.";
+            else if (State.battle.active)
+                State.garrisonStatus = State.battle.defendersAlive > 0
+                    ? "Снабжённые бойцы вышли к месту боя."
+                    : "Нападающие продвигаются к цели. Боеспособных защитников в секторе нет.";
+            else if (State.garrisonWorkersPresent == 0)
+                State.garrisonStatus = State.sortieKind != 0 ? "Отряд находится на вылазке." : "Блокпост ждёт прибытия бойцов.";
+            else if (State.garrisonRationLimit < State.garrisonWorkersPresent)
+                State.garrisonStatus = $"Норма ниже потребности бойцов на месте. Дефицит пайков — {State.garrisonWorkersPresent - State.garrisonRationLimit}.";
             else if (outpostRations < garrisonSupply)
                 State.garrisonStatus = $"Гарнизон ждёт доставку. Дефицит пайков на блокпостах — {garrisonSupply - outpostRations}.";
             else
-                State.garrisonStatus = $"Запас пайков на блокпостах — {State.garrisonStock}. Назначено бойцов — {State.garrisonWorkers}.";
-            if (State.garrisonShortage > 0)
+                State.garrisonStatus = $"Запас пайков — {State.garrisonStock}. Выдача идёт по тактам.";
+            if (!State.battle.active && State.garrisonShortage > 0)
                 State.garrisonStatus += $" Дефицит пайков за прошлый период — {State.garrisonShortage}.";
         }
 

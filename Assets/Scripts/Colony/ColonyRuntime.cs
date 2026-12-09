@@ -9,7 +9,7 @@ namespace ColonyPrototype
         private const float TickDuration = 15f;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 2;
+        private const int ProtocolVersion = 4;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -355,7 +355,8 @@ namespace ColonyPrototype
                 return;
             }
 
-            map.ShowPreview(cell, SelectedBuilding);
+            BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
+            map.ShowPreview(cell, SelectedBuilding, plan != null && State.materials >= plan.Materials);
             if (Input.GetMouseButtonDown(0))
                 Send(new ColonyCommand { kind = CommandKind.Place, building = SelectedBuilding, x = cell.x, z = cell.y });
         }

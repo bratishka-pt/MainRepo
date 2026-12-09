@@ -12,9 +12,9 @@ namespace ColonyPrototype
         {
             new Vector2Int(50, 63), new Vector2Int(60, 53), new Vector2Int(40, 53)
         };
-        private static readonly Vector2Int Settlement = new Vector2Int(50, 53);
         private static readonly Vector2Int Landing = new Vector2Int(ColonyLogistics.LandingX, ColonyLogistics.LandingZ);
         private static readonly Color RaidColor = new Color(0.9f, 0.26f, 0.23f);
+        private static readonly Color RaidWarningColor = new Color(0.98f, 0.73f, 0.23f);
         private static readonly Color GarrisonColor = new Color(0.87f, 0.73f, 0.32f);
         private static readonly Color TrailColor = new Color(0.53f, 0.35f, 0.21f);
         private static readonly Vector3 PersonSize = new Vector3(0.27f, 0.58f, 0.27f);
@@ -27,17 +27,28 @@ namespace ColonyPrototype
         private readonly Vector3 cellOrigin;
         private readonly float cellSize;
         private readonly Renderer[] markers = new Renderer[Sectors.Length];
-        private readonly Renderer[] squads = new Renderer[Sectors.Length];
         private readonly MaterialPropertyBlock color = new MaterialPropertyBlock();
-        private readonly Dictionary<Vector2Int, GameObject> buildings = new Dictionary<Vector2Int, GameObject>();
+        private readonly Dictionary<Vector2Int, BuildingView> buildings = new Dictionary<Vector2Int, BuildingView>();
         private readonly Dictionary<Vector2Int, Renderer> trails = new Dictionary<Vector2Int, Renderer>();
+        private readonly Dictionary<Vector2Int, Renderer> raidTiles = new Dictionary<Vector2Int, Renderer>();
         private readonly Dictionary<int, PersonView> people = new Dictionary<int, PersonView>();
+        private readonly Dictionary<int, FighterView> fighters = new Dictionary<int, FighterView>();
         private readonly HashSet<Vector2Int> occupied = new HashSet<Vector2Int>();
         private readonly HashSet<int> visiblePeople = new HashSet<int>();
         private readonly List<Vector2Int> removed = new List<Vector2Int>();
         private readonly List<int> removedPeople = new List<int>();
         private readonly Renderer landingTile;
         private readonly Renderer preview;
+        private bool raidAreaClosed;
+
+        private sealed class BuildingView
+        {
+            public GameObject Root;
+            public Renderer Main;
+            public Renderer Top;
+            public Vector3 Ground;
+            public int Stage = -1;
+        }
 
         private sealed class PersonView
         {
@@ -53,6 +64,16 @@ namespace ColonyPrototype
                 Target = target;
                 Job = job;
             }
+        }
+
+        private sealed class FighterView
+        {
+            public Transform Model;
+            public Renderer Tracer;
+            public Vector3 Target;
+            public Quaternion Facing;
+            public int LastShot;
+            public float TracerTime;
         }
 
         internal ColonyMapView(GridManager grid, Terrain terrain, Material buildingMaterial, Transform parent)
@@ -77,7 +98,6 @@ namespace ColonyPrototype
                 markers[i] = Box($"Sector {i + 1}", root);
                 markers[i].transform.position = Ground(Sectors[i]) + Vector3.up * 0.08f;
                 markers[i].transform.localScale = new Vector3(2.7f, 0.13f, 2.7f);
-                squads[i] = Box($"Garrison {i + 1}", root);
             }
 
             Reset();
@@ -93,11 +113,12 @@ namespace ColonyPrototype
             return grid.GetCellType(cell) != CellType.OutOfBounds;
         }
 
-        internal void ShowPreview(Vector2Int cell, BuildingKind kind)
+        internal void ShowPreview(Vector2Int cell, BuildingKind kind, bool hasMaterials)
         {
             preview.gameObject.SetActive(true);
             PlaceBox(preview, Ground(cell), MainShape(kind));
-            Tint(preview, grid.IsCellFree(cell) ? BuildingColor(kind) : RaidColor);
+            bool clear = grid.IsCellFree(cell) && (!raidAreaClosed || !raidTiles.ContainsKey(cell));
+            Tint(preview, clear && hasMaterials ? BuildingColor(kind) : RaidColor);
         }
 
         internal void HidePreview()
@@ -118,11 +139,15 @@ namespace ColonyPrototype
             {
                 var cell = new Vector2Int(building.x, building.z);
                 occupied.Add(cell);
-                if (buildings.ContainsKey(cell))
-                    continue;
+                if (!buildings.TryGetValue(cell, out BuildingView view))
+                {
+                    view = CreateBuilding(building.kind, cell);
+                    buildings.Add(cell, view);
+                }
 
-                buildings.Add(cell, CreateBuilding(building.kind, cell));
-                grid.SetCellType(cell, building.kind == BuildingKind.Road ? CellType.Road : CellType.Building);
+                CellType type = building.kind == BuildingKind.Road && building.IsComplete ? CellType.Road : CellType.Building;
+                grid.SetCellType(cell, type);
+                RenderBuilding(view, building);
             }
 
             removed.Clear();
@@ -134,14 +159,52 @@ namespace ColonyPrototype
 
             foreach (Vector2Int cell in removed)
             {
-                Object.Destroy(buildings[cell]);
+                Object.Destroy(buildings[cell].Root);
                 buildings.Remove(cell);
                 grid.SetCellType(cell, CellType.Empty);
             }
 
             RenderTrails(state.logistics.trails);
+            RenderRaidArea(state.raidArea);
             RenderPeople(state.logistics.people);
+            RenderBattle(state.battle);
             RenderFront(state);
+        }
+
+        private void RenderRaidArea(ColonyRaidArea area)
+        {
+            bool recolor = raidAreaClosed != area.IsClosed;
+            raidAreaClosed = area.IsClosed;
+            occupied.Clear();
+            foreach (ColonyTrail tile in area.tiles)
+            {
+                var cell = new Vector2Int(tile.x, tile.z);
+                occupied.Add(cell);
+                bool created = !raidTiles.TryGetValue(cell, out Renderer marker);
+                if (created)
+                {
+                    marker = Box($"Raid area {tile.x},{tile.z}", root);
+                    Vector3 size = new Vector3(cellSize * 0.86f, 0.055f, cellSize * 0.86f);
+                    PlaceBox(marker, Ground(cell) + Vector3.up * 0.04f, size);
+                    raidTiles.Add(cell, marker);
+                }
+
+                if (created || recolor)
+                    Tint(marker, raidAreaClosed ? RaidColor : RaidWarningColor);
+            }
+
+            removed.Clear();
+            foreach (Vector2Int cell in raidTiles.Keys)
+            {
+                if (!occupied.Contains(cell))
+                    removed.Add(cell);
+            }
+
+            foreach (Vector2Int cell in removed)
+            {
+                Object.Destroy(raidTiles[cell].gameObject);
+                raidTiles.Remove(cell);
+            }
         }
 
         private void RenderTrails(List<ColonyTrail> trailState)
@@ -182,6 +245,8 @@ namespace ColonyPrototype
             visiblePeople.Clear();
             foreach (ColonyPerson person in personState)
             {
+                if (person.detached)
+                    continue;
                 visiblePeople.Add(person.id);
                 Vector3 target = PersonPosition(person);
                 if (!people.TryGetValue(person.id, out PersonView view))
@@ -249,31 +314,144 @@ namespace ColonyPrototype
                 Transform body = view.Body.transform;
                 body.position = Vector3.Lerp(body.position, view.Target, blend);
             }
+            foreach (FighterView view in fighters.Values)
+            {
+                view.Model.position = Vector3.Lerp(view.Model.position, view.Target, blend);
+                view.Model.rotation = Quaternion.Slerp(view.Model.rotation, view.Facing, blend);
+                if (view.TracerTime > 0f)
+                {
+                    view.TracerTime -= dt;
+                    if (view.TracerTime <= 0f)
+                        view.Tracer.gameObject.SetActive(false);
+                }
+            }
+        }
+
+        private void RenderBattle(ColonyBattleState battle)
+        {
+            if (!battle.active)
+            {
+                ClearFighters();
+                return;
+            }
+
+            visiblePeople.Clear();
+            foreach (ColonyFighter fighter in battle.fighters)
+            {
+                if (fighter.health <= 0)
+                    continue;
+
+                visiblePeople.Add(fighter.id);
+                Vector3 target = CombatPosition(fighter.x, fighter.z);
+                Vector3 direction = new Vector3(fighter.facingX, 0f, fighter.facingZ);
+                Quaternion rotation = Quaternion.LookRotation(direction.sqrMagnitude > 0.001f ? direction : Vector3.forward);
+                if (!fighters.TryGetValue(fighter.id, out FighterView view))
+                {
+                    view = CreateFighter(fighter, target, rotation);
+                    fighters.Add(fighter.id, view);
+                }
+
+                view.Target = target;
+                view.Facing = rotation;
+                if (fighter.shot > view.LastShot)
+                {
+                    view.LastShot = fighter.shot;
+                    DrawShot(view, target, CombatPosition(fighter.shotX, fighter.shotZ));
+                }
+            }
+
+            removedPeople.Clear();
+            foreach (int id in fighters.Keys)
+            {
+                if (!visiblePeople.Contains(id))
+                    removedPeople.Add(id);
+            }
+            foreach (int id in removedPeople)
+            {
+                DestroyFighter(fighters[id]);
+                fighters.Remove(id);
+            }
+        }
+
+        private FighterView CreateFighter(ColonyFighter fighter, Vector3 position, Quaternion rotation)
+        {
+            Color uniform = fighter.attacker ? RaidColor : GarrisonColor;
+            var model = new GameObject(fighter.attacker ? $"Raider {fighter.id}" : $"Defender {fighter.id}");
+            model.transform.SetParent(root, false);
+            model.transform.SetPositionAndRotation(position, rotation);
+            FighterPart(model.transform, "Body", new Vector3(0f, 0.38f, 0f),
+                new Vector3(0.38f, 0.55f, 0.27f), uniform);
+            FighterPart(model.transform, "Helmet", new Vector3(0f, 0.73f, 0f),
+                new Vector3(0.28f, 0.23f, 0.26f), Color.Lerp(uniform, Color.white, 0.38f));
+            FighterPart(model.transform, "Weapon", new Vector3(0.17f, 0.5f, 0.22f),
+                new Vector3(0.09f, 0.09f, 0.48f), new Color(0.18f, 0.22f, 0.25f));
+
+            Renderer tracer = Box("Shot", root);
+            tracer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            Tint(tracer, fighter.attacker ? new Color(1f, 0.40f, 0.32f) : new Color(1f, 0.92f, 0.57f));
+            tracer.gameObject.SetActive(false);
+            return new FighterView { Model = model.transform, Target = position, Facing = rotation, Tracer = tracer };
+        }
+
+        private void FighterPart(Transform parent, string name, Vector3 position, Vector3 size, Color tint)
+        {
+            Renderer part = Box(name, parent);
+            part.transform.localPosition = position;
+            part.transform.localScale = size;
+            Tint(part, tint);
+        }
+
+        private static void DrawShot(FighterView view, Vector3 from, Vector3 to)
+        {
+            from += Vector3.up * 0.55f;
+            to += Vector3.up * 0.48f;
+            Vector3 direction = to - from;
+            if (direction.sqrMagnitude < 0.01f)
+                return;
+            view.Tracer.transform.SetPositionAndRotation((from + to) * 0.5f, Quaternion.LookRotation(direction));
+            view.Tracer.transform.localScale = new Vector3(0.042f, 0.042f, direction.magnitude);
+            view.Tracer.gameObject.SetActive(true);
+            view.TracerTime = 0.15f;
+        }
+
+        private Vector3 CombatPosition(float x, float z)
+        {
+            Vector3 point = cellOrigin + new Vector3(x * cellSize, 0f, z * cellSize);
+            point.y = SurfaceHeight(point);
+            return point;
+        }
+
+        private static void DestroyFighter(FighterView view)
+        {
+            Object.Destroy(view.Model.gameObject);
+            Object.Destroy(view.Tracer.gameObject);
+        }
+
+        private void ClearFighters()
+        {
+            foreach (FighterView view in fighters.Values)
+                DestroyFighter(view);
+            fighters.Clear();
         }
 
         private void RenderFront(ColonyState state)
         {
             for (int i = 0; i < Sectors.Length; i++)
             {
-                bool defended = state.protectedSector == i || state.protectedSector == Sectors.Length;
                 bool threatened = !state.ended && state.incomingSector == i;
                 markers[i].gameObject.SetActive(!state.ended);
-                Tint(markers[i], threatened ? RaidColor : new Color(0.43f, 0.55f, 0.62f));
-
-                int fortifications = state.fortifications[i];
-                Vector2Int cell = Vector2Int.RoundToInt(Vector2.Lerp(Sectors[i], Settlement, defended ? 0.25f : 0.55f));
-                float height = 0.65f + 0.12f * fortifications;
-                squads[i].gameObject.SetActive(!state.ended && state.garrisonWorkers > 0 && defended);
-                PlaceBox(squads[i], Ground(cell), new Vector3(1.3f, height, 0.9f));
-                Tint(squads[i], GarrisonColor);
+                Color marker = state.protectedSector == i ? GarrisonColor : new Color(0.43f, 0.55f, 0.62f);
+                if (threatened)
+                    marker = state.battle.active ? RaidColor : RaidWarningColor;
+                Tint(markers[i], marker);
             }
         }
 
         internal void Reset()
         {
-            foreach (KeyValuePair<Vector2Int, GameObject> building in buildings)
+            foreach (KeyValuePair<Vector2Int, BuildingView> building in buildings)
             {
-                Object.Destroy(building.Value);
+                Object.Destroy(building.Value.Root);
                 grid.SetCellType(building.Key, CellType.Empty);
             }
 
@@ -281,10 +459,15 @@ namespace ColonyPrototype
             foreach (Renderer tile in trails.Values)
                 Object.Destroy(tile.gameObject);
             trails.Clear();
+            foreach (Renderer tile in raidTiles.Values)
+                Object.Destroy(tile.gameObject);
+            raidTiles.Clear();
+            raidAreaClosed = false;
 
             foreach (PersonView person in people.Values)
                 Object.Destroy(person.Body.gameObject);
             people.Clear();
+            ClearFighters();
 
             if (landingTile.gameObject.activeSelf)
             {
@@ -296,30 +479,54 @@ namespace ColonyPrototype
             foreach (Renderer marker in markers)
                 marker.gameObject.SetActive(false);
 
-            foreach (Renderer squad in squads)
-                squad.gameObject.SetActive(false);
         }
 
-        private GameObject CreateBuilding(BuildingKind kind, Vector2Int cell)
+        private BuildingView CreateBuilding(BuildingKind kind, Vector2Int cell)
         {
             var building = new GameObject($"{kind} {cell.x},{cell.y}");
             building.transform.SetParent(root, false);
-            Vector3 position = Ground(cell);
-            Vector3 size = MainShape(kind);
-            Color tint = BuildingColor(kind);
-            Renderer main = Box("Structure", building.transform);
-            PlaceBox(main, position, size);
-            Tint(main, tint);
-
-            if (kind != BuildingKind.Road)
+            return new BuildingView
             {
-                Renderer top = Box("Top", building.transform);
-                var cap = new Vector3(size.x * 0.72f, kind == BuildingKind.Farm ? 0.08f : 0.24f, size.z * 0.72f);
-                PlaceBox(top, position + Vector3.up * size.y, cap);
-                Tint(top, Color.Lerp(tint, Color.white, 0.27f));
+                Root = building,
+                Main = Box("Structure", building.transform),
+                Top = kind == BuildingKind.Road ? null : Box("Top", building.transform),
+                Ground = Ground(cell)
+            };
+        }
+
+        private void RenderBuilding(BuildingView view, ColonyBuilding building)
+        {
+            BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
+            int stage = building.IsComplete ? 2 : building.workLeft > plan.AssemblyWork ? 0 : 1;
+            if (view.Stage == stage)
+                return;
+
+            view.Stage = stage;
+            Vector3 size = MainShape(building.kind);
+            Color tint = BuildingColor(building.kind);
+            if (stage == 0)
+            {
+                size.y = 0.08f;
+                tint = new Color(0.59f, 0.52f, 0.40f);
+            }
+            else if (stage == 1)
+            {
+                size.y *= 0.56f;
+                tint = Color.Lerp(tint, RaidWarningColor, 0.4f);
             }
 
-            return building;
+            PlaceBox(view.Main, view.Ground, size);
+            Tint(view.Main, tint);
+            if (view.Top == null)
+                return;
+
+            view.Top.gameObject.SetActive(stage == 2);
+            if (stage == 2)
+            {
+                var cap = new Vector3(size.x * 0.72f, building.kind == BuildingKind.Farm ? 0.08f : 0.24f, size.z * 0.72f);
+                PlaceBox(view.Top, view.Ground + Vector3.up * size.y, cap);
+                Tint(view.Top, Color.Lerp(tint, Color.white, 0.27f));
+            }
         }
 
         private Vector3 Ground(Vector2Int cell)
@@ -384,6 +591,7 @@ namespace ColonyPrototype
                 case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);
                 case ColonyJob.Garrison: return GarrisonColor;
                 case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
+                case ColonyJob.Builder: return RaidWarningColor;
                 default: return new Color(0.91f, 0.9f, 0.8f);
             }
         }
