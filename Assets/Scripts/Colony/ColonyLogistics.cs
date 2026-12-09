@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace ColonyPrototype
 {
-    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder }
+    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor }
 
     [Serializable]
     public sealed class ColonyPerson
@@ -61,6 +61,7 @@ namespace ColonyPrototype
             public float Delay;
             public float DeliveryRetry;
             public int Goal = -1;
+            public ColonyBuilding GoalSite;
             public int RouteRevision = -1;
             public bool HasRoute;
             public bool AtAssignment;
@@ -109,10 +110,14 @@ namespace ColonyPrototype
                 if (building.kind == BuildingKind.Housing)
                     homes.Add(building);
 
-                if (building.kind != BuildingKind.Farm && building.kind != BuildingKind.Outpost)
-                    continue;
-
-                ColonyJob job = building.kind == BuildingKind.Farm ? ColonyJob.Farm : ColonyJob.Garrison;
+                ColonyJob job;
+                switch (building.kind)
+                {
+                    case BuildingKind.Farm: job = ColonyJob.Farm; break;
+                    case BuildingKind.Outpost: job = ColonyJob.Garrison; break;
+                    case BuildingKind.MeatProcessor: job = ColonyJob.Processor; break;
+                    default: continue;
+                }
                 int deployed = job == ColonyJob.Garrison ? DeployedAt(building) : 0;
                 for (int count = deployed; count < building.assignedWorkers; count++)
                     slots.Add((job, building));
@@ -195,12 +200,8 @@ namespace ColonyPrototype
 
         private int FindHousingEntrance(ColonyBuilding housing)
         {
-            int tile = Index(housing);
-            if (housing.x > 0 && !IsBlocked(tile - 1)) return tile - 1;
-            if (housing.x < MapSize - 1 && !IsBlocked(tile + 1)) return tile + 1;
-            if (housing.z > 0 && !IsBlocked(tile - MapSize)) return tile - MapSize;
-            if (housing.z < MapSize - 1 && !IsBlocked(tile + MapSize)) return tile + MapSize;
-            return Landing;
+            var resident = new Walker { Cell = Landing };
+            return PrepareRoute(resident, Index(housing), housing) ? resident.Route[resident.Route.Count - 1] : Landing;
         }
 
         public bool Advance(float seconds)
@@ -233,7 +234,7 @@ namespace ColonyPrototype
                 else
                 {
                     bool wasAtAssignment = walker.AtAssignment;
-                    changed |= Move(walker, WorkDestination(walker), seconds, out walker.AtAssignment);
+                    changed |= Move(walker, WorkDestination(walker), seconds, out walker.AtAssignment, walker.JobSite);
                     changed |= wasAtAssignment != walker.AtAssignment;
                 }
             }
@@ -413,9 +414,10 @@ namespace ColonyPrototype
                 return Move(walker, Landing, seconds, out _);
             }
 
-            int goal = walker.Delivery == Delivery.CollectHarvest || walker.Delivery == Delivery.SupplyOutpost
-                ? Index(walker.DeliverySite) : Landing;
-            if (!PrepareRoute(walker, goal))
+            ColonyBuilding site = walker.Delivery == Delivery.CollectHarvest || walker.Delivery == Delivery.SupplyOutpost
+                ? walker.DeliverySite : null;
+            int goal = site != null ? Index(site) : Landing;
+            if (!PrepareRoute(walker, goal, site))
             {
                 // A new building can cut off a route. Keep the bag and return to the depot.
                 walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
@@ -426,7 +428,7 @@ namespace ColonyPrototype
                 return false;
             }
 
-            bool changed = Move(walker, goal, seconds, out bool arrived);
+            bool changed = Move(walker, goal, seconds, out bool arrived, site);
             return arrived ? FinishLeg(walker) || changed : changed;
         }
 
@@ -448,7 +450,7 @@ namespace ColonyPrototype
                 int portion = Math.Min(remainingRations, building.assignedWorkers);
                 remainingRations -= portion;
                 if (AvailableWarehouseFood() <= 0 || building.foodStock >= portion ||
-                    !PrepareRoute(walker, Index(building)))
+                    !PrepareRoute(walker, Index(building), building))
                     continue;
 
                 walker.DeliverySite = building;
@@ -460,7 +462,7 @@ namespace ColonyPrototype
             foreach (ColonyBuilding building in state.buildings)
             {
                 if (!building.IsComplete || building.kind != BuildingKind.Farm || building.foodStock <= 0 ||
-                    state.food >= WarehouseCapacity || !PrepareRoute(walker, Index(building)))
+                    state.food >= WarehouseCapacity || !PrepareRoute(walker, Index(building), building))
                     continue;
 
                 walker.DeliverySite = building;
@@ -518,7 +520,7 @@ namespace ColonyPrototype
 
         private int AvailableWarehouseFood()
         {
-            int cityReserve = Math.Min(state.cityRations, state.population);
+            int cityReserve = Math.Max(0, Math.Min(state.cityRations, state.population) - state.preparedMeat);
             return Math.Max(0, state.food - cityReserve);
         }
 
@@ -556,7 +558,16 @@ namespace ColonyPrototype
             routeRevision++;
             Array.Clear(blocked, 0, blocked.Length);
             foreach (ColonyBuilding building in state.buildings)
-                blocked[Index(building)] = building.kind != BuildingKind.Road || !building.IsComplete;
+            {
+                if (building.kind == BuildingKind.Road && building.IsComplete)
+                    continue;
+                ColonyFootprint footprint = building.Footprint;
+                for (int z = footprint.MinZ; z <= footprint.MaxZ; z++)
+                {
+                    for (int x = footprint.MinX; x <= footprint.MaxX; x++)
+                        blocked[x + z * MapSize] = true;
+                }
+            }
 
             // A building replaces the track on its own tile.
             state.logistics.trails.RemoveAll(trail =>
@@ -579,7 +590,7 @@ namespace ColonyPrototype
             {
                 if (!building.IsComplete || building.assignedWorkers == 0 ||
                     (building.kind != BuildingKind.Farm && building.kind != BuildingKind.Outpost) ||
-                    !PrepareRoute(survey, Index(building)) || survey.Route.Count < 2)
+                    !PrepareRoute(survey, Index(building), building) || survey.Route.Count < 2)
                     continue;
 
                 int middle = survey.Route.Count / 2;
@@ -653,10 +664,10 @@ namespace ColonyPrototype
             return x >= 0 ? 1 : 2;
         }
 
-        private bool Move(Walker walker, int goal, float seconds, out bool arrived)
+        private bool Move(Walker walker, int goal, float seconds, out bool arrived, ColonyBuilding site = null)
         {
             arrived = false;
-            if (!PrepareRoute(walker, goal))
+            if (!PrepareRoute(walker, goal, site))
                 return false;
 
             bool moved = false;
@@ -700,12 +711,13 @@ namespace ColonyPrototype
                 state.logistics.trails.Add(new ColonyTrail { x = cell % MapSize, z = cell / MapSize });
         }
 
-        private bool PrepareRoute(Walker walker, int goal)
+        private bool PrepareRoute(Walker walker, int goal, ColonyBuilding site = null)
         {
-            if (walker.Goal == goal && walker.RouteRevision == routeRevision)
+            if (walker.Goal == goal && walker.GoalSite == site && walker.RouteRevision == routeRevision)
                 return walker.HasRoute;
 
             walker.Goal = goal;
+            walker.GoalSite = site;
             walker.RouteRevision = routeRevision;
             walker.Route.Clear();
             walker.NextStep = 0;
@@ -716,10 +728,12 @@ namespace ColonyPrototype
             int count = 1;
             searchQueue[0] = start;
             previous[start] = start;
+            ColonyFootprint footprint = site != null ? site.Footprint : default;
             while (head < count)
             {
                 int current = searchQueue[head++];
-                if (Reached(current, goal))
+                if (!IsBlocked(current) && (site == null ? current == goal :
+                    footprint.HasEntranceAt(current % MapSize, current / MapSize)))
                 {
                     while (current != start)
                     {
@@ -743,16 +757,6 @@ namespace ColonyPrototype
             }
 
             return false;
-        }
-
-        private bool Reached(int cell, int goal)
-        {
-            if (raidBlocked[cell])
-                return false;
-            if (!blocked[goal])
-                return cell == goal;
-
-            return Math.Abs(cell % MapSize - goal % MapSize) + Math.Abs(cell / MapSize - goal / MapSize) == 1;
         }
 
         private void Visit(int cell, int from, ref int count)

@@ -28,7 +28,10 @@ namespace ColonyPrototype
         private readonly float cellSize;
         private readonly Renderer[] markers = new Renderer[Sectors.Length];
         private readonly MaterialPropertyBlock color = new MaterialPropertyBlock();
-        private readonly Dictionary<Vector2Int, BuildingView> buildings = new Dictionary<Vector2Int, BuildingView>();
+        private readonly Dictionary<Vector2, BuildingView> buildings = new Dictionary<Vector2, BuildingView>();
+        private readonly HashSet<Vector2> visibleBuildings = new HashSet<Vector2>();
+        private readonly List<Vector2> removedBuildings = new List<Vector2>();
+        private readonly HashSet<Vector2Int> buildingCells = new HashSet<Vector2Int>();
         private readonly Dictionary<Vector2Int, Renderer> trails = new Dictionary<Vector2Int, Renderer>();
         private readonly Dictionary<Vector2Int, Renderer> raidTiles = new Dictionary<Vector2Int, Renderer>();
         private readonly Dictionary<int, PersonView> people = new Dictionary<int, PersonView>();
@@ -103,22 +106,26 @@ namespace ColonyPrototype
             Reset();
         }
 
-        internal bool TryPickCell(Ray ray, out Vector2Int cell)
+        internal bool TryPickPosition(Ray ray, bool snapToGrid, out ColonyFootprint footprint)
         {
-            cell = default;
+            footprint = default;
             if (!ground.Raycast(ray, out RaycastHit point, 500))
                 return false;
 
-            cell = grid.WorldToCell(point.point);
-            return grid.GetCellType(cell) != CellType.OutOfBounds;
+            Vector2Int cell = grid.WorldToCell(point.point);
+            if (grid.GetCellType(cell) == CellType.OutOfBounds)
+                return false;
+
+            footprint = snapToGrid ? new ColonyFootprint(cell.x, cell.y) :
+                new ColonyFootprint((point.point.x - cellOrigin.x) / cellSize, (point.point.z - cellOrigin.z) / cellSize);
+            return true;
         }
 
-        internal void ShowPreview(Vector2Int cell, BuildingKind kind, bool hasMaterials)
+        internal void ShowPreview(ColonyFootprint footprint, BuildingKind kind, bool canPlace)
         {
             preview.gameObject.SetActive(true);
-            PlaceBox(preview, Ground(cell), MainShape(kind));
-            bool clear = grid.IsCellFree(cell) && (!raidAreaClosed || !raidTiles.ContainsKey(cell));
-            Tint(preview, clear && hasMaterials ? BuildingColor(kind) : RaidColor);
+            PlaceBox(preview, Ground(footprint), MainShape(kind));
+            Tint(preview, canPlace ? BuildingColor(kind) : RaidColor);
         }
 
         internal void HidePreview()
@@ -135,40 +142,61 @@ namespace ColonyPrototype
             }
 
             occupied.Clear();
+            visibleBuildings.Clear();
             foreach (ColonyBuilding building in state.buildings)
             {
-                var cell = new Vector2Int(building.x, building.z);
-                occupied.Add(cell);
-                if (!buildings.TryGetValue(cell, out BuildingView view))
+                ColonyFootprint footprint = building.Footprint;
+                var position = new Vector2(footprint.X, footprint.Z);
+                visibleBuildings.Add(position);
+                if (!buildings.TryGetValue(position, out BuildingView view))
                 {
-                    view = CreateBuilding(building.kind, cell);
-                    buildings.Add(cell, view);
+                    view = CreateBuilding(building.kind, footprint);
+                    buildings.Add(position, view);
                 }
 
                 CellType type = building.kind == BuildingKind.Road && building.IsComplete ? CellType.Road : CellType.Building;
-                grid.SetCellType(cell, type);
+                MarkBuildingCells(footprint, type);
                 RenderBuilding(view, building);
             }
 
-            removed.Clear();
-            foreach (Vector2Int cell in buildings.Keys)
+            removedBuildings.Clear();
+            foreach (Vector2 position in buildings.Keys)
             {
-                if (!occupied.Contains(cell))
-                    removed.Add(cell);
+                if (!visibleBuildings.Contains(position))
+                    removedBuildings.Add(position);
             }
 
-            foreach (Vector2Int cell in removed)
+            foreach (Vector2 position in removedBuildings)
             {
-                Object.Destroy(buildings[cell].Root);
-                buildings.Remove(cell);
-                grid.SetCellType(cell, CellType.Empty);
+                Object.Destroy(buildings[position].Root);
+                buildings.Remove(position);
             }
+            foreach (Vector2Int cell in buildingCells)
+            {
+                if (!occupied.Contains(cell))
+                    grid.SetCellType(cell, CellType.Empty);
+            }
+            buildingCells.Clear();
+            buildingCells.UnionWith(occupied);
 
             RenderTrails(state.logistics.trails);
             RenderRaidArea(state.raidArea);
             RenderPeople(state.logistics.people);
             RenderBattle(state.battle);
             RenderFront(state);
+        }
+
+        private void MarkBuildingCells(ColonyFootprint footprint, CellType type)
+        {
+            for (int z = footprint.MinZ; z <= footprint.MaxZ; z++)
+            {
+                for (int x = footprint.MinX; x <= footprint.MaxX; x++)
+                {
+                    var cell = new Vector2Int(x, z);
+                    if (occupied.Add(cell) || type == CellType.Building)
+                        grid.SetCellType(cell, type);
+                }
+            }
         }
 
         private void RenderRaidArea(ColonyRaidArea area)
@@ -342,7 +370,7 @@ namespace ColonyPrototype
                     continue;
 
                 visiblePeople.Add(fighter.id);
-                Vector3 target = CombatPosition(fighter.x, fighter.z);
+                Vector3 target = Ground(fighter.x, fighter.z);
                 Vector3 direction = new Vector3(fighter.facingX, 0f, fighter.facingZ);
                 Quaternion rotation = Quaternion.LookRotation(direction.sqrMagnitude > 0.001f ? direction : Vector3.forward);
                 if (!fighters.TryGetValue(fighter.id, out FighterView view))
@@ -356,7 +384,7 @@ namespace ColonyPrototype
                 if (fighter.shot > view.LastShot)
                 {
                     view.LastShot = fighter.shot;
-                    DrawShot(view, target, CombatPosition(fighter.shotX, fighter.shotZ));
+                    DrawShot(view, target, Ground(fighter.shotX, fighter.shotZ));
                 }
             }
 
@@ -414,7 +442,7 @@ namespace ColonyPrototype
             view.TracerTime = 0.15f;
         }
 
-        private Vector3 CombatPosition(float x, float z)
+        private Vector3 Ground(float x, float z)
         {
             Vector3 point = cellOrigin + new Vector3(x * cellSize, 0f, z * cellSize);
             point.y = SurfaceHeight(point);
@@ -449,12 +477,11 @@ namespace ColonyPrototype
 
         internal void Reset()
         {
-            foreach (KeyValuePair<Vector2Int, BuildingView> building in buildings)
-            {
-                Object.Destroy(building.Value.Root);
-                grid.SetCellType(building.Key, CellType.Empty);
-            }
-
+            foreach (BuildingView building in buildings.Values)
+                Object.Destroy(building.Root);
+            foreach (Vector2Int cell in buildingCells)
+                grid.SetCellType(cell, CellType.Empty);
+            buildingCells.Clear();
             buildings.Clear();
             foreach (Renderer tile in trails.Values)
                 Object.Destroy(tile.gameObject);
@@ -481,16 +508,16 @@ namespace ColonyPrototype
 
         }
 
-        private BuildingView CreateBuilding(BuildingKind kind, Vector2Int cell)
+        private BuildingView CreateBuilding(BuildingKind kind, ColonyFootprint footprint)
         {
-            var building = new GameObject($"{kind} {cell.x},{cell.y}");
+            var building = new GameObject($"{kind} {footprint.X:F2},{footprint.Z:F2}");
             building.transform.SetParent(root, false);
             return new BuildingView
             {
                 Root = building,
                 Main = Box("Structure", building.transform),
                 Top = kind == BuildingKind.Road ? null : Box("Top", building.transform),
-                Ground = Ground(cell)
+                Ground = Ground(footprint)
             };
         }
 
@@ -536,6 +563,8 @@ namespace ColonyPrototype
             return position;
         }
 
+        private Vector3 Ground(ColonyFootprint footprint) => Ground(footprint.X, footprint.Z);
+
         private float SurfaceHeight(Vector3 position) => terrain.SampleHeight(position) + terrain.transform.position.y;
 
         private Renderer Box(string name, Transform parent)
@@ -569,6 +598,7 @@ namespace ColonyPrototype
                 case BuildingKind.Housing: return new Vector3(0.92f, 1.15f, 0.92f);
                 case BuildingKind.Farm: return new Vector3(0.92f, 0.31f, 0.92f);
                 case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
+                case BuildingKind.MeatProcessor: return new Vector3(0.92f, 0.78f, 0.92f);
                 default: return new Vector3(0.98f, 0.08f, 0.98f);
             }
         }
@@ -580,6 +610,7 @@ namespace ColonyPrototype
                 case BuildingKind.Housing: return new Color(0.39f, 0.66f, 0.86f);
                 case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);
                 case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
+                case BuildingKind.MeatProcessor: return new Color(0.68f, 0.49f, 0.72f);
                 default: return new Color(0.34f, 0.37f, 0.38f);
             }
         }
@@ -592,6 +623,7 @@ namespace ColonyPrototype
                 case ColonyJob.Garrison: return GarrisonColor;
                 case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
                 case ColonyJob.Builder: return RaidWarningColor;
+                case ColonyJob.Processor: return new Color(0.76f, 0.56f, 0.82f);
                 default: return new Color(0.91f, 0.9f, 0.8f);
             }
         }

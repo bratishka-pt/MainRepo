@@ -9,7 +9,7 @@ namespace ColonyPrototype
         private const float TickDuration = 15f;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 4;
+        private const int ProtocolVersion = 5;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -50,6 +50,7 @@ namespace ColonyPrototype
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected;
         public bool IsPlacing { get; private set; }
+        public bool SnapToGrid { get; private set; }
         public BuildingKind SelectedBuilding { get; private set; }
         public float ResumeLockedSeconds => mode == Mode.Guest && State != null && State.paused
             ? Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup) : 0;
@@ -135,6 +136,8 @@ namespace ColonyPrototype
             IsPlacing = false;
             map?.HidePreview();
         }
+
+        public void ToggleGrid() => SnapToGrid = !SnapToGrid;
 
         public void Send(ColonyCommand command)
         {
@@ -349,16 +352,25 @@ namespace ColonyPrototype
 
             Vector3 pointer = Input.mousePosition;
             if (hud.IsOverPanel(pointer) ||
-                !map.TryPickCell(mapCamera.ScreenPointToRay(pointer), out Vector2Int cell))
+                !map.TryPickPosition(mapCamera.ScreenPointToRay(pointer), SnapToGrid, out ColonyFootprint footprint))
             {
                 map.HidePreview();
                 return;
             }
 
-            BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
-            map.ShowPreview(cell, SelectedBuilding, plan != null && State.materials >= plan.Materials);
+            bool canPlace = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint) == null;
+            map.ShowPreview(footprint, SelectedBuilding, canPlace);
             if (Input.GetMouseButtonDown(0))
-                Send(new ColonyCommand { kind = CommandKind.Place, building = SelectedBuilding, x = cell.x, z = cell.y });
+                Send(new ColonyCommand
+                {
+                    kind = CommandKind.Place,
+                    building = SelectedBuilding,
+                    x = (int)footprint.X,
+                    z = (int)footprint.Z,
+                    freePlacement = !SnapToGrid,
+                    positionX = footprint.X,
+                    positionZ = footprint.Z
+                });
         }
 
         private void OnGUI() => hud.Draw(this);

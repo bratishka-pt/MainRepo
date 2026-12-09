@@ -15,7 +15,8 @@ namespace ColonyPrototype
         private static readonly Color Red = new Color(1f, 0.56f, 0.49f);
         private static readonly Color Green = new Color(0.57f, 0.82f, 0.64f);
         private static readonly string[] SectorNames = { "Север", "Восток", "Запад", "Резерв" };
-        private static readonly BuildingKind[] Buildable = { BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost };
+        private static readonly BuildingKind[] Buildable =
+            { BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost, BuildingKind.MeatProcessor };
 
         private Vector2 leftScroll;
         private Vector2 rightScroll;
@@ -33,9 +34,9 @@ namespace ColonyPrototype
         private GUIStyle number;
         private GUIStyle button;
 
-        private static int CounterColumns => Screen.width >= 660 ? 6 : 3;
+        private static int CounterColumns => Screen.width >= 920 ? 8 : 4;
         private static Rect HeaderRect => new Rect(Margin, Margin, Screen.width - Margin * 2f,
-            42f + 6 / CounterColumns * CounterHeight);
+            42f + 8 / CounterColumns * CounterHeight);
         private static Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - 66f), Screen.width - Margin * 2f, 58f);
         private static float SidebarY => HeaderRect.yMax + Margin;
         private static float SidebarHeight => Mathf.Max(0f, FooterRect.yMin - Margin - SidebarY);
@@ -189,23 +190,40 @@ namespace ColonyPrototype
             GUILayout.EndHorizontal();
             GUILayout.EndArea();
 
-            DrawCounter(area, 0, "Склад · еда", $"{state.food}");
+            DrawCounter(area, 0, "Простые пайки", $"{state.food}");
             DrawCounter(area, 1, "Урожай на фермах", $"{state.farmStock}");
             DrawCounter(area, 2, "Пайки на постах", $"{state.garrisonStock}");
             DrawCounter(area, 3, "Материалы", $"{state.materials}");
             DrawCounter(area, 4, "Жители / места", $"{state.population}/{state.housingCapacity}");
             DrawCounter(area, 5, "Чертежи", $"{state.blueprints}");
+            DrawCounter(area, 6, "Мясо · сыр. / гот.", $"{state.rawAlienMeat}/{state.preparedMeat}");
+            DrawSatisfaction(area, state.satisfaction);
+        }
+
+        private static Rect CounterRect(Rect header, int index)
+        {
+            int columns = CounterColumns;
+            float width = (header.width - 10f) / columns;
+            return new Rect(header.x + 5f + index % columns * width, header.y + 38f + index / columns * CounterHeight,
+                width - 4f, CounterHeight - 4f);
         }
 
         private void DrawCounter(Rect header, int index, string label, string value)
         {
-            int columns = CounterColumns;
-            float width = (header.width - 10f) / columns;
-            var card = new Rect(header.x + 5f + index % columns * width, header.y + 38f + index / columns * CounterHeight,
-                width - 4f, CounterHeight - 4f);
+            Rect card = CounterRect(header, index);
             Fill(card, Surface);
             GUI.Label(new Rect(card.x + 6f, card.y, card.width - 12f, 15f), label, quiet);
             GUI.Label(new Rect(card.x + 6f, card.y + 13f, card.width - 12f, 23f), value, number);
+        }
+
+        private void DrawSatisfaction(Rect header, int satisfaction)
+        {
+            DrawCounter(header, 7, "Довольство", $"{satisfaction}%");
+            Rect card = CounterRect(header, 7);
+            var meter = new Rect(card.x + 6f, card.yMax - 5f, card.width - 12f, 3f);
+            Fill(meter, Panel);
+            Color color = satisfaction < 30 ? Red : satisfaction < 60 ? Amber : Green;
+            Fill(new Rect(meter.x, meter.y, meter.width * satisfaction / 100f, meter.height), color);
         }
 
         private void DrawLeft(ColonyRuntime game, ColonyState state)
@@ -216,8 +234,13 @@ namespace ColonyPrototype
             if (game.Role != ColonyRole.Military && !state.ended)
             {
                 GUILayout.Label("Строительство", heading);
+                if (GUILayout.Button(game.SnapToGrid ? "Режим · по сетке" : "Режим · свободно", button))
+                    pendingAction = game.ToggleGrid;
                 foreach (BuildingKind kind in Buildable)
-                    DrawBuildButton(game, state, kind);
+                {
+                    if (kind != BuildingKind.MeatProcessor || state.HasResearch(ResearchKind.MeatProcessing))
+                        DrawBuildButton(game, state, kind);
+                }
                 if (game.IsPlacing && GUILayout.Button("Отменить размещение", button))
                     pendingAction = game.CancelPlacement;
                 GUILayout.Space(5f);
@@ -230,6 +253,11 @@ namespace ColonyPrototype
             GUILayout.Label(state.logistics.courierStatus, quiet);
             GUILayout.Label(state.farmStatus, quiet);
             GUILayout.Label(state.cityStatus, quiet);
+            GUILayout.Label($"Рацион за такт · простые {state.basicFoodEaten} · мясные {state.meatEaten}", quiet);
+            if (state.basicFoodEaten > 0 || state.meatEaten > 0)
+                GUILayout.Label("Простые пайки снижают довольство. Мясные повышают.", quiet);
+            if (state.HasResearch(ResearchKind.MeatProcessing))
+                GUILayout.Label($"Переработчики · на месте {state.processorWorkersPresent}/{state.processorWorkers} · готово за такт {state.meatPreparedThisTick}", body);
 
             if (game.Role != ColonyRole.Military && CanSend(game, state))
             {
@@ -368,7 +396,8 @@ namespace ColonyPrototype
             else if (game.IsPlacing)
             {
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(game.SelectedBuilding);
-                hint = $"«{plan.Name}» · {plan.Materials} мат. · до {plan.CrewLimit} строителей. ЛКМ — заложить стройку, Esc — отменить.";
+                string mode = game.SnapToGrid ? "по сетке" : "свободно";
+                hint = $"«{plan.Name}» · {plan.Materials} мат. · {mode}. ЛКМ — заложить стройку, Esc — отменить.";
                 style = alert;
             }
 
@@ -379,7 +408,7 @@ namespace ColonyPrototype
         {
             Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.02f, 0.04f, 0.05f, 0.66f));
             float width = Mathf.Min(650f, Screen.width - 2f * Margin);
-            float height = Mathf.Min(387f, Screen.height - 2f * Margin);
+            float height = Mathf.Min(420f, Screen.height - 2f * Margin);
             var area = new Rect((Screen.width - width) / 2f, (Screen.height - height) / 2f, width, height);
             Fill(area, Panel);
             GUI.BeginGroup(area);
@@ -389,21 +418,23 @@ namespace ColonyPrototype
             GUI.Label(new Rect(12f, 35f, width - 24f, 32f),
                 $"Чертежи · {state.blueprints}. Их приносит разведка.", body);
 
-            float contentWidth = width - 42f;
+            float contentWidth = Mathf.Max(550f, width - 42f);
             researchScroll = GUI.BeginScrollView(new Rect(12f, 67f, width - 24f, Mathf.Max(0f, height - 79f)),
-                researchScroll, new Rect(0f, 0f, contentWidth, 288f));
-            float cardWidth = Mathf.Min(275f, (contentWidth - 10f) * 0.5f);
+                researchScroll, new Rect(0f, 0f, contentWidth, 325f));
+            float cardWidth = (contentWidth - 20f) / 3f;
             float center = contentWidth * 0.5f;
-            var rootNode = new Rect(center - cardWidth * 0.5f, 4f, cardWidth, 119f);
-            var leftNode = new Rect(center - cardWidth - 5f, 154f, cardWidth, 127f);
-            var rightNode = new Rect(center + 5f, 154f, cardWidth, 127f);
-            Fill(new Rect(center - 1f, 123f, 2f, 16f), Muted);
-            Fill(new Rect(leftNode.center.x, 138f, rightNode.center.x - leftNode.center.x, 2f), Muted);
-            Fill(new Rect(leftNode.center.x - 1f, 138f, 2f, 16f), Muted);
-            Fill(new Rect(rightNode.center.x - 1f, 138f, 2f, 16f), Muted);
+            var rootNode = new Rect(center - cardWidth * 0.5f, 4f, cardWidth, 145f);
+            var leftNode = new Rect(0f, 176f, cardWidth, 145f);
+            var middleNode = new Rect(cardWidth + 10f, 176f, cardWidth, 145f);
+            var rightNode = new Rect(2f * (cardWidth + 10f), 176f, cardWidth, 145f);
+            Fill(new Rect(center - 1f, 149f, 2f, 27f), Muted);
+            Fill(new Rect(leftNode.center.x, 162f, rightNode.center.x - leftNode.center.x, 2f), Muted);
+            Fill(new Rect(leftNode.center.x - 1f, 162f, 2f, 14f), Muted);
+            Fill(new Rect(rightNode.center.x - 1f, 162f, 2f, 14f), Muted);
             DrawResearchNode(game, state, ResearchKind.FortifiedPositions, rootNode);
             DrawResearchNode(game, state, ResearchKind.FieldPacks, leftNode);
             DrawResearchNode(game, state, ResearchKind.ModularAssembly, rightNode);
+            DrawResearchNode(game, state, ResearchKind.MeatProcessing, middleNode);
             GUI.EndScrollView();
             GUI.EndGroup();
         }
@@ -413,14 +444,15 @@ namespace ColonyPrototype
             ResearchPlan plan = ColonyDevelopment.GetResearch(id);
             bool unlocked = state.HasResearch(id);
             bool active = state.activeResearch == (int)id;
-            bool prerequisiteMet = !plan.Requires.HasValue || state.HasResearch(plan.Requires.Value);
+            string requirement = ColonyDevelopment.ResearchRequirement(state, plan);
+            bool prerequisiteMet = requirement == null;
             Fill(card, Surface);
             Fill(new Rect(card.x, card.y, card.width, 3f), unlocked ? Green : active ? Amber : Muted);
             GUI.Label(new Rect(card.x + 7f, card.y + 6f, card.width - 14f, 35f), plan.Name, heading);
-            GUI.Label(new Rect(card.x + 7f, card.y + 40f, card.width - 14f, 35f), plan.Effect, quiet);
+            GUI.Label(new Rect(card.x + 7f, card.y + 40f, card.width - 14f, 48f), plan.Effect, quiet);
             string status = unlocked ? "Изучено" : active ? $"Осталось {state.researchEndsAtTick - state.tick} такт." :
-                prerequisiteMet ? $"{ResearchPlan.BlueprintCost} чертёж · {plan.Duration} такт." : "Требуются усиленные позиции";
-            GUI.Label(new Rect(card.x + 7f, card.y + 74f, card.width - 14f, 21f), status, active ? alert : quiet);
+                requirement ?? $"{ResearchPlan.BlueprintCost} чертёж · {plan.Duration} такт.";
+            GUI.Label(new Rect(card.x + 7f, card.y + 88f, card.width - 14f, 28f), status, active ? alert : quiet);
             bool wasEnabled = GUI.enabled;
             GUI.enabled = wasEnabled && game.Role != ColonyRole.Civilian && CanSend(game, state) && !unlocked &&
                 prerequisiteMet && state.activeResearch < 0 && state.blueprints >= ResearchPlan.BlueprintCost;
