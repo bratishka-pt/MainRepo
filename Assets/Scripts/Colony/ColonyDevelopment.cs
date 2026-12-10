@@ -2,7 +2,7 @@ using System;
 
 namespace ColonyPrototype
 {
-    public enum ResearchKind { FortifiedPositions, FieldPacks, ModularAssembly, MeatProcessing }
+    public enum ResearchKind { FortifiedPositions, FieldPacks, ModularAssembly, EnrichedFood }
 
     internal readonly struct ColonyFootprint
     {
@@ -57,16 +57,15 @@ namespace ColonyPrototype
         internal readonly string Effect;
         internal readonly ResearchKind? Requires;
         internal readonly int Duration;
-        internal readonly bool AfterFirstRaid;
-        internal const int BlueprintCost = 1;
+        internal readonly int BlueprintCost;
 
-        internal ResearchPlan(string name, string effect, ResearchKind? requires, int duration, bool afterFirstRaid = false)
+        internal ResearchPlan(string name, string effect, ResearchKind? requires, int duration, int blueprintCost = 1)
         {
             Name = name;
             Effect = effect;
             Requires = requires;
             Duration = duration;
-            AfterFirstRaid = afterFirstRaid;
+            BlueprintCost = blueprintCost;
         }
     }
 
@@ -82,7 +81,7 @@ namespace ColonyPrototype
             new BuildingPlan("Ферма", 12, 2, 4, 10),
             new BuildingPlan("Блокпост", 16, 2, 8, 16),
             new BuildingPlan("Дорога", 2, 1, 2, 3),
-            new BuildingPlan("Переработчик мяса", 10, 2, 5, 11),
+            new BuildingPlan("Пищевой пресс", 10, 2, 5, 11),
             new BuildingPlan("Модуль отдыха", 8, 2, 4, 8)
         };
 
@@ -91,8 +90,8 @@ namespace ColonyPrototype
             new ResearchPlan("Усиленные позиции", "+1 к стойкости каждого защитника в бою", null, 1),
             new ResearchPlan("Полевые ранцы", "+6 ед. к вместимости носильщика", ResearchKind.FortifiedPositions, 2),
             new ResearchPlan("Сборные конструкции", "+50% к скорости работы строителей", ResearchKind.FortifiedPositions, 2),
-            new ResearchPlan("Переработка мяса", "Открывает переработчик. Готовое мясо улучшает довольство.",
-                ResearchKind.FortifiedPositions, 2, afterFirstRaid: true)
+            new ResearchPlan("Обогащение пищи", "Открывает пищевой пресс. Улучшает питание и довольство.",
+                ResearchKind.FortifiedPositions, duration: 2, blueprintCost: 1)
         };
 
         internal static BuildingPlan GetBuilding(BuildingKind kind)
@@ -109,11 +108,20 @@ namespace ColonyPrototype
 
         internal static string ResearchRequirement(ColonyState state, ResearchPlan plan)
         {
-            if (plan.AfterFirstRaid && state.raidsSurvived + state.raidBreaches == 0)
-                return "После первого налёта";
             if (plan.Requires.HasValue && !state.HasResearch(plan.Requires.Value))
                 return $"Сначала «{GetResearch(plan.Requires.Value).Name}»";
             return null;
+        }
+
+        internal static string HousingError(ColonyState state)
+        {
+            if (state.population <= ColonySimulation.HousingResidents)
+                return "После оплаты жилого модуля в колонии должен остаться хотя бы один житель.";
+            int available = 0;
+            foreach (ColonyPerson person in state.logistics.people)
+                if (!person.detached && ++available >= ColonySimulation.HousingResidents)
+                    return null;
+            return "Дождитесь возвращения жителей с задания.";
         }
 
         internal static string PlacementError(ColonyState state, BuildingKind kind, ColonyFootprint footprint)
@@ -123,8 +131,8 @@ namespace ColonyPrototype
                 return "Неизвестный тип постройки.";
             if (!footprint.InsideMap)
                 return "Постройка выходит за пределы карты.";
-            if (kind == BuildingKind.MeatProcessor && !state.HasResearch(ResearchKind.MeatProcessing))
-                return "Сначала изучите переработку мяса.";
+            if (kind == BuildingKind.BrickPress && !state.HasResearch(ResearchKind.EnrichedFood))
+                return "Сначала изучите обогащение пищи.";
             if (state.buildings.Count >= MaxBuildings)
                 return "Достигнут предел построек сценария.";
             if (footprint.Overlaps(Landing) || state.buildings.Exists(building => footprint.Overlaps(building.Footprint)))
@@ -134,7 +142,7 @@ namespace ColonyPrototype
                 return "По перекрытому участку нельзя вести стройку.";
             if (state.materials < plan.Materials)
                 return $"Для проекта «{plan.Name}» нужно {plan.Materials} ед. материалов.";
-            return null;
+            return kind == BuildingKind.Housing ? HousingError(state) : null;
         }
     }
 }

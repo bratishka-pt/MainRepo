@@ -10,7 +10,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 7;
+        private const int ProtocolVersion = 9;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -28,6 +28,7 @@ namespace ColonyPrototype
             public MessageKind kind;
             public ColonyCommand command;
             public ColonyState state;
+            public ColonyRole guestRole;
             public string error;
             public float resumeLockSeconds;
         }
@@ -45,6 +46,11 @@ namespace ColonyPrototype
         private bool cameraWasEnabled;
         private bool ranInBackground;
         private int selectedPersonId;
+        private int selectedBuildingId = -1;
+        private ColonyRole GuestRole => Role == ColonyRole.Civilian ? ColonyRole.Military : ColonyRole.Civilian;
+        public bool InspectingLanding => selectedBuildingId == ColonyMapView.LandingId;
+        public ColonyBuilding InspectedBuilding => selectedBuildingId > 0
+            ? State?.buildings.Find(building => building.id == selectedBuildingId) : null;
 
         public ColonyState State { get; private set; }
         public ColonyRole Role { get; private set; } = ColonyRole.Solo;
@@ -52,6 +58,7 @@ namespace ColonyPrototype
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected;
         public bool IsPlacing { get; private set; }
+        public bool IsDemolishing { get; private set; }
         public bool SnapToGrid { get; private set; }
         public ColonyPerson SelectedPerson => selectedPersonId > 0
             ? State?.logistics.people.Find(person => person.id == selectedPersonId) : null;
@@ -66,10 +73,12 @@ namespace ColonyPrototype
             cameraWasEnabled = cameraMovement.enabled;
             cameraMovement.enabled = false;
             cameraMovement.IsPointerOverInterface = hud.IsOverPanel;
+            cameraMovement.CancelMapTool = CancelMapTool;
             mapCamera.transform.SetPositionAndRotation(new Vector3(48, 23, 35), Quaternion.Euler(53, 0, 0));
             ranInBackground = Application.runInBackground;
             Application.runInBackground = true;
             map = new ColonyMapView(grid, terrain, buildingMaterial, transform);
+            cameraMovement.ResolveMovement = map.ResolveCameraMovement;
         }
 
         public void StartSolo()
@@ -78,14 +87,16 @@ namespace ColonyPrototype
             CreateSimulation();
         }
 
-        public void StartHost(int port)
+        public void StartHost(int port, ColonyRole hostRole)
         {
-            Begin(Mode.Host, ColonyRole.Civilian);
+            if (hostRole != ColonyRole.Civilian && hostRole != ColonyRole.Military)
+                return;
+            Begin(Mode.Host, hostRole);
             try
             {
                 lan = ColonyLanSession.Host(port);
                 CreateSimulation();
-                Status = $"Ожидаем военного игрока на порту {port}.";
+                Status = $"Ожидаем второго игрока на порту {port}.";
             }
             catch (Exception error) when (error is SocketException || error is ArgumentException ||
                                           error is InvalidOperationException)
@@ -122,7 +133,7 @@ namespace ColonyPrototype
             mode = Mode.Menu;
             Status = "";
             CancelPlacement();
-            ClearPersonSelection();
+            ClearSelection();
             map.Reset();
             cameraMovement.enabled = false;
         }
@@ -132,20 +143,54 @@ namespace ColonyPrototype
             if (State == null || State.ended || Role == ColonyRole.Military)
                 return;
 
+            IsDemolishing = false;
             SelectedBuilding = kind;
             IsPlacing = true;
-            ClearPersonSelection();
+            ClearSelection();
+        }
+
+        public void ToggleDemolition()
+        {
+            if (State == null || State.ended || Role == ColonyRole.Military)
+                return;
+            bool enable = !IsDemolishing;
+            CancelPlacement();
+            ClearSelection();
+            IsDemolishing = enable;
+        }
+
+        public void ConfirmDemolition(int buildingId, int cost)
+        {
+            if (!IsDemolishing || InspectedBuilding?.id != buildingId)
+                return;
+            CancelPlacement();
+            ClearSelection();
+            Send(new ColonyCommand { kind = CommandKind.Demolish, value = buildingId, quotedCost = cost });
+        }
+
+        private bool CancelMapTool()
+        {
+            if (!IsPlacing && !IsDemolishing)
+                return false;
+            CancelPlacement();
+            ClearSelection();
+            return true;
         }
 
         public void CancelPlacement()
         {
+            IsDemolishing = false;
             IsPlacing = false;
             map?.HidePreview();
         }
 
         public void ToggleGrid() => SnapToGrid = !SnapToGrid;
 
-        public void ClearPersonSelection() => selectedPersonId = 0;
+        public void ClearSelection()
+        {
+            selectedPersonId = 0;
+            selectedBuildingId = -1;
+        }
 
         public void Send(ColonyCommand command)
         {
@@ -174,7 +219,7 @@ namespace ColonyPrototype
                 return;
             }
 
-            Status = mode == Mode.Host && !IsConnected ? "Ожидаем военного игрока." : "";
+            Status = mode == Mode.Host && !IsConnected ? "Ожидаем второго игрока." : "";
             PresentState();
         }
 
@@ -221,7 +266,7 @@ namespace ColonyPrototype
                 return true;
 
             float now = Time.realtimeSinceStartup;
-            if (!requestPause && role == ColonyRole.Military && guestMayResumeAt > now)
+            if (!requestPause && mode == Mode.Host && role != Role && guestMayResumeAt > now)
             {
                 error = $"Хост поставил паузу. Ожидайте ещё {Mathf.CeilToInt(guestMayResumeAt - now)} с.";
                 return false;
@@ -231,7 +276,7 @@ namespace ColonyPrototype
                 return false;
 
             // The host and the player who paused can resume immediately.
-            guestMayResumeAt = requestPause && role == ColonyRole.Civilian ? now + PauseReservation : 0;
+            guestMayResumeAt = requestPause && mode == Mode.Host && role == Role ? now + PauseReservation : 0;
             return true;
         }
 
@@ -243,6 +288,7 @@ namespace ColonyPrototype
                 {
                     kind = MessageKind.Snapshot,
                     state = State,
+                    guestRole = GuestRole,
                     resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup)
                 });
         }
@@ -259,7 +305,7 @@ namespace ColonyPrototype
             if (State == null)
                 return;
 
-            if (mode == Mode.Solo && Input.GetKeyDown(KeyCode.Space) && !State.ended)
+            if (Input.GetKeyDown(KeyCode.Space) && !State.ended && (mode == Mode.Solo || IsConnected))
                 Send(new ColonyCommand { kind = CommandKind.TogglePause });
 
             if (!State.paused && !State.ended && (mode == Mode.Solo || IsConnected))
@@ -341,8 +387,8 @@ namespace ColonyPrototype
 
             if (mode == Mode.Host && message.kind == MessageKind.Order && message.command != null)
             {
-                // Every request arriving from the LAN peer is a military order.
-                if (TryApply(ColonyRole.Military, message.command, out string error))
+                // The host assigns permissions independently of the payload.
+                if (TryApply(GuestRole, message.command, out string error))
                     PresentState();
                 else if (IsConnected)
                     SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = error });
@@ -351,6 +397,9 @@ namespace ColonyPrototype
             {
                 if (message.kind == MessageKind.Snapshot && message.state != null)
                 {
+                    if (message.guestRole != ColonyRole.Civilian && message.guestRole != ColonyRole.Military)
+                        return;
+                    Role = message.guestRole;
                     State = message.state;
                     guestMayResumeAt = Time.realtimeSinceStartup + message.resumeLockSeconds;
                     Status = "";
@@ -373,10 +422,8 @@ namespace ColonyPrototype
 
             if (Input.GetKeyDown(KeyCode.Escape))
             {
-                if (IsPlacing)
-                    CancelPlacement();
-                else
-                    ClearPersonSelection();
+                CancelPlacement();
+                ClearSelection();
                 return;
             }
 
@@ -388,12 +435,29 @@ namespace ColonyPrototype
             }
 
             Ray ray = mapCamera.ScreenPointToRay(pointer);
-            if (!IsPlacing)
+            bool clicked = Input.GetMouseButtonDown(0);
+            if (IsDemolishing)
             {
-                if (Input.GetMouseButtonDown(0))
-                    selectedPersonId = map.TryPickPerson(ray, out int id) ? id : 0;
+                if (State.ended)
+                    CancelMapTool();
+                else if (clicked)
+                {
+                    map.Pick(ray, out _, out int id);
+                    selectedBuildingId = id > 0 ? id : -1;
+                }
                 return;
             }
+            if (clicked)
+            {
+                map.Pick(ray, out selectedPersonId, out selectedBuildingId);
+                if (selectedPersonId > 0 || selectedBuildingId != -1)
+                {
+                    CancelPlacement();
+                    return;
+                }
+            }
+            if (!IsPlacing)
+                return;
             if (State.ended)
             {
                 CancelPlacement();
@@ -407,7 +471,7 @@ namespace ColonyPrototype
 
             bool canPlace = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint) == null;
             map.ShowPreview(footprint, SelectedBuilding, canPlace);
-            if (Input.GetMouseButtonDown(0))
+            if (clicked)
                 Send(new ColonyCommand
                 {
                     kind = CommandKind.Place,
@@ -429,6 +493,8 @@ namespace ColonyPrototype
             if (cameraMovement != null)
             {
                 cameraMovement.IsPointerOverInterface = null;
+                cameraMovement.CancelMapTool = null;
+                cameraMovement.ResolveMovement = null;
                 cameraMovement.enabled = cameraWasEnabled;
             }
             if (legacyInterface != null)

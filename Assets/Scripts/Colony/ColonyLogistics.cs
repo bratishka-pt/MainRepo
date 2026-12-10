@@ -40,7 +40,6 @@ namespace ColonyPrototype
     {
         public const int LandingX = 50;
         public const int LandingZ = 51;
-        public const int WarehouseCapacity = 150;
 
         private const int MapSize = ColonySimulation.MapSize;
         private const int CellCount = MapSize * MapSize;
@@ -52,7 +51,13 @@ namespace ColonyPrototype
         private const float TrailSpeed = 4.5f;
         private const float RestDuration = 3f;
         private const float RestReturnMargin = 1.5f;
-        private const float ArrivalTolerance = 0.0001f;
+        // Three lanes per tile leave a gap between 0.27-wide residents.
+        private const int Lanes = 3;
+        private const int Width = MapSize * Lanes;
+        private const int Nodes = Width * Width;
+        private readonly bool[] occupied = new bool[Nodes];
+        private readonly int[] pathParent = new int[Nodes];
+        private readonly int[] frontier = new int[Nodes];
         private static readonly int[] LandingNeighbors = { Landing - 1, Landing + 1, Landing - MapSize, Landing + MapSize };
 
         private enum Delivery { Idle, CollectHarvest, ReturnToWarehouse, CollectRations, SupplyOutpost }
@@ -78,7 +83,9 @@ namespace ColonyPrototype
             public bool ReturningFromRest;
             public int LastGuardRestTick = -1;
             public Deployment Deployment;
-            public int NextStep;
+            public int Node;
+            public float DistanceCredit;
+            public readonly Stack<int> Steps = new Stack<int>();
             public readonly List<int> Route = new List<int>();
         }
 
@@ -87,6 +94,8 @@ namespace ColonyPrototype
         private readonly IReadOnlyList<string> firstNames;
         private readonly IReadOnlyList<string> lastNames;
         private readonly Random identityRandom = new Random();
+        // Residents spent on housing keep their identity when food allows their return.
+        private readonly Queue<ColonyPerson> returningResidents = new Queue<ColonyPerson>();
         private readonly List<Walker> walkers = new List<Walker>();
         private readonly bool[] blocked = new bool[CellCount];
         private readonly bool[] raidBlocked = new bool[CellCount];
@@ -136,7 +145,7 @@ namespace ColonyPrototype
                 {
                     case BuildingKind.Farm: job = ColonyJob.Farm; break;
                     case BuildingKind.Outpost: job = ColonyJob.Garrison; break;
-                    case BuildingKind.MeatProcessor: job = ColonyJob.Processor; break;
+                    case BuildingKind.BrickPress: job = ColonyJob.Processor; break;
                     default: continue;
                 }
                 int deployed = job == ColonyJob.Garrison ? DeployedAt(building) : 0;
@@ -200,7 +209,14 @@ namespace ColonyPrototype
             }
 
             foreach (Walker walker in available)
+            {
                 RecoverBag(walker);
+                walker.Person.job = ColonyJob.Idle;
+                walker.Person.workplace = null;
+                walker.Person.resting = false;
+                returningResidents.Enqueue(walker.Person);
+            }
+            RebuildOccupancy();
             foreach (Walker walker in walkers)
             {
                 if (IsGuardOnBreak(walker) && WorkersAt(walker.JobSite, ColonyJob.Garrison) < DutyMinimum(walker.JobSite))
@@ -220,9 +236,27 @@ namespace ColonyPrototype
                 return existing;
             }
 
+            if (returningResidents.Count > 0)
+            {
+                ColonyPerson resident = returningResidents.Dequeue();
+                resident.x = LandingX;
+                resident.z = LandingZ;
+                return new Walker { Person = resident, Cell = Landing };
+            }
+
             int id = ++nextPersonId;
             int spawn = id > startingPopulation && homes.Count > 0
                 ? FindHousingEntrance(homes[(id - 1) % homes.Count]) : Landing;
+            if (id <= startingPopulation)
+            {
+                // Spread the initial group across nearby cells, leaving the depot accessible.
+                int side = (int)Math.Ceiling(Math.Sqrt(startingPopulation + 1));
+                int center = side / 2;
+                int index = id - 1;
+                if (index >= center * side + center)
+                    index++;
+                spawn += index % side - center + (index / side - center) * MapSize;
+            }
             return new Walker
             {
                 Person = new ColonyPerson
@@ -266,14 +300,14 @@ namespace ColonyPrototype
 
             string previousStatus = state.logistics.courierStatus;
             bool changed = false;
-            if (recoveredCargo > 0 && state.food < WarehouseCapacity)
+            if (recoveredCargo > 0)
             {
-                int stored = Math.Min(recoveredCargo, WarehouseCapacity - state.food);
-                state.food += stored;
-                recoveredCargo -= stored;
+                state.food += recoveredCargo;
+                recoveredCargo = 0;
                 changed = true;
             }
 
+            RebuildOccupancy();
             foreach (Walker walker in walkers)
             {
                 if (walker.Deployment != Deployment.None)
@@ -688,7 +722,7 @@ namespace ColonyPrototype
 
                 int portion = Math.Min(remainingRations, building.assignedWorkers);
                 remainingRations -= portion;
-                if (AvailableWarehouseFood() <= 0 || building.foodStock >= portion ||
+                if (state.food <= 0 || building.foodStock >= portion ||
                     !PrepareRoute(walker, Index(building), building))
                     continue;
 
@@ -701,7 +735,7 @@ namespace ColonyPrototype
             foreach (ColonyBuilding building in state.buildings)
             {
                 if (!building.IsComplete || building.kind != BuildingKind.Farm || building.foodStock <= 0 ||
-                    state.food >= WarehouseCapacity || !PrepareRoute(walker, Index(building), building))
+                    !PrepareRoute(walker, Index(building), building))
                     continue;
 
                 walker.DeliverySite = building;
@@ -720,24 +754,21 @@ namespace ColonyPrototype
             switch (walker.Delivery)
             {
                 case Delivery.CollectHarvest:
-                    amount = Math.Min(capacity, Math.Min(walker.DeliverySite.foodStock, WarehouseCapacity - state.food));
+                    amount = Math.Min(capacity, walker.DeliverySite.foodStock);
                     walker.DeliverySite.foodStock -= amount;
                     walker.Person.cargo = amount;
                     walker.Delivery = amount > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
-                    state.logistics.courierStatus = amount > 0 ? "Носильщик несёт брикеты на склад." : "Носильщик ждёт места на складе.";
+                    state.logistics.courierStatus = amount > 0 ? "Носильщик несёт брикеты на склад." : "Носильщик ждёт урожая.";
                     return amount > 0;
                 case Delivery.ReturnToWarehouse:
-                    amount = Math.Min(walker.Person.cargo, WarehouseCapacity - state.food);
-                    walker.Person.cargo -= amount;
+                    amount = walker.Person.cargo;
+                    walker.Person.cargo = 0;
                     state.food += amount;
-                    walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
-                    if (walker.Person.cargo > 0)
-                        state.logistics.courierStatus = "Носильщик ждёт места на складе.";
-                    else
-                        state.logistics.courierStatus = "Брикеты приняты на складе.";
+                    walker.Delivery = Delivery.Idle;
+                    state.logistics.courierStatus = "Брикеты приняты на складе.";
                     return amount > 0;
                 case Delivery.CollectRations:
-                    amount = Math.Min(capacity, Math.Min(AvailableWarehouseFood(), MissingRations(walker.DeliverySite)));
+                    amount = Math.Min(capacity, Math.Min(state.food, MissingRations(walker.DeliverySite)));
                     state.food -= amount;
                     walker.Person.cargo = amount;
                     walker.Delivery = amount > 0 ? Delivery.SupplyOutpost : Delivery.Idle;
@@ -757,10 +788,38 @@ namespace ColonyPrototype
             }
         }
 
-        private int AvailableWarehouseFood()
+        internal int FoodInTransit
         {
-            int cityReserve = Math.Max(0, Math.Min(state.cityRations, state.population) - state.preparedMeat);
-            return Math.Max(0, state.food - cityReserve);
+            get
+            {
+                int total = recoveredCargo;
+                foreach (Walker walker in walkers)
+                    total += walker.Person.cargo;
+                return total;
+            }
+        }
+
+        // All edible stocks count at day end, including a delivery still on the road.
+        internal int ConsumeFood(int demand)
+        {
+            Take(ref state.food, ref demand);
+            foreach (ColonyBuilding building in state.buildings)
+                if (building.kind == BuildingKind.Farm)
+                    Take(ref building.foodStock, ref demand);
+            Take(ref recoveredCargo, ref demand);
+            foreach (Walker walker in walkers)
+                Take(ref walker.Person.cargo, ref demand);
+            foreach (ColonyBuilding building in state.buildings)
+                if (building.kind == BuildingKind.Outpost)
+                    Take(ref building.foodStock, ref demand);
+            return demand;
+        }
+
+        private static void Take(ref int stock, ref int demand)
+        {
+            int amount = Math.Min(stock, demand);
+            stock -= amount;
+            demand -= amount;
         }
 
         private int MissingRations(ColonyBuilding destination)
@@ -784,6 +843,27 @@ namespace ColonyPrototype
         {
             recoveredCargo += walker.Person.cargo;
             walker.Person.cargo = 0;
+        }
+
+        internal void ReleaseSite(ColonyBuilding site)
+        {
+            foreach (Walker walker in walkers)
+            {
+                if (walker.RestSite == site)
+                    EndRest(walker);
+                if (walker.DeliverySite == site)
+                {
+                    walker.DeliverySite = null;
+                    walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
+                    walker.DeliveryRetry = 0f;
+                }
+                if (walker.GoalSite == site)
+                {
+                    walker.GoalSite = null;
+                    walker.Goal = -1;
+                    walker.Steps.Clear();
+                }
+            }
         }
 
         internal void RefreshBuildingObstacles() => RefreshObstacles(true);
@@ -880,9 +960,9 @@ namespace ColonyPrototype
                     if (walker.Person.job != ColonyJob.Courier)
                         continue;
 
-                    for (int step = walker.NextStep; step < walker.Route.Count; step++)
+                    foreach (int step in walker.Steps)
                     {
-                        if (!raidBlocked[walker.Route[step]])
+                        if (!raidBlocked[CellOf(step)])
                             continue;
 
                         state.logistics.courierStatus = "Носильщик ищет обход перекрытого участка.";
@@ -903,42 +983,148 @@ namespace ColonyPrototype
             return x >= 0 ? 1 : 2;
         }
 
+        private static int CellOf(int node) => node % Width / Lanes + node / Width / Lanes * MapSize;
+
+        private static void SetNode(Walker walker, int node)
+        {
+            walker.Node = node;
+            walker.Cell = CellOf(node);
+            walker.Person.x = (node % Width - 1) / (float)Lanes;
+            walker.Person.z = (node / Width - 1) / (float)Lanes;
+        }
+
+        private void RebuildOccupancy()
+        {
+            Array.Clear(occupied, 0, occupied.Length);
+            foreach (Walker walker in walkers)
+            {
+                if (walker.Deployment != Deployment.None)
+                    continue;
+                int x = Math.Clamp((int)Math.Round(walker.Person.x * Lanes) + 1, 0, Width - 1);
+                int z = Math.Clamp((int)Math.Round(walker.Person.z * Lanes) + 1, 0, Width - 1);
+                int node = x + z * Width;
+                if (occupied[node] || blocked[CellOf(node)])
+                {
+                    node = FindSpace(x, z);
+                    walker.Goal = -1;
+                }
+                SetNode(walker, node);
+                occupied[node] = true;
+            }
+        }
+
+        private int FindSpace(int x, int z)
+        {
+            for (int r = 1; r < Width; r++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    for (int dx = -r; dx <= r; dx++)
+                    {
+                        if (Math.Abs(dx) != r && Math.Abs(dz) != r)
+                            continue;
+                        if (x + dx < 0 || x + dx >= Width || z + dz < 0 || z + dz >= Width)
+                            continue;
+                        int node = x + dx + (z + dz) * Width;
+                        if (!occupied[node] && !IsBlocked(CellOf(node)))
+                            return node;
+                    }
+                }
+            }
+            throw new InvalidOperationException("На карте нет свободного места.");
+        }
+
+        private static bool AtGoal(Walker walker, int cell)
+        {
+            if (walker.Person.job == ColonyJob.Idle && walker.RestSite == null)
+            {
+                // Leave entrances and the depot free for workers and deliveries.
+                int distance = Math.Abs(cell % MapSize - walker.Goal % MapSize)
+                    + Math.Abs(cell / MapSize - walker.Goal / MapSize);
+                return distance >= 2 && distance <= 4 && cell != Landing;
+            }
+            return walker.GoalSite == null ? cell == walker.Goal :
+                walker.GoalSite.Footprint.HasEntranceAt(cell % MapSize, cell / MapSize);
+        }
+
         private bool Move(Walker walker, int goal, float seconds, out bool arrived, ColonyBuilding site = null)
         {
             arrived = false;
             if (!PrepareRoute(walker, goal, site))
                 return false;
 
+            float rate = walker.Person.job == ColonyJob.Courier ? state.WorkPercent / 100f : 1f;
+            float speed = visits[walker.Cell] >= TrailThreshold ? TrailSpeed : GroundSpeed;
+            walker.DistanceCredit += seconds * speed * rate * Lanes;
             bool moved = false;
-            float workRate = walker.Person.job == ColonyJob.Courier ? state.WorkPercent / 100f : 1f;
-            while (seconds > 0f && walker.NextStep < walker.Route.Count)
+            while (true)
             {
-                int next = walker.Route[walker.NextStep];
-                float x = next % MapSize;
-                float z = next / MapSize;
-                float dx = x - walker.Person.x;
-                float dz = z - walker.Person.z;
-                float distance = (float)Math.Sqrt(dx * dx + dz * dz);
-                float speed = (visits[next] >= TrailThreshold ? TrailSpeed : GroundSpeed) * workRate;
-                moved |= distance > ArrivalTolerance;
-                if (distance > seconds * speed + ArrivalTolerance)
+                arrived = !IsBlocked(walker.Cell) && AtGoal(walker, walker.Cell);
+                if (arrived)
+                    break;
+                if (walker.DistanceCredit < 1f)
+                    break;
+                if (walker.Steps.Count == 0 || occupied[walker.Steps.Peek()])
                 {
-                    walker.Person.x += dx * seconds * speed / distance;
-                    walker.Person.z += dz * seconds * speed / distance;
+                    if (!FindWalkablePath(walker))
+                    {
+                        walker.DistanceCredit = 0;
+                        break;
+                    }
+                }
+                int next = walker.Steps.Pop();
+                // Reserve traversed nodes until the next update. No swaps through another person.
+                occupied[next] = true;
+                if (CellOf(next) != walker.Cell)
+                    StepOn(CellOf(next));
+                SetNode(walker, next);
+                walker.DistanceCredit -= 1f;
+                moved = true;
+            }
+            if (arrived)
+                walker.DistanceCredit = 0;
+            return moved;
+        }
+
+        private bool FindWalkablePath(Walker walker)
+        {
+            walker.Steps.Clear();
+            Array.Fill(pathParent, -1);
+            int start = walker.Node;
+            pathParent[start] = start;
+            frontier[0] = start;
+            int count = 1;
+            for (int head = 0; head < count; head++)
+            {
+                int node = frontier[head];
+                int cell = CellOf(node);
+                if (!IsBlocked(cell) && AtGoal(walker, cell))
+                {
+                    while (node != start)
+                    {
+                        walker.Steps.Push(node);
+                        node = pathParent[node];
+                    }
                     return true;
                 }
 
-                walker.Person.x = x;
-                walker.Person.z = z;
-                seconds -= distance / speed;
-                if (walker.Cell != next)
-                    StepOn(next);
-                walker.Cell = next;
-                walker.NextStep++;
+                if (node % Width > 0) QueueNode(node - 1, node, ref count);
+                if (node % Width < Width - 1) QueueNode(node + 1, node, ref count);
+                if (node >= Width) QueueNode(node - Width, node, ref count);
+                if (node < Nodes - Width) QueueNode(node + Width, node, ref count);
             }
+            return false;
+        }
 
-            arrived = walker.NextStep == walker.Route.Count;
-            return moved;
+        private void QueueNode(int next, int from, ref int count)
+        {
+            if (occupied[next] || pathParent[next] >= 0)
+                return;
+            int cell = CellOf(next);
+            if (blocked[cell] || (raidBlocked[cell] && !raidBlocked[CellOf(from)]))
+                return;
+            pathParent[next] = from;
+            frontier[count++] = next;
         }
 
         private void StepOn(int cell)
@@ -960,7 +1146,7 @@ namespace ColonyPrototype
             walker.GoalSite = site;
             walker.RouteRevision = routeRevision;
             walker.Route.Clear();
-            walker.NextStep = 0;
+            walker.Steps.Clear();
             walker.HasRoute = false;
             int start = walker.Cell;
             Array.Fill(previous, -1);
@@ -981,7 +1167,7 @@ namespace ColonyPrototype
                         current = previous[current];
                     }
 
-                    // Finish any interrupted step back on the last traversed cell before pivoting.
+                    // The coarse route is also used to estimate travel time and mark supply trails.
                     walker.Route.Add(start);
                     walker.Route.Reverse();
                     walker.HasRoute = true;

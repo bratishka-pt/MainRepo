@@ -311,7 +311,7 @@ Camera:
     y: 0
     width: 1
     height: 1
-  near clip plane: 0.3
+  near clip plane: 0.025
   far clip plane: 1000
   field of view: 60
   orthographic: 0
@@ -403,10 +403,8 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::CameraMovement
   moveSpeed: 25
-  fastMultiplier: 2.5
   dragSpeed: 0.6
-  zoomSpeed: 350
-  minHeight: 12
+  zoomSpeed: 420
   maxHeight: 80
   rotationSpeed: 140
   minPitch: 35

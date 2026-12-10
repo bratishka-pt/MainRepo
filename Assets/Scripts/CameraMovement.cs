@@ -7,8 +7,7 @@ public class CameraMovement : MonoBehaviour
     [SerializeField] float dragSpeed = 0.6f;
 
     [Header("Zoom")]
-    [SerializeField] float zoomSpeed = 800f;
-    [SerializeField] float minHeight = 12f;
+    [SerializeField] float zoomSpeed = 420f;
     [SerializeField] float maxHeight = 80f;
 
     [Header("Rotation")]
@@ -26,6 +25,8 @@ public class CameraMovement : MonoBehaviour
     bool previousCursorVisibility;
 
     public System.Func<Vector2, bool> IsPointerOverInterface { get; set; }
+    public System.Func<Vector3, Vector3, Vector3> ResolveMovement { get; set; }
+    public System.Func<bool> CancelMapTool { get; set; }
     public bool IsFreelyRotating { get; private set; }
 
     void Start()
@@ -37,6 +38,7 @@ public class CameraMovement : MonoBehaviour
 
     void Update()
     {
+        Vector3 start = transform.position;
         bool usePointer = IsPointerOverInterface?.Invoke(Input.mousePosition) != true;
         UpdateRotationMode(usePointer);
         MoveWithKeyboard();
@@ -45,7 +47,7 @@ public class CameraMovement : MonoBehaviour
         RotateCamera();
         if (usePointer && !IsFreelyRotating)
             ZoomCamera();
-        ClampPosition();
+        ClampPosition(start);
     }
 
     void UpdateRotationMode(bool usePointer)
@@ -60,7 +62,7 @@ public class CameraMovement : MonoBehaviour
 
         if (IsFreelyRotating)
             StopFreeRotation();
-        else if (usePointer)
+        else if (usePointer && CancelMapTool?.Invoke() != true)
         {
             previousCursorLock = Cursor.lockState;
             previousCursorVisibility = Cursor.visible;
@@ -144,12 +146,19 @@ public class CameraMovement : MonoBehaviour
         transform.position += transform.forward * scroll * zoomSpeed * Time.deltaTime;
     }
 
-    void ClampPosition()
+    void ClampPosition(Vector3 start)
     {
         Vector3 position = transform.position;
         position.x = Mathf.Clamp(position.x, minBounds.x, maxBounds.x);
-        position.y = Mathf.Clamp(position.y, minHeight, maxHeight);
+        position.y = Mathf.Min(position.y, maxHeight);
         position.z = Mathf.Clamp(position.z, minBounds.y, maxBounds.y);
-        transform.position = position;
+        transform.position = ResolveMovement != null ? ResolveMovement(start, position) : position;
+    }
+
+    // Construction and LAN snapshots may change the surface after Update.
+    void LateUpdate()
+    {
+        if (ResolveMovement != null)
+            transform.position = ResolveMovement(transform.position, transform.position);
     }
 }

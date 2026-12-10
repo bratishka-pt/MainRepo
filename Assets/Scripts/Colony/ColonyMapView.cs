@@ -7,6 +7,7 @@ namespace ColonyPrototype
 {
     internal sealed class ColonyMapView : IDisposable
     {
+        internal const int LandingId = -2;
         private static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
         private static readonly Vector2Int[] Sectors =
         {
@@ -47,6 +48,7 @@ namespace ColonyPrototype
 
         private sealed class BuildingView
         {
+            public int Id;
             public GameObject Root;
             public Renderer Main;
             public Renderer Top;
@@ -128,15 +130,20 @@ namespace ColonyPrototype
             return true;
         }
 
-        internal bool TryPickPerson(Ray ray, out int id)
+        internal void Pick(Ray ray, out int id, out int buildingId)
         {
+            buildingId = -1;
             id = 0;
             float distance = ground.Raycast(ray, out RaycastHit terrainHit, 500) ? terrainHit.distance : 500f;
+            if (landingTile.gameObject.activeSelf && HitBefore(ray, landingTile.bounds, ref distance))
+                buildingId = LandingId;
             foreach (BuildingView building in buildings.Values)
             {
-                HitBefore(ray, building.Main.bounds, ref distance);
-                if (building.Top != null && building.Top.gameObject.activeSelf)
-                    HitBefore(ray, building.Top.bounds, ref distance);
+                if (HitBefore(ray, building.Main.bounds, ref distance))
+                    buildingId = building.Id;
+                if (building.Top != null && building.Top.gameObject.activeSelf &&
+                    HitBefore(ray, building.Top.bounds, ref distance))
+                    buildingId = building.Id;
             }
 
             foreach (KeyValuePair<int, PersonView> entry in people)
@@ -156,7 +163,73 @@ namespace ColonyPrototype
                     id = entry.Key;
             }
 
-            return id > 0;
+            if (id > 0)
+                buildingId = -1;
+        }
+
+        // Buildings are rendered as boxes without colliders. Use the same live bounds for
+        // picking and camera movement, including foundations, roof caps and the landing pad.
+        private const float Clearance = 0.08f;
+
+        internal Vector3 ResolveCameraMovement(Vector3 from, Vector3 to)
+        {
+            Vector3 delta = to - from;
+            if (delta.sqrMagnitude < 0.0000001f)
+            {
+                from.y = Mathf.Max(from.y, CameraFloor(from));
+                return from;
+            }
+            int steps = Mathf.Max(1, Mathf.CeilToInt(delta.magnitude / 0.1f));
+            Vector3 step = delta / steps;
+            float floor = CameraFloor(from);
+            from.y = Mathf.Max(from.y, floor);
+            for (int i = 0; i < steps; i++)
+            {
+                if (step.x != 0f)
+                    Slide(ref from, Vector3.right * step.x, ref floor);
+                if (step.z != 0f)
+                    Slide(ref from, Vector3.forward * step.z, ref floor);
+                float dy = step.y;
+                if (dy < 0f)
+                    dy = Mathf.Max(dy, -(from.y - floor) * 0.45f);
+                from.y = Mathf.Max(floor, from.y + dy);
+                if (dy < 0f && from.y - floor < 0.001f)
+                    from.y = floor;
+            }
+            return from;
+        }
+
+        private void Slide(ref Vector3 position, Vector3 step, ref float floor)
+        {
+            Vector3 candidate = position + step;
+            float nextFloor = CameraFloor(candidate);
+            if (nextFloor > position.y + 0.0001f)
+                return;
+            position = candidate;
+            floor = nextFloor;
+        }
+
+        private float CameraFloor(Vector3 point)
+        {
+            float height = SurfaceHeight(point);
+            if (landingTile.gameObject.activeSelf)
+                IncludeRoof(landingTile.bounds, point, ref height);
+            foreach (BuildingView view in buildings.Values)
+            {
+                IncludeRoof(view.Main.bounds, point, ref height);
+                if (view.Top != null && view.Top.gameObject.activeSelf)
+                    IncludeRoof(view.Top.bounds, point, ref height);
+            }
+            return height + Clearance;
+        }
+
+        private static void IncludeRoof(Bounds bounds, Vector3 point, ref float height)
+        {
+            Vector3 min = bounds.min;
+            Vector3 max = bounds.max;
+            if (point.x >= min.x - Clearance && point.x <= max.x + Clearance &&
+                point.z >= min.z - Clearance && point.z <= max.z + Clearance)
+                height = Mathf.Max(height, max.y);
         }
 
         private static bool HitBefore(Ray ray, Bounds bounds, ref float nearest)
@@ -205,8 +278,9 @@ namespace ColonyPrototype
 
             occupied.Clear();
             visibleBuildings.Clear();
-            foreach (ColonyBuilding building in state.buildings)
+            for (int i = 0; i < state.buildings.Count; i++)
             {
+                ColonyBuilding building = state.buildings[i];
                 ColonyFootprint footprint = building.Footprint;
                 var position = new Vector2(footprint.X, footprint.Z);
                 visibleBuildings.Add(position);
@@ -218,6 +292,7 @@ namespace ColonyPrototype
 
                 CellType type = building.kind == BuildingKind.Road && building.IsComplete ? CellType.Road : CellType.Building;
                 MarkBuildingCells(footprint, type);
+                view.Id = building.id;
                 RenderBuilding(view, building);
             }
 
@@ -243,7 +318,7 @@ namespace ColonyPrototype
 
             RenderTrails(state.logistics.trails);
             RenderRaidArea(state.raidArea);
-            RenderPeople(state.logistics.people);
+            RenderPeople(state.logistics.people, state.paused || state.ended);
             RenderBattle(state.battle);
             RenderFront(state);
         }
@@ -330,7 +405,7 @@ namespace ColonyPrototype
             }
         }
 
-        private void RenderPeople(List<ColonyPerson> personState)
+        private void RenderPeople(List<ColonyPerson> personState, bool snap)
         {
             visiblePeople.Clear();
             foreach (ColonyPerson person in personState)
@@ -354,6 +429,10 @@ namespace ColonyPrototype
                     people.Add(person.id, view);
                 }
 
+                if (snap)
+                    view.Body.transform.position = target;
+                else if (target != view.Target)
+                    view.Body.transform.position = view.Target;
                 view.Target = target;
                 if (view.Job != person.job || view.Resting != person.resting)
                 {
@@ -383,14 +462,6 @@ namespace ColonyPrototype
         {
             Vector3 position = cellOrigin + new Vector3(person.x * cellSize, 0, person.z * cellSize);
             bool onLandingTile = Mathf.Abs(person.x - Landing.x) < 0.45f && Mathf.Abs(person.z - Landing.y) < 0.45f;
-            if (person.job != ColonyJob.Courier)
-            {
-                const int PositionsAroundTile = 8;
-                float angle = (person.id % PositionsAroundTile) * (2f * Mathf.PI / PositionsAroundTile);
-                float radius = (onLandingTile ? 0.36f : 0.25f) * cellSize;
-                position += new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * radius;
-            }
-
             position.y = SurfaceHeight(position) + PersonSize.y * 0.5f;
             if (onLandingTile)
                 position.y += landingTile.transform.localScale.y;
@@ -403,7 +474,26 @@ namespace ColonyPrototype
             foreach (PersonView view in people.Values)
             {
                 Transform body = view.Body.transform;
-                body.position = Vector3.Lerp(body.position, view.Target, blend);
+                if (body.position == view.Target)
+                    continue;
+                Vector3 next = Vector3.MoveTowards(body.position, view.Target, dt * 6f);
+                // A slow frame or two LAN updates at once can skip a corner of the route.
+                // Keep interpolated bodies separate as well as their simulation destinations.
+                foreach (PersonView other in people.Values)
+                {
+                    if (other == view)
+                        continue;
+                    Vector3 gap = other.Body.transform.position - next;
+                    if (Mathf.Abs(gap.x) < PersonSize.x && Mathf.Abs(gap.z) < PersonSize.z)
+                    {
+                        // Never let a delayed frame leave two views waiting for each other.
+                        foreach (PersonView resident in people.Values)
+                            resident.Body.transform.position = resident.Target;
+                        next = view.Target;
+                        break;
+                    }
+                }
+                body.position = next;
             }
             foreach (FighterView view in fighters.Values)
             {
@@ -663,7 +753,7 @@ namespace ColonyPrototype
                 case BuildingKind.Housing: return new Vector3(0.92f, 1.15f, 0.92f);
                 case BuildingKind.Farm: return new Vector3(0.92f, 0.31f, 0.92f);
                 case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
-                case BuildingKind.MeatProcessor: return new Vector3(0.92f, 0.78f, 0.92f);
+                case BuildingKind.BrickPress: return new Vector3(0.92f, 0.78f, 0.92f);
                 case BuildingKind.Recreation: return new Vector3(0.86f, 0.56f, 0.86f);
                 default: return new Vector3(0.98f, 0.08f, 0.98f);
             }
@@ -676,7 +766,7 @@ namespace ColonyPrototype
                 case BuildingKind.Housing: return new Color(0.39f, 0.66f, 0.86f);
                 case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);
                 case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
-                case BuildingKind.MeatProcessor: return new Color(0.68f, 0.49f, 0.72f);
+                case BuildingKind.BrickPress: return new Color(0.68f, 0.49f, 0.72f);
                 case BuildingKind.Recreation: return new Color(0.26f, 0.62f, 0.54f);
                 default: return new Color(0.34f, 0.37f, 0.38f);
             }
