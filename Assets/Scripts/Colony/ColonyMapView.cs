@@ -679,14 +679,19 @@ namespace ColonyPrototype
         private void RenderBuilding(BuildingView view, ColonyBuilding building)
         {
             BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
-            int stage = building.IsComplete ? 2 : building.workLeft > plan.AssemblyWork ? 0 : 1;
+            int stage = building.IsBlueprint ? 3 : building.IsComplete ? 2 : building.workLeft > plan.AssemblyWork ? 0 : 1;
             if (view.Stage == stage)
                 return;
 
             view.Stage = stage;
             Vector3 size = MainShape(building.kind);
             Color tint = BuildingColor(building.kind);
-            if (stage == 0)
+            if (stage == 3)
+            {
+                size.y = 0.04f;
+                tint = new Color(0.39f, 0.55f, 0.61f);
+            }
+            else if (stage == 0)
             {
                 size.y = 0.08f;
                 tint = new Color(0.59f, 0.52f, 0.40f);
@@ -755,6 +760,10 @@ namespace ColonyPrototype
                 case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
                 case BuildingKind.BrickPress: return new Vector3(0.92f, 0.78f, 0.92f);
                 case BuildingKind.Recreation: return new Vector3(0.86f, 0.56f, 0.86f);
+                case BuildingKind.Quarry: return new Vector3(0.92f, 0.30f, 0.92f);
+                case BuildingKind.Workshop: return new Vector3(0.90f, 0.78f, 0.88f);
+                case BuildingKind.Foundry: return new Vector3(0.92f, 1.12f, 0.92f);
+                case BuildingKind.WindGenerator: return new Vector3(0.58f, 1.70f, 0.58f);
                 default: return new Vector3(0.98f, 0.08f, 0.98f);
             }
         }
@@ -768,6 +777,10 @@ namespace ColonyPrototype
                 case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
                 case BuildingKind.BrickPress: return new Color(0.68f, 0.49f, 0.72f);
                 case BuildingKind.Recreation: return new Color(0.26f, 0.62f, 0.54f);
+                case BuildingKind.Quarry: return new Color(0.56f, 0.49f, 0.39f);
+                case BuildingKind.Workshop: return new Color(0.67f, 0.45f, 0.31f);
+                case BuildingKind.Foundry: return new Color(0.57f, 0.35f, 0.31f);
+                case BuildingKind.WindGenerator: return new Color(0.55f, 0.73f, 0.76f);
                 default: return new Color(0.34f, 0.37f, 0.38f);
             }
         }
@@ -782,8 +795,10 @@ namespace ColonyPrototype
                 case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);
                 case ColonyJob.Garrison: return GarrisonColor;
                 case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
+                case ColonyJob.IndustryCourier: return new Color(0.68f, 0.64f, 0.92f);
                 case ColonyJob.Builder: return RaidWarningColor;
                 case ColonyJob.Processor: return new Color(0.76f, 0.56f, 0.82f);
+                case ColonyJob.Industry: return new Color(0.84f, 0.68f, 0.48f);
                 default: return new Color(0.91f, 0.9f, 0.8f);
             }
         }

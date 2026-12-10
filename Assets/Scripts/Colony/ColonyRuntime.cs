@@ -10,7 +10,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 9;
+        private const int ProtocolVersion = 12;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;

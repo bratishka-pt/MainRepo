@@ -3,7 +3,8 @@ using System.Collections.Generic;
 
 namespace ColonyPrototype
 {
-    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor }
+    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier }
+    public enum ColonyCargo { Food, Raw, Materials, Metal }
 
     [Serializable]
     public sealed class ColonyPerson
@@ -17,6 +18,7 @@ namespace ColonyPrototype
         public float z;
         public ColonyJob job;
         public int cargo;
+        public ColonyCargo cargoKind;
         public bool detached;
         public bool resting;
     }
@@ -34,6 +36,7 @@ namespace ColonyPrototype
         public List<ColonyPerson> people = new List<ColonyPerson>();
         public List<ColonyTrail> trails = new List<ColonyTrail>();
         public string courierStatus = "Работа для носильщика появится после постройки фермы или блокпоста.";
+        public string industryCourierStatus = "Промышленных грузов пока нет.";
     }
 
     public sealed class ColonyLogistics
@@ -46,6 +49,7 @@ namespace ColonyPrototype
         private const int Landing = LandingX + LandingZ * MapSize;
         private const int BagCapacity = 14;
         private const int ExpandedBagCapacity = 20;
+        private const int FactoryRawBuffer = 8;
         private const byte TrailThreshold = 3;
         private const float GroundSpeed = 2.7f;
         private const float TrailSpeed = 4.5f;
@@ -60,8 +64,21 @@ namespace ColonyPrototype
         private readonly int[] frontier = new int[Nodes];
         private static readonly int[] LandingNeighbors = { Landing - 1, Landing + 1, Landing - MapSize, Landing + MapSize };
 
-        private enum Delivery { Idle, CollectHarvest, ReturnToWarehouse, CollectRations, SupplyOutpost }
+        private enum Delivery
+        {
+            Idle, CollectHarvest, ReturnToWarehouse, CollectRations, SupplyOutpost,
+            CollectRaw, CollectStoredRaw, SupplyIndustry, CollectProduct, RecoverIndustryCargo,
+            CollectConstruction, SupplyConstruction
+        }
         private enum Deployment { None, Sortie, Battle }
+
+        private sealed class CargoPile
+        {
+            public int Cell;
+            public ColonyCargo Kind;
+            public int Amount;
+            public ColonyBuilding ConstructionOrder;
+        }
 
         private sealed class Walker
         {
@@ -69,6 +86,13 @@ namespace ColonyPrototype
             public ColonyBuilding JobSite;
             public ColonyBuilding RestSite;
             public ColonyBuilding DeliverySite;
+            public ColonyBuilding RawDestination;
+            public CargoPile CargoToRecover;
+            public ColonyBuilding ConstructionCargoSite;
+            public int PickupCell;
+            public int LastRawDestination;
+            public int LastProductSource;
+            public bool PreferProducts;
             public int Cell;
             public Delivery Delivery;
             public float Delay;
@@ -97,6 +121,7 @@ namespace ColonyPrototype
         // Residents spent on housing keep their identity when food allows their return.
         private readonly Queue<ColonyPerson> returningResidents = new Queue<ColonyPerson>();
         private readonly List<Walker> walkers = new List<Walker>();
+        private readonly List<CargoPile> industrySalvage = new List<CargoPile>();
         private readonly bool[] blocked = new bool[CellCount];
         private readonly bool[] raidBlocked = new bool[CellCount];
         private readonly byte[] visits = new byte[CellCount];
@@ -107,6 +132,7 @@ namespace ColonyPrototype
         private int nextPersonId;
         private int recoveredCargo;
         private int completedRestVisits;
+        private bool suppliedConstruction;
 
         public ColonyLogistics(ColonyState state) : this(state, null, null)
         {
@@ -126,6 +152,8 @@ namespace ColonyPrototype
             var slots = new List<(ColonyJob job, ColonyBuilding site)>(state.population);
             if (state.courierWorkers > 0 && state.population > 0)
                 slots.Add((ColonyJob.Courier, null));
+            if (state.industryCourierWorkers > 0)
+                slots.Add((ColonyJob.IndustryCourier, null));
 
             var homes = new List<ColonyBuilding>();
             foreach (ColonyBuilding building in state.buildings)
@@ -146,6 +174,10 @@ namespace ColonyPrototype
                     case BuildingKind.Farm: job = ColonyJob.Farm; break;
                     case BuildingKind.Outpost: job = ColonyJob.Garrison; break;
                     case BuildingKind.BrickPress: job = ColonyJob.Processor; break;
+                    case BuildingKind.Quarry:
+                    case BuildingKind.Workshop:
+                    case BuildingKind.Foundry:
+                    case BuildingKind.WindGenerator: job = ColonyJob.Industry; break;
                     default: continue;
                 }
                 int deployed = job == ColonyJob.Garrison ? DeployedAt(building) : 0;
@@ -194,9 +226,6 @@ namespace ColonyPrototype
                     walker.Person.job = job;
                     walker.JobSite = site;
                     walker.Person.workplace = Workplace(job, site);
-                    walker.Delivery = Delivery.Idle;
-                    walker.DeliverySite = null;
-                    walker.DeliveryRetry = 0f;
                     walker.Goal = -1;
                     walker.AtAssignment = false;
                     walker.Rationed = false;
@@ -225,6 +254,11 @@ namespace ColonyPrototype
 
             if (state.courierWorkers == 0)
                 state.logistics.courierStatus = "Для доставки нужна ферма или блокпост и свободный колонист.";
+            if (state.industryCourierWorkers == 0)
+                state.logistics.industryCourierStatus = HasIndustryCargo || state.buildings.Exists(building =>
+                    (building.IsComplete && HandlesIndustryCargo(building.kind)) ||
+                    (!building.IsComplete && !building.HasConstructionSupplies))
+                    ? "Нужен носильщик для стройки или производства." : "Грузов для стройки и производства пока нет.";
         }
 
         private Walker TakeWalker(List<Walker> available, List<ColonyBuilding> homes)
@@ -279,7 +313,9 @@ namespace ColonyPrototype
         private static string Workplace(ColonyJob job, ColonyBuilding site)
         {
             if (job == ColonyJob.Courier)
-                return "Склад корабля";
+                return "Продовольственный склад";
+            if (job == ColonyJob.IndustryCourier)
+                return "Строительные и промышленные перевозки";
             if (job == ColonyJob.Idle || site == null)
                 return null;
 
@@ -299,6 +335,7 @@ namespace ColonyPrototype
                 return false;
 
             string previousStatus = state.logistics.courierStatus;
+            string previousIndustryStatus = state.logistics.industryCourierStatus;
             bool changed = false;
             if (recoveredCargo > 0)
             {
@@ -320,7 +357,7 @@ namespace ColonyPrototype
 
                 if (walker.RestSite != null)
                     changed |= AdvanceRest(walker, seconds);
-                else if (walker.Person.job == ColonyJob.Courier)
+                else if (IsCourier(walker.Person.job))
                     changed |= AdvanceCourier(walker, seconds);
                 else
                 {
@@ -332,7 +369,8 @@ namespace ColonyPrototype
                 }
             }
 
-            return changed || previousStatus != state.logistics.courierStatus;
+            return changed || previousStatus != state.logistics.courierStatus ||
+                previousIndustryStatus != state.logistics.industryCourierStatus;
         }
 
         internal int RestingColonists => CountWalkers(walker => walker.Person.resting);
@@ -386,7 +424,8 @@ namespace ColonyPrototype
                         Walker walker = walkers[(start + offset) % walkers.Count];
                         bool idle = walker.Person.job == ColonyJob.Idle;
                         bool betweenShifts = walker.AtAssignment &&
-                            (walker.Person.job == ColonyJob.Farm || walker.Person.job == ColonyJob.Processor);
+                            (walker.Person.job == ColonyJob.Farm || walker.Person.job == ColonyJob.Processor ||
+                                walker.Person.job == ColonyJob.Industry);
                         if (walker.RestSite != null || (pass == 0 ? !idle : !betweenShifts) ||
                             !CanTakeBreak(walker, room, survey, idle))
                             continue;
@@ -673,36 +712,258 @@ namespace ColonyPrototype
         internal bool IsCombatCellOpen(int x, int z) =>
             x >= 0 && x < MapSize && z >= 0 && z < MapSize && !IsBlocked(x + z * MapSize);
 
+        private static bool IsCourier(ColonyJob job) =>
+            job == ColonyJob.Courier || job == ColonyJob.IndustryCourier;
+
+        internal static bool IsFactory(BuildingKind kind) =>
+            kind == BuildingKind.Workshop || kind == BuildingKind.Foundry;
+
+        internal static bool HandlesIndustryCargo(BuildingKind kind) =>
+            kind == BuildingKind.Quarry || IsFactory(kind);
+
+        internal static ColonyCargo ProductKind(BuildingKind kind) =>
+            kind == BuildingKind.Workshop ? ColonyCargo.Materials : ColonyCargo.Metal;
+
+        internal static string CargoName(ColonyCargo kind)
+        {
+            switch (kind)
+            {
+                case ColonyCargo.Raw: return "Сырьё";
+                case ColonyCargo.Materials: return "Стройматериалы";
+                case ColonyCargo.Metal: return "Металл";
+                default: return "Брикеты";
+            }
+        }
+
+        private void SetCourierStatus(Walker walker, string message)
+        {
+            if (walker.Person.job == ColonyJob.IndustryCourier)
+                state.logistics.industryCourierStatus = message;
+            else
+                state.logistics.courierStatus = message;
+        }
+
         private bool AdvanceCourier(Walker walker, float seconds)
         {
             walker.DeliveryRetry -= seconds;
-            if (walker.Delivery == Delivery.Idle && (walker.DeliveryRetry > 0f || !ChooseDelivery(walker)))
+            bool industrial = walker.Person.job == ColonyJob.IndustryCourier;
+            if (walker.Delivery == Delivery.Idle && (walker.DeliveryRetry > 0f ||
+                !(industrial ? ChooseIndustryDelivery(walker) : ChooseDelivery(walker))))
             {
                 if (walker.DeliveryRetry <= 0f)
                 {
                     walker.DeliveryRetry = 0.5f;
-                    state.logistics.courierStatus = "Носильщик ждёт доступного груза.";
+                    SetCourierStatus(walker, industrial
+                        ? "Ожидает доступный груз для стройки или производства."
+                        : "Носильщик ждёт доступного груза.");
                 }
 
                 return Move(walker, Landing, seconds, out _);
             }
 
-            ColonyBuilding site = walker.Delivery == Delivery.CollectHarvest || walker.Delivery == Delivery.SupplyOutpost
-                ? walker.DeliverySite : null;
-            int goal = site != null ? Index(site) : Landing;
+            ColonyBuilding site = null;
+            int goal = Landing;
+            switch (walker.Delivery)
+            {
+                case Delivery.CollectHarvest:
+                case Delivery.SupplyOutpost:
+                case Delivery.CollectRaw:
+                case Delivery.CollectProduct:
+                case Delivery.SupplyIndustry:
+                case Delivery.SupplyConstruction:
+                    site = walker.DeliverySite;
+                    goal = Index(site);
+                    break;
+                case Delivery.RecoverIndustryCargo:
+                    goal = walker.PickupCell;
+                    break;
+            }
             if (!PrepareRoute(walker, goal, site))
             {
-                // A new building can cut off a route. Keep the bag and return to the depot.
-                walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
+                // Keep loaded cargo if a raid or new building blocks a route.
+                ResetDelivery(walker);
                 walker.Delay = 0.5f;
-                state.logistics.courierStatus = state.raidArea.IsClosed
+                SetCourierStatus(walker, state.raidArea.IsClosed
                     ? "Носильщик не нашёл обход перекрытого участка."
-                    : "Носильщик не нашёл проход к цели.";
+                    : "Носильщик не нашёл проход к цели.");
                 return false;
             }
 
             bool changed = Move(walker, goal, seconds, out bool arrived, site);
             return arrived ? FinishLeg(walker) || changed : changed;
+        }
+
+        private static void ResetDelivery(Walker walker)
+        {
+            walker.DeliverySite = null;
+            walker.RawDestination = null;
+            walker.CargoToRecover = null;
+            walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
+            walker.DeliveryRetry = 0f;
+        }
+
+        private bool ChooseIndustryDelivery(Walker walker)
+        {
+            if (walker.Person.cargo > 0)
+            {
+                walker.Delivery = Delivery.ReturnToWarehouse;
+                SetCourierStatus(walker, $"На склад · {CargoName(walker.Person.cargoKind)}.");
+                return true;
+            }
+
+            if (TryPlanSalvage(walker) || TryPlanConstruction(walker))
+                return true;
+            if (walker.PreferProducts && TryPlanProducts(walker))
+                return true;
+            return TryPlanRaw(walker) || TryPlanProducts(walker);
+        }
+
+        private bool TryPlanConstruction(Walker walker)
+        {
+            var survey = new Walker { Cell = Landing };
+            foreach (ColonyBuilding site in state.buildings)
+            {
+                if (!site.IsBlueprint || (site.reservedMaterials == 0 && site.reservedMetal == 0) ||
+                    !PrepareRoute(survey, Index(site), site) || !PrepareRoute(walker, Landing))
+                    continue;
+
+                walker.DeliverySite = site;
+                walker.Delivery = Delivery.CollectConstruction;
+                SetCourierStatus(walker, $"На склад за грузом для стройки · {ColonyDevelopment.GetBuilding(site.kind).Name}.");
+                return true;
+            }
+            return false;
+        }
+
+        private int RawResearchReserve =>
+            state.HasResearch(ResearchKind.Metallurgy) || state.activeResearch == (int)ResearchKind.Metallurgy
+                ? 0 : ColonyDevelopment.GetResearch(ResearchKind.Metallurgy).RawMaterials;
+
+        private int MissingSamples => Math.Max(0, RawResearchReserve - state.rawMaterials);
+
+        private bool TryPlanRaw(Walker walker)
+        {
+            foreach (ColonyBuilding quarry in state.buildings)
+            {
+                if (!quarry.IsComplete || quarry.kind != BuildingKind.Quarry || quarry.rawStock == 0 ||
+                    !PrepareRoute(walker, Index(quarry), quarry))
+                    continue;
+
+                var survey = new Walker { Cell = walker.Route[walker.Route.Count - 1] };
+                // Research pays for samples at the depot; factory deliveries bypass it.
+                bool needsSamples = MissingSamples > 0 && PrepareRoute(survey, Landing);
+                ColonyBuilding factory = needsSamples ? null : ChooseRawDestination(survey, walker.LastRawDestination);
+                if (!needsSamples && factory == null)
+                    continue;
+
+                walker.DeliverySite = quarry;
+                walker.RawDestination = factory;
+                walker.Delivery = Delivery.CollectRaw;
+                SetCourierStatus(walker, needsSamples ? "На добычу за пробами для склада." : "На добычу за сырьём.");
+                return true;
+            }
+
+            if (state.rawMaterials <= RawResearchReserve || !PrepareRoute(walker, Landing))
+                return false;
+
+            ColonyBuilding destination = ChooseRawDestination(new Walker { Cell = Landing }, walker.LastRawDestination);
+            if (destination == null)
+                return false;
+            walker.DeliverySite = destination;
+            walker.Delivery = Delivery.CollectStoredRaw;
+            SetCourierStatus(walker, "На склад за резервным сырьём.");
+            return true;
+        }
+
+        private ColonyBuilding ChooseRawDestination(Walker survey, int lastId)
+        {
+            ColonyBuilding best = null;
+            foreach (ColonyBuilding building in state.buildings)
+            {
+                if (!building.IsComplete || !IsFactory(building.kind) ||
+                    building.rawStock >= FactoryRawBuffer || building.assignedWorkers == 0)
+                    continue;
+                if (best != null && (building.rawStock > best.rawStock ||
+                    (building.rawStock == best.rawStock && !EarlierInRotation(building, best, lastId))))
+                    continue;
+                if (PrepareRoute(survey, Index(building), building))
+                    best = building;
+            }
+            return best;
+        }
+
+        private bool TryPlanProducts(Walker walker)
+        {
+            ColonyBuilding source = null;
+            foreach (ColonyBuilding building in state.buildings)
+            {
+                if (!building.IsComplete || !IsFactory(building.kind) || building.productStock == 0 ||
+                    !EarlierInRotation(building, source, walker.LastProductSource) ||
+                    !PrepareRoute(walker, Index(building), building))
+                    continue;
+
+                if (PrepareRoute(new Walker { Cell = walker.Route[walker.Route.Count - 1] }, Landing))
+                    source = building;
+            }
+            if (source == null)
+                return false;
+            walker.DeliverySite = source;
+            walker.Delivery = Delivery.CollectProduct;
+            SetCourierStatus(walker, $"За продукцией · {CargoName(ProductKind(source.kind))}.");
+            return true;
+        }
+
+        private static bool EarlierInRotation(ColonyBuilding candidate, ColonyBuilding current, int lastId)
+        {
+            if (current == null)
+                return true;
+
+            bool candidateWrapped = candidate.id <= lastId;
+            bool currentWrapped = current.id <= lastId;
+            return candidateWrapped == currentWrapped ? candidate.id < current.id : !candidateWrapped;
+        }
+
+        private bool TryPlanSalvage(Walker walker)
+        {
+            foreach (CargoPile pile in industrySalvage)
+            {
+                int cell = pile.Cell;
+                if (raidBlocked[cell])
+                    continue;
+                if (blocked[cell])
+                {
+                    // A building placed over a pile leaves it accessible from its edge.
+                    if (!PrepareSalvageEntrance(walker, pile.Cell, out cell))
+                        continue;
+                }
+                else if (!PrepareRoute(walker, cell))
+                    continue;
+
+                if (!PrepareRoute(new Walker { Cell = cell }, Landing))
+                    continue;
+                walker.CargoToRecover = pile;
+                walker.PickupCell = cell;
+                walker.Delivery = Delivery.RecoverIndustryCargo;
+                SetCourierStatus(walker, "За грузом, оставленным на земле.");
+                return true;
+            }
+            return false;
+        }
+
+        private bool PrepareSalvageEntrance(Walker walker, int center, out int cell)
+        {
+            int x = center % MapSize;
+            int z = center / MapSize;
+            if (x > 0 && PrepareRoute(walker, cell = center - 1))
+                return true;
+            if (x < MapSize - 1 && PrepareRoute(walker, cell = center + 1))
+                return true;
+            if (z > 0 && PrepareRoute(walker, cell = center - MapSize))
+                return true;
+            if (z < MapSize - 1 && PrepareRoute(walker, cell = center + MapSize))
+                return true;
+            cell = -1;
+            return false;
         }
 
         private bool ChooseDelivery(Walker walker)
@@ -761,12 +1022,7 @@ namespace ColonyPrototype
                     state.logistics.courierStatus = amount > 0 ? "Носильщик несёт брикеты на склад." : "Носильщик ждёт урожая.";
                     return amount > 0;
                 case Delivery.ReturnToWarehouse:
-                    amount = walker.Person.cargo;
-                    walker.Person.cargo = 0;
-                    state.food += amount;
-                    walker.Delivery = Delivery.Idle;
-                    state.logistics.courierStatus = "Брикеты приняты на складе.";
-                    return amount > 0;
+                    return StoreBag(walker);
                 case Delivery.CollectRations:
                     amount = Math.Min(capacity, Math.Min(state.food, MissingRations(walker.DeliverySite)));
                     state.food -= amount;
@@ -783,8 +1039,191 @@ namespace ColonyPrototype
                     state.logistics.courierStatus = walker.Person.cargo > 0
                         ? "Носильщик возвращает лишние брикеты на склад." : "Брикеты доставлены на блокпост.";
                     return amount > 0;
+                case Delivery.CollectRaw:
+                    int wanted = walker.RawDestination == null ? MissingSamples : FactoryRawBuffer - walker.RawDestination.rawStock;
+                    amount = Math.Min(capacity, Math.Min(walker.DeliverySite.rawStock, Math.Max(0, wanted)));
+                    walker.DeliverySite.rawStock -= amount;
+                    return CarryRaw(walker, amount, walker.RawDestination);
+                case Delivery.CollectStoredRaw:
+                    amount = Math.Min(capacity, Math.Min(state.rawMaterials - RawResearchReserve,
+                        FactoryRawBuffer - walker.DeliverySite.rawStock));
+                    amount = Math.Max(0, amount);
+                    state.rawMaterials -= amount;
+                    return CarryRaw(walker, amount, walker.DeliverySite);
+                case Delivery.SupplyIndustry:
+                    amount = walker.Person.cargo;
+                    walker.DeliverySite.rawStock += amount;
+                    walker.LastRawDestination = walker.DeliverySite.id;
+                    walker.Person.cargo = 0;
+                    walker.PreferProducts = true;
+                    SetCourierStatus(walker, $"Сырьё доставлено · {ColonyDevelopment.GetBuilding(walker.DeliverySite.kind).Name}.");
+                    ResetDelivery(walker);
+                    return true;
+                case Delivery.CollectProduct:
+                    amount = Math.Min(capacity, walker.DeliverySite.productStock);
+                    walker.DeliverySite.productStock -= amount;
+                    walker.LastProductSource = walker.DeliverySite.id;
+                    return LoadForWarehouse(walker, ProductKind(walker.DeliverySite.kind), amount);
+                case Delivery.CollectConstruction:
+                    return LoadConstructionCargo(walker, capacity);
+                case Delivery.SupplyConstruction:
+                    return UnloadConstructionCargo(walker);
+                case Delivery.RecoverIndustryCargo:
+                    CargoPile pile = walker.CargoToRecover;
+                    walker.ConstructionCargoSite = pile.ConstructionOrder;
+                    amount = Math.Min(capacity, pile.Amount);
+                    pile.Amount -= amount;
+                    if (pile.Amount == 0)
+                        industrySalvage.Remove(pile);
+                    return LoadForWarehouse(walker, pile.Kind, amount);
                 default:
                     return false;
+            }
+        }
+
+        private bool LoadConstructionCargo(Walker walker, int capacity)
+        {
+            ColonyBuilding site = walker.DeliverySite;
+            bool materials = site.reservedMaterials > 0;
+            int amount = Math.Min(capacity, materials ? site.reservedMaterials : site.reservedMetal);
+            if (amount == 0)
+            {
+                ResetDelivery(walker);
+                return false;
+            }
+
+            if (materials)
+                site.reservedMaterials -= amount;
+            else
+                site.reservedMetal -= amount;
+
+            walker.Person.cargoKind = materials ? ColonyCargo.Materials : ColonyCargo.Metal;
+            walker.Person.cargo = amount;
+            walker.ConstructionCargoSite = site;
+            walker.Delivery = Delivery.SupplyConstruction;
+            SetCourierStatus(walker, $"На стройку · {CargoName(walker.Person.cargoKind)} ({amount} ед.).");
+            return true;
+        }
+
+        private bool UnloadConstructionCargo(Walker walker)
+        {
+            ColonyBuilding site = walker.DeliverySite;
+            if (walker.Person.cargoKind == ColonyCargo.Materials)
+                site.deliveredMaterials += walker.Person.cargo;
+            else
+                site.deliveredMetal += walker.Person.cargo;
+
+            ClearBag(walker);
+            suppliedConstruction |= site.HasConstructionSupplies;
+            SetCourierStatus(walker, $"Груз доставлен · {ColonyDevelopment.GetBuilding(site.kind).Name}.");
+            return true;
+        }
+
+        internal bool TakeSuppliedConstruction()
+        {
+            bool supplied = suppliedConstruction;
+            suppliedConstruction = false;
+            return supplied;
+        }
+
+        private bool CarryRaw(Walker walker, int amount, ColonyBuilding destination)
+        {
+            if (destination == null || amount == 0)
+                return LoadForWarehouse(walker, ColonyCargo.Raw, amount);
+
+            walker.Person.cargoKind = ColonyCargo.Raw;
+            walker.Person.cargo = amount;
+            walker.DeliverySite = destination;
+            walker.RawDestination = null;
+            walker.Delivery = Delivery.SupplyIndustry;
+            SetCourierStatus(walker, $"Везёт сырьё · {ColonyDevelopment.GetBuilding(destination.kind).Name}.");
+            return true;
+        }
+
+        private bool LoadForWarehouse(Walker walker, ColonyCargo kind, int amount)
+        {
+            walker.Person.cargoKind = kind;
+            walker.Person.cargo = amount;
+            ResetDelivery(walker);
+            if (amount > 0)
+                SetCourierStatus(walker, $"На склад · {CargoName(kind)}.");
+            return amount > 0;
+        }
+
+        private bool StoreBag(Walker walker)
+        {
+            int amount = walker.Person.cargo;
+            ColonyCargo kind = walker.Person.cargoKind;
+            ColonyBuilding order = walker.ConstructionCargoSite;
+            if (order != null)
+            {
+                if (kind == ColonyCargo.Materials)
+                    order.reservedMaterials += amount;
+                else
+                    order.reservedMetal += amount;
+
+                ClearBag(walker);
+                SetCourierStatus(walker, $"Груз возвращён в резерв стройки · {CargoName(kind)} ({amount} ед.).");
+                return amount > 0;
+            }
+
+            switch (kind)
+            {
+                case ColonyCargo.Raw:
+                    state.rawMaterials += amount;
+                    break;
+                case ColonyCargo.Materials:
+                    state.materials += amount;
+                    state.today.materialsIn += amount;
+                    walker.PreferProducts = false;
+                    break;
+                case ColonyCargo.Metal:
+                    state.metal += amount;
+                    state.today.metalIn += amount;
+                    walker.PreferProducts = false;
+                    break;
+                default:
+                    state.food += amount;
+                    break;
+            }
+
+            ClearBag(walker);
+            SetCourierStatus(walker, $"На складе принято · {CargoName(kind)} ({amount} ед.).");
+            return amount > 0;
+        }
+
+        private static void ClearBag(Walker walker)
+        {
+            walker.Person.cargo = 0;
+            walker.Person.cargoKind = ColonyCargo.Food;
+            walker.ConstructionCargoSite = null;
+            ResetDelivery(walker);
+        }
+
+        internal bool HasIndustryCargo => industrySalvage.Count > 0 ||
+            walkers.Exists(walker => walker.Person.cargo > 0 && walker.Person.cargoKind != ColonyCargo.Food);
+
+        internal int RawBeingCarried
+        {
+            get
+            {
+                int total = 0;
+                foreach (Walker walker in walkers)
+                    if (walker.Person.cargoKind == ColonyCargo.Raw)
+                        total += walker.Person.cargo;
+                return total;
+            }
+        }
+
+        internal int RawAwaitingPickup
+        {
+            get
+            {
+                int total = 0;
+                foreach (CargoPile pile in industrySalvage)
+                    if (pile.Kind == ColonyCargo.Raw)
+                        total += pile.Amount;
+                return total;
             }
         }
 
@@ -794,7 +1233,8 @@ namespace ColonyPrototype
             {
                 int total = recoveredCargo;
                 foreach (Walker walker in walkers)
-                    total += walker.Person.cargo;
+                    if (walker.Person.cargoKind == ColonyCargo.Food)
+                        total += walker.Person.cargo;
                 return total;
             }
         }
@@ -808,7 +1248,8 @@ namespace ColonyPrototype
                     Take(ref building.foodStock, ref demand);
             Take(ref recoveredCargo, ref demand);
             foreach (Walker walker in walkers)
-                Take(ref walker.Person.cargo, ref demand);
+                if (walker.Person.cargoKind == ColonyCargo.Food)
+                    Take(ref walker.Person.cargo, ref demand);
             foreach (ColonyBuilding building in state.buildings)
                 if (building.kind == BuildingKind.Outpost)
                     Take(ref building.foodStock, ref demand);
@@ -841,22 +1282,50 @@ namespace ColonyPrototype
 
         private void RecoverBag(Walker walker)
         {
-            recoveredCargo += walker.Person.cargo;
-            walker.Person.cargo = 0;
+            if (walker.Person.cargoKind == ColonyCargo.Food)
+                recoveredCargo += walker.Person.cargo;
+            else
+                DropIndustryCargo(walker.Cell, walker.Person.cargoKind, walker.Person.cargo, walker.ConstructionCargoSite);
+            ClearBag(walker);
+        }
+
+        private void DropIndustryCargo(int cell, ColonyCargo kind, int amount, ColonyBuilding constructionOrder = null)
+        {
+            if (amount == 0)
+                return;
+            CargoPile pile = industrySalvage.Find(item =>
+                item.Cell == cell && item.Kind == kind && item.ConstructionOrder == constructionOrder);
+            if (pile != null)
+                pile.Amount += amount;
+            else
+                industrySalvage.Add(new CargoPile
+                {
+                    Cell = cell, Kind = kind, Amount = amount, ConstructionOrder = constructionOrder
+                });
         }
 
         internal void ReleaseSite(ColonyBuilding site)
         {
+            DropIndustryCargo(Index(site), ColonyCargo.Raw, site.rawStock);
+            if (IsFactory(site.kind))
+                DropIndustryCargo(Index(site), ProductKind(site.kind), site.productStock);
+            if (site.IsBlueprint)
+            {
+                DropIndustryCargo(Index(site), ColonyCargo.Materials, site.deliveredMaterials);
+                DropIndustryCargo(Index(site), ColonyCargo.Metal, site.deliveredMetal);
+            }
+            foreach (CargoPile pile in industrySalvage)
+                if (pile.ConstructionOrder == site)
+                    pile.ConstructionOrder = null;
             foreach (Walker walker in walkers)
             {
                 if (walker.RestSite == site)
                     EndRest(walker);
-                if (walker.DeliverySite == site)
-                {
-                    walker.DeliverySite = null;
-                    walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
-                    walker.DeliveryRetry = 0f;
-                }
+                bool hasConstructionCargo = walker.ConstructionCargoSite == site;
+                if (hasConstructionCargo)
+                    walker.ConstructionCargoSite = null;
+                if (hasConstructionCargo || walker.DeliverySite == site || walker.RawDestination == site)
+                    ResetDelivery(walker);
                 if (walker.GoalSite == site)
                 {
                     walker.GoalSite = null;
@@ -957,7 +1426,7 @@ namespace ColonyPrototype
 
                 foreach (Walker walker in walkers)
                 {
-                    if (walker.Person.job != ColonyJob.Courier)
+                    if (!IsCourier(walker.Person.job))
                         continue;
 
                     foreach (int step in walker.Steps)
@@ -965,7 +1434,7 @@ namespace ColonyPrototype
                         if (!raidBlocked[CellOf(step)])
                             continue;
 
-                        state.logistics.courierStatus = "Носильщик ищет обход перекрытого участка.";
+                        SetCourierStatus(walker, "Носильщик ищет обход перекрытого участка.");
                         break;
                     }
                 }
@@ -1053,7 +1522,7 @@ namespace ColonyPrototype
             if (!PrepareRoute(walker, goal, site))
                 return false;
 
-            float rate = walker.Person.job == ColonyJob.Courier ? state.WorkPercent / 100f : 1f;
+            float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
             float speed = visits[walker.Cell] >= TrailThreshold ? TrailSpeed : GroundSpeed;
             walker.DistanceCredit += seconds * speed * rate * Lanes;
             bool moved = false;
