@@ -1,0 +1,113 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 897cb98dd3756d0428434c695718b9b7, type: 3}
+  m_Name: ColonyWorldSettings
+  m_EditorClassIdentifier: Assembly-CSharp::ColonyPrototype.ColonyWorldSettings
+  cameraMoveSpeed: 48
+  cameraDragSpeed: 1.15
+  cameraRotationSpeed: 230
+  cameraZoomSpeed: 75
+  cameraMinPitch: -82
+  cameraMaxPitch: 82
+  cameraMaxHeightAboveGround: 120
+  cameraMinGroundClearance: 1.6
+  mapSize: 5000
+  heightmapResolution: 2049
+  surfaceTextureResolution: 1024
+  maxTerrainHeight: 320
+  baseInteriorElevation: 36
+  interiorReliefRange: 46
+  useFixedSeed: 0
+  fixedSeed: 421337
+  generatorVersion: 2
+  largeNoiseScale: 340
+  mediumNoiseScale: 95
+  mediumNoiseWeight: 0.28
+  fineNoiseScale: 22
+  fineNoiseWeight: 0.025
+  plateauThreshold: 0.64
+  plateauFlatness: 0.86
+  escarpmentCoverage: 0.24
+  smoothingPasses: 1
+  startFlatRadius: 26
+  startBlendWidth: 18
+  borderMountainWidth: 240
+  borderMountainHeight: 200
+  cameraBorderMargin: 65
+  canyonCount: 26
+  canyonHalfWidthRange: {x: 4.2, y: 6.8}
+  canyonDepthRange: {x: 5, y: 9}
+  canyonLengthRange: {x: 55, y: 130}
+  dryRiverbedCount: 38
+  riverbedHalfWidthRange: {x: 2, y: 3.4}
+  riverbedDepthRange: {x: 0.8, y: 1.6}
+  pondCount: 22
+  pondRadiusRange: {x: 5, y: 10.5}
+  rockCount: 1500
+  rockScaleMultiplier: 0.48
+  rockBuildClearance: 1
+  qualityPreset: 1
+  biomeNoiseScale: 220
+  biomeBlendWidth: 0.34
+  textureTileSize: 4.5
+  rockTileSize: 5.5
+  heightBlendContrast: 0.32
+  normalMapStrength: 1.15
+  enableAntiTiling: 1
+  enableParallaxOcclusion: 1
+  pomHeightScale: 0.042
+  pomFadeStartDistance: 20
+  pomFadeEndDistance: 52
+  pomMaxSteps: 14
+  sandyDiffuse: {fileID: 2800000, guid: 0625cb475c6ecdc469a22906e1707f40, type: 3}
+  sandyNormal: {fileID: 2800000, guid: c1fa386e8dee00a45987c98f8f163ff1, type: 3}
+  sandyHeight: {fileID: 2800000, guid: ec15be2c4b4de45438f240836af1b732, type: 3}
+  sandyRoughness: {fileID: 2800000, guid: 08a54cebbce5b4a4e82c2af5b529e094, type: 3}
+  riverDiffuse: {fileID: 2800000, guid: a79b389d060d0314fb06565a2f69127e, type: 3}
+  riverNormal: {fileID: 2800000, guid: 8cd520afc97e5a841bf2572b7c99003e, type: 3}
+  riverHeight: {fileID: 2800000, guid: 0cbb2d1c5e12f944e8f1cd85c168cd2e, type: 3}
+  riverRoughness: {fileID: 2800000, guid: 24da9b83bd6bf674a8b634930d1387f4, type: 3}
+  rockySteppeDiffuse: {fileID: 2800000, guid: 3e761e0014e853b4fb11ea0f67248505, type: 3}
+  rockySteppeNormal: {fileID: 2800000, guid: ad4cc70709ed7794fbf9244f05836be0, type: 3}
+  rockySteppeHeight: {fileID: 2800000, guid: a2bd46db2978d574ca146896fea3dc8d, type: 3}
+  rockySteppeRoughness: {fileID: 2800000, guid: 5d0484a0a464bc64c8c80d90d687d12a, type: 3}
+  cliffRockDiffuse: {fileID: 2800000, guid: 3eea820b4e4f4d14ba6fb38322b34f8a, type: 3}
+  cliffRockNormal: {fileID: 2800000, guid: d31e5d6ae40a7bd43b77725aede31293, type: 3}
+  cliffRockHeight: {fileID: 2800000, guid: 1604260e1b46fcd439b6290012a5b97f, type: 3}
+  cliffRockRoughness: {fileID: 2800000, guid: 28ec349f76dce224ea179f6324640a5e, type: 3}
+  standardBuildingSize: 5
+  maxBuildHeightDiff: 0.5
+  maxBuildSlopeDegrees: 5
+  terraformBrushSize: 5
+  terraformStepHeight: 0.5
+  terraformBlendMargin: 4.5
+  terraformMaxDelta: 5
+  slopeSlowdownStartDegrees: 5
+  slopeSlowdownFullDegrees: 11
+  slopeSpeedMultiplier: 0.5
+  impassableSlopeDegrees: 40
+  visibilityRadius: 500
+  fogFadeDistance: 100
+  fogColor: {r: 0.41, g: 0.36, b: 0.47, a: 1}
+  fogDensityPower: 1.25
+  sunElevationDegrees: 35
+  sunAzimuthDegrees: -38
+  shadowDistance: 260
+  lowlandColor: {r: 0.95, g: 0.87, b: 0.78, a: 1}
+  midlandColor: {r: 0.9, g: 0.81, b: 0.74, a: 1}
+  plateauColor: {r: 0.86, g: 0.76, b: 0.7, a: 1}
+  slopeRockColor: {r: 0.74, g: 0.68, b: 0.67, a: 1}
+  mountainColor: {r: 0.58, g: 0.52, b: 0.57, a: 1}
+  riverbedColor: {r: 0.76, g: 0.71, b: 0.67, a: 1}
+  moistGroundColor: {r: 0.56, g: 0.53, b: 0.52, a: 1}
+  waterColor: {r: 0.21, g: 0.34, b: 0.38, a: 0.86}
+  saveSlotCount: 10

@@ -13,7 +13,19 @@ namespace ColonyPrototype
     public enum CommandKind
     {
         Place, FarmWorkers, GarrisonWorkers,
-        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish
+        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform
+    }
+
+    [Serializable]
+    public sealed class ColonySimulationSnapshot
+    {
+        public int nextBuildingId;
+        public int growthProgress;
+        public int hungryDays;
+        public int disruptedHarvests;
+        public int nextFortificationTick;
+        public ColonyLogisticsSnapshot logistics;
+        public ColonyCombatSnapshot combat;
     }
 
     [Serializable]
@@ -225,6 +237,7 @@ namespace ColonyPrototype
 
         private static readonly string[] SectorNames = { "Север", "Восток", "Запад" };
 
+        private readonly IColonyTerrainQuery terrain;
         private readonly ColonyLogistics logistics;
         private readonly ColonyCombat combat;
         private int nextBuildingId;
@@ -233,17 +246,78 @@ namespace ColonyPrototype
         private int disruptedHarvests;
         private int nextFortificationTick;
 
-        public ColonyState State { get; } = new ColonyState();
+        public ColonyState State { get; private set; } = new ColonyState();
 
-        public ColonySimulation() : this(null, null)
+        public ColonySimulation() : this(null, null, null)
         {
         }
 
-        internal ColonySimulation(IReadOnlyList<string> firstNames, IReadOnlyList<string> lastNames)
+        internal ColonySimulation(IReadOnlyList<string> firstNames, IReadOnlyList<string> lastNames,
+            IColonyTerrainQuery terrain = null)
         {
-            logistics = new ColonyLogistics(State, firstNames, lastNames);
+            this.terrain = terrain;
+            logistics = new ColonyLogistics(State, firstNames, lastNames, terrain);
             combat = new ColonyCombat(State, logistics);
             ReassignWorkers();
+            UpdateStatus();
+        }
+
+        internal void NotifyTerrainChanged()
+        {
+            logistics.NotifyTerrainChanged();
+        }
+
+        internal ColonySimulationSnapshot CaptureRuntimeSnapshot() => new ColonySimulationSnapshot
+        {
+            nextBuildingId = nextBuildingId,
+            growthProgress = growthProgress,
+            hungryDays = hungryDays,
+            disruptedHarvests = disruptedHarvests,
+            nextFortificationTick = nextFortificationTick,
+            logistics = logistics.CaptureSnapshot(),
+            combat = combat.CaptureSnapshot()
+        };
+
+        internal static ColonySimulation RestoreFromSave(
+            ColonyState savedState,
+            ColonySimulationSnapshot snapshot,
+            IReadOnlyList<string> firstNames,
+            IReadOnlyList<string> lastNames,
+            IColonyTerrainQuery terrain)
+        {
+            var sim = new ColonySimulation(savedState, snapshot, firstNames, lastNames, terrain);
+            return sim;
+        }
+
+        private ColonySimulation(
+            ColonyState restoredState,
+            ColonySimulationSnapshot snapshot,
+            IReadOnlyList<string> firstNames,
+            IReadOnlyList<string> lastNames,
+            IColonyTerrainQuery terrain)
+        {
+            this.terrain = terrain;
+            State = restoredState;
+            logistics = new ColonyLogistics(State, firstNames, lastNames, terrain);
+            combat = new ColonyCombat(State, logistics);
+            if (snapshot != null)
+            {
+                nextBuildingId = snapshot.nextBuildingId;
+                growthProgress = snapshot.growthProgress;
+                hungryDays = snapshot.hungryDays;
+                disruptedHarvests = snapshot.disruptedHarvests;
+                nextFortificationTick = snapshot.nextFortificationTick;
+                logistics.RestoreSnapshot(snapshot.logistics);
+                combat.RestoreSnapshot(snapshot.combat);
+            }
+            else
+            {
+                int maxId = 0;
+                foreach (ColonyBuilding b in State.buildings)
+                    if (b.id > maxId) maxId = b.id;
+                nextBuildingId = maxId;
+                logistics.RestoreSnapshot(null);
+            }
             UpdateStatus();
         }
 
@@ -369,6 +443,7 @@ namespace ColonyPrototype
             {
                 case CommandKind.Place:
                 case CommandKind.Demolish:
+                case CommandKind.Terraform:
                 case CommandKind.FarmWorkers:
                 case CommandKind.GarrisonWorkers:
                 case CommandKind.GarrisonRations:
@@ -390,7 +465,7 @@ namespace ColonyPrototype
         {
             var footprint = command.freePlacement ? new ColonyFootprint(command.positionX, command.positionZ)
                 : new ColonyFootprint(command.x, command.z);
-            error = ColonyDevelopment.PlacementError(State, command.building, footprint);
+            error = ColonyDevelopment.PlacementError(State, command.building, footprint, terrain);
             if (error != null)
                 return false;
             BuildingPlan plan = ColonyDevelopment.GetBuilding(command.building);

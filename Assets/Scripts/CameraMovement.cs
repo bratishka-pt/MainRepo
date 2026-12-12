@@ -1,50 +1,100 @@
 using UnityEngine;
+using ColonyPrototype;
 
 public class CameraMovement : MonoBehaviour
 {
     [Header("Movement")]
-    [SerializeField] float moveSpeed = 25f;
-    [SerializeField] float dragSpeed = 0.6f;
+    [SerializeField] float moveSpeed = 48f;
+    [SerializeField] float dragSpeed = 1.15f;
 
     [Header("Zoom")]
-    [SerializeField] float zoomSpeed = 420f;
-    [SerializeField] float maxHeight = 80f;
+    [SerializeField] float zoomSpeed = 75f;
+    [SerializeField] float maxHeight = 120f;
+    [SerializeField] float maxAbsoluteHeight = 250f;
+    [SerializeField] float minGroundClearance = 1.6f;
 
     [Header("Rotation")]
-    [SerializeField] float rotationSpeed = 140f;
-    [SerializeField] float minPitch = 35f;
-    [SerializeField] float maxPitch = 75f;
+    [SerializeField] float rotationSpeed = 230f;
+    [SerializeField] float minPitch = -82f;
+    [SerializeField] float maxPitch = 82f;
 
     [Header("Map Bounds")]
-    [SerializeField] Vector2 minBounds = new Vector2(-200, -200);
-    [SerializeField] Vector2 maxBounds = new Vector2(200, 200);
+    [SerializeField] Vector2 minBounds = new Vector2(-2150, -2150);
+    [SerializeField] Vector2 maxBounds = new Vector2(2250, 2250);
 
     float yaw;
     float pitch;
     CursorLockMode previousCursorLock;
     bool previousCursorVisibility;
+    int escapeConsumedFrame = -1;
 
     public System.Func<Vector2, bool> IsPointerOverInterface { get; set; }
     public System.Func<Vector3, Vector3, Vector3> ResolveMovement { get; set; }
+    public System.Func<Vector3, float> SampleGroundHeight { get; set; }
     public System.Func<bool> CancelMapTool { get; set; }
+    public bool InputSuspended { get; set; }
     public bool IsFreelyRotating { get; private set; }
+    public bool ConsumedEscapeThisFrame => escapeConsumedFrame == Time.frameCount;
+    public float Yaw => yaw;
+    public float Pitch => pitch;
+    public float MoveSpeed => moveSpeed;
+    public float ZoomSpeed => zoomSpeed;
+    public float MinPitch => minPitch;
+    public float MaxPitch => maxPitch;
+
+    public void ApplySettings(ColonyWorldSettings settings)
+    {
+        if (settings == null)
+            return;
+        moveSpeed = Mathf.Max(5f, settings.cameraMoveSpeed);
+        dragSpeed = Mathf.Max(0.1f, settings.cameraDragSpeed);
+        rotationSpeed = Mathf.Max(20f, settings.cameraRotationSpeed);
+        zoomSpeed = Mathf.Max(5f, settings.cameraZoomSpeed);
+        minPitch = Mathf.Clamp(settings.cameraMinPitch, -86f, 0f);
+        maxPitch = Mathf.Clamp(settings.cameraMaxPitch, 30f, 86f);
+        maxHeight = Mathf.Max(20f, settings.cameraMaxHeightAboveGround);
+        minGroundClearance = Mathf.Max(0.5f, settings.cameraMinGroundClearance);
+    }
+
+    public void SetBounds(Vector2 min, Vector2 max, float maxWorldHeight = 250f)
+    {
+        minBounds = min;
+        maxBounds = max;
+        maxAbsoluteHeight = maxWorldHeight;
+    }
+
+    public void SetPose(Vector3 position, float newYaw, float newPitch)
+    {
+        StopFreeRotation();
+        yaw = Mathf.Repeat(newYaw, 360f);
+        pitch = Mathf.Clamp(NormalizeSignedAngle(newPitch), minPitch, maxPitch);
+        transform.SetPositionAndRotation(position, Quaternion.Euler(pitch, yaw, 0f));
+        ClampPosition(position);
+    }
 
     void Start()
     {
         Vector3 angles = transform.eulerAngles;
         yaw = angles.y;
-        pitch = angles.x;
+        pitch = Mathf.Clamp(NormalizeSignedAngle(angles.x), minPitch, maxPitch);
     }
 
     void Update()
     {
+        if (InputSuspended)
+        {
+            StopFreeRotation();
+            return;
+        }
+
+        float dt = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
         Vector3 start = transform.position;
         bool usePointer = IsPointerOverInterface?.Invoke(Input.mousePosition) != true;
         UpdateRotationMode(usePointer);
-        MoveWithKeyboard();
+        MoveWithKeyboard(dt);
         if (usePointer && !IsFreelyRotating)
             DragWithMiddleMouse();
-        RotateCamera();
+        RotateCamera(dt);
         if (usePointer && !IsFreelyRotating)
             ZoomCamera();
         ClampPosition(start);
@@ -54,6 +104,8 @@ public class CameraMovement : MonoBehaviour
     {
         if (IsFreelyRotating && (Input.GetKeyDown(KeyCode.Escape) || Cursor.lockState != CursorLockMode.Locked))
         {
+            if (Input.GetKeyDown(KeyCode.Escape))
+                escapeConsumedFrame = Time.frameCount;
             StopFreeRotation();
             return;
         }
@@ -90,21 +142,23 @@ public class CameraMovement : MonoBehaviour
             StopFreeRotation();
     }
 
-    void MoveWithKeyboard()
+    void MoveWithKeyboard(float dt)
     {
         float horizontal = Input.GetAxisRaw("Horizontal");
         float vertical = Input.GetAxisRaw("Vertical");
 
-        Vector3 forward = transform.forward;
-        Vector3 right = transform.right;
-        forward.y = 0;
-        right.y = 0;
+        // Project yaw onto XZ plane so WASD stays horizontal even when looking straight up at the sky.
+        Quaternion yawOnly = Quaternion.Euler(0f, yaw, 0f);
+        Vector3 forward = yawOnly * Vector3.forward;
+        Vector3 right = yawOnly * Vector3.right;
 
         bool raise = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
         bool lower = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
         float height = (raise ? 1f : 0f) - (lower ? 1f : 0f);
-        Vector3 direction = forward.normalized * vertical + right.normalized * horizontal + Vector3.up * height;
-        transform.position += direction * moveSpeed * Time.deltaTime;
+        Vector3 direction = forward * vertical + right * horizontal + Vector3.up * height;
+        if (direction.sqrMagnitude > 1f)
+            direction.Normalize();
+        transform.position += direction * moveSpeed * dt;
     }
 
     void DragWithMiddleMouse()
@@ -115,43 +169,51 @@ public class CameraMovement : MonoBehaviour
         float x = -Input.GetAxis("Mouse X") * dragSpeed;
         float z = -Input.GetAxis("Mouse Y") * dragSpeed;
 
-        Vector3 right = transform.right;
-        Vector3 forward = transform.forward;
-        right.y = 0;
-        forward.y = 0;
-        transform.position += right.normalized * x + forward.normalized * z;
+        Quaternion yawOnly = Quaternion.Euler(0f, yaw, 0f);
+        Vector3 right = yawOnly * Vector3.right;
+        Vector3 forward = yawOnly * Vector3.forward;
+        transform.position += right * x + forward * z;
     }
 
-    void RotateCamera()
+    void RotateCamera(float dt)
     {
-        float turn = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
-        float tilt = 0f;
+        float keyTurn = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+        float mouseTurn = 0f;
+        float mouseTilt = 0f;
         if (IsFreelyRotating)
         {
-            turn += Input.GetAxis("Mouse X");
-            tilt = -Input.GetAxis("Mouse Y");
+            mouseTurn = Input.GetAxis("Mouse X");
+            mouseTilt = -Input.GetAxis("Mouse Y");
         }
-        if (turn == 0f && tilt == 0f)
+        if (keyTurn == 0f && mouseTurn == 0f && mouseTilt == 0f)
             return;
 
-        float step = rotationSpeed * Time.deltaTime;
-        yaw = Mathf.Repeat(yaw + turn * step, 360f);
-        pitch = Mathf.Clamp(pitch + tilt * step, minPitch, maxPitch);
+        float keyStep = rotationSpeed * dt;
+        // Mouse delta is per-frame; scale cleanly by rotationSpeed so look responsiveness matches speed settings.
+        float mouseScale = rotationSpeed * 0.015f;
+        yaw = Mathf.Repeat(yaw + keyTurn * keyStep + mouseTurn * mouseScale, 360f);
+        pitch = Mathf.Clamp(pitch + mouseTilt * mouseScale, minPitch, maxPitch);
         transform.rotation = Quaternion.Euler(pitch, yaw, 0f);
     }
 
     void ZoomCamera()
     {
         float scroll = Input.GetAxis("Mouse ScrollWheel");
-        transform.position += transform.forward * scroll * zoomSpeed * Time.deltaTime;
+        if (Mathf.Abs(scroll) < 0.0001f)
+            return;
+
+        // ScrollWheel is already a discrete notch delta (~0.1 per click), so do not multiply by deltaTime.
+        transform.position += transform.forward * (scroll * zoomSpeed);
     }
 
     void ClampPosition(Vector3 start)
     {
         Vector3 position = transform.position;
         position.x = Mathf.Clamp(position.x, minBounds.x, maxBounds.x);
-        position.y = Mathf.Min(position.y, maxHeight);
         position.z = Mathf.Clamp(position.z, minBounds.y, maxBounds.y);
+        float groundY = SampleGroundHeight != null ? SampleGroundHeight(position) : 0f;
+        float ceiling = Mathf.Min(groundY + maxHeight, maxAbsoluteHeight);
+        position.y = Mathf.Clamp(position.y, groundY + minGroundClearance, Mathf.Max(groundY + minGroundClearance, ceiling));
         transform.position = ResolveMovement != null ? ResolveMovement(start, position) : position;
     }
 
@@ -160,5 +222,13 @@ public class CameraMovement : MonoBehaviour
     {
         if (ResolveMovement != null)
             transform.position = ResolveMovement(transform.position, transform.position);
+    }
+
+    private static float NormalizeSignedAngle(float angle)
+    {
+        angle %= 360f;
+        if (angle > 180f) angle -= 360f;
+        if (angle < -180f) angle += 360f;
+        return angle;
     }
 }
