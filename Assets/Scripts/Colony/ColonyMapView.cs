@@ -23,6 +23,7 @@ namespace ColonyPrototype
         private readonly GridManager grid;
         private readonly Terrain terrain;
         private readonly TerrainCollider ground;
+        private readonly ColonyTerrainSystem terrainSystem;
         private readonly Material material;
         private readonly Transform root;
         private readonly Vector3 cellOrigin;
@@ -41,15 +42,22 @@ namespace ColonyPrototype
         private readonly HashSet<int> visiblePeople = new HashSet<int>();
         private readonly List<Vector2Int> removed = new List<Vector2Int>();
         private readonly List<int> removedPeople = new List<int>();
+        private readonly List<Vector2> fogBuildingPositions = new List<Vector2>();
+        private List<SavedVector2> extraExploredCenters;
         private readonly Renderer landingTile;
+        private readonly Renderer landingPlinth;
         private readonly Renderer preview;
+        private readonly Renderer previewPad;
+        private readonly Renderer terraformPreview;
         private readonly Renderer personMarker;
         private bool raidAreaClosed;
+        private int lastFogBuildingHash = -1;
 
         private sealed class BuildingView
         {
             public int Id;
             public GameObject Root;
+            public Renderer Foundation;
             public Renderer Main;
             public Renderer Top;
             public Vector3 Ground;
@@ -85,48 +93,95 @@ namespace ColonyPrototype
             public float TracerTime;
         }
 
-        internal ColonyMapView(GridManager grid, Terrain terrain, Material buildingMaterial, Transform parent)
+        internal ColonyMapView(GridManager grid, Terrain terrain, Material buildingMaterial, Transform parent,
+            ColonyTerrainSystem terrainSystem = null)
         {
             this.grid = grid;
             this.terrain = terrain;
+            this.terrainSystem = terrainSystem;
             ground = terrain.GetComponent<TerrainCollider>();
-            material = buildingMaterial;
+            material = terrainSystem != null && terrainSystem.PropFogMaterial != null
+                ? terrainSystem.PropFogMaterial : buildingMaterial;
             cellOrigin = grid.CellToWorld(Vector2Int.zero);
             cellSize = grid.CellToWorld(Vector2Int.right).x - cellOrigin.x;
             root = new GameObject("Colony map").transform;
             root.SetParent(parent, false);
+            Material highlightMat = terrainSystem != null && terrainSystem.HighlightFogMaterial != null
+                ? terrainSystem.HighlightFogMaterial : material;
             preview = Box("Placement preview", root);
+            preview.sharedMaterial = highlightMat;
+            previewPad = Box("Placement pad highlight", root);
+            previewPad.sharedMaterial = highlightMat;
+            previewPad.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            previewPad.gameObject.SetActive(false);
+
+            terraformPreview = Box("Terraform preview", root);
+            terraformPreview.sharedMaterial = highlightMat;
+            terraformPreview.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            terraformPreview.gameObject.SetActive(false);
             personMarker = Box("Selected resident", root);
             personMarker.transform.localScale = new Vector3(0.19f, 0.13f, 0.19f);
             Tint(personMarker, new Color(0.65f, 0.98f, 1f));
 
+            landingPlinth = Box("Landing foundation", root);
+            Tint(landingPlinth, new Color(0.36f, 0.34f, 0.33f));
+            landingPlinth.gameObject.SetActive(false);
+
             landingTile = Box("Landing tile and warehouse", root);
-            PlaceBox(landingTile, Ground(Landing), new Vector3(cellSize, 0.13f, cellSize));
             Tint(landingTile, new Color(0.22f, 0.48f, 0.82f));
             landingTile.gameObject.SetActive(false);
 
             for (int i = 0; i < Sectors.Length; i++)
             {
                 markers[i] = Box($"Sector {i + 1}", root);
-                markers[i].transform.position = Ground(Sectors[i]) + Vector3.up * 0.08f;
                 markers[i].transform.localScale = new Vector3(2.7f, 0.13f, 2.7f);
             }
 
+            RefreshTerrainAnchors();
             Reset();
+        }
+
+        internal void RefreshTerrainAnchors()
+        {
+            Vector3 landingPos = Ground(Landing);
+            PlaceBox(landingPlinth, landingPos - Vector3.up * 0.55f, new Vector3(cellSize * 1.06f, 0.56f, cellSize * 1.06f));
+            PlaceBox(landingTile, landingPos, new Vector3(cellSize, 0.13f, cellSize));
+
+            for (int i = 0; i < Sectors.Length; i++)
+                markers[i].transform.position = Ground(Sectors[i]) + Vector3.up * 0.08f;
+
+            foreach (KeyValuePair<Vector2Int, Renderer> entry in trails)
+                PlaceBox(entry.Value, Ground(entry.Key), new Vector3(cellSize, 0.028f, cellSize));
+
+            foreach (KeyValuePair<Vector2Int, Renderer> entry in raidTiles)
+                PlaceBox(entry.Value, Ground(entry.Key) + Vector3.up * 0.04f, new Vector3(cellSize * 0.86f, 0.055f, cellSize * 0.86f));
+
+            lastFogBuildingHash = -1;
+        }
+
+        internal bool TryPickWorldPoint(Ray ray, out Vector3 worldPoint)
+        {
+            worldPoint = default;
+            if (!ground.Raycast(ray, out RaycastHit hit, 2500f))
+                return false;
+            if (terrainSystem != null && !terrainSystem.IsVisible(hit.point.x, hit.point.z))
+                return false;
+            worldPoint = hit.point;
+            return true;
         }
 
         internal bool TryPickPosition(Ray ray, bool snapToGrid, out ColonyFootprint footprint)
         {
             footprint = default;
-            if (!ground.Raycast(ray, out RaycastHit point, 500))
+            if (!TryPickWorldPoint(ray, out Vector3 hitPoint))
                 return false;
 
-            Vector2Int cell = grid.WorldToCell(point.point);
+            Vector2Int cell = grid.WorldToCell(hitPoint);
             if (grid.GetCellType(cell) == CellType.OutOfBounds)
                 return false;
 
             footprint = snapToGrid ? new ColonyFootprint(cell.x, cell.y) :
-                new ColonyFootprint((point.point.x - cellOrigin.x) / cellSize, (point.point.z - cellOrigin.z) / cellSize);
+                new ColonyFootprint((hitPoint.x - cellOrigin.x) / cellSize, (hitPoint.z - cellOrigin.z) / cellSize);
             return true;
         }
 
@@ -134,7 +189,9 @@ namespace ColonyPrototype
         {
             buildingId = -1;
             id = 0;
-            float distance = ground.Raycast(ray, out RaycastHit terrainHit, 500) ? terrainHit.distance : 500f;
+            float distance = ground.Raycast(ray, out RaycastHit terrainHit, 2500f) ? terrainHit.distance : 2500f;
+            if (terrainSystem != null && terrainHit.collider != null && !terrainSystem.IsVisible(terrainHit.point.x, terrainHit.point.z))
+                return;
             if (landingTile.gameObject.activeSelf && HitBefore(ray, landingTile.bounds, ref distance))
                 buildingId = LandingId;
             foreach (BuildingView building in buildings.Values)
@@ -167,9 +224,8 @@ namespace ColonyPrototype
                 buildingId = -1;
         }
 
-        // Buildings are rendered as boxes without colliders. Use the same live bounds for
-        // picking and camera movement, including foundations, roof caps and the landing pad.
-        private const float Clearance = 0.08f;
+        private const float GroundClearance = 1.6f;
+        private const float RoofClearance = 0.25f;
 
         internal Vector3 ResolveCameraMovement(Vector3 from, Vector3 to)
         {
@@ -179,39 +235,29 @@ namespace ColonyPrototype
                 from.y = Mathf.Max(from.y, CameraFloor(from));
                 return from;
             }
-            int steps = Mathf.Max(1, Mathf.CeilToInt(delta.magnitude / 0.1f));
+            int steps = Mathf.Max(1, Mathf.CeilToInt(delta.magnitude / 0.5f));
             Vector3 step = delta / steps;
             float floor = CameraFloor(from);
             from.y = Mathf.Max(from.y, floor);
             for (int i = 0; i < steps; i++)
             {
-                if (step.x != 0f)
-                    Slide(ref from, Vector3.right * step.x, ref floor);
-                if (step.z != 0f)
-                    Slide(ref from, Vector3.forward * step.z, ref floor);
+                Vector3 candidate = from + new Vector3(step.x, 0f, step.z);
+                float nextFloor = CameraFloor(candidate);
+                from.x = candidate.x;
+                from.z = candidate.z;
+                floor = nextFloor;
                 float dy = step.y;
-                if (dy < 0f)
-                    dy = Mathf.Max(dy, -(from.y - floor) * 0.45f);
+                if (dy < 0f && from.y > floor)
+                    dy = Mathf.Max(dy, -(from.y - floor) * 0.5f);
                 from.y = Mathf.Max(floor, from.y + dy);
-                if (dy < 0f && from.y - floor < 0.001f)
-                    from.y = floor;
             }
             return from;
         }
 
-        private void Slide(ref Vector3 position, Vector3 step, ref float floor)
-        {
-            Vector3 candidate = position + step;
-            float nextFloor = CameraFloor(candidate);
-            if (nextFloor > position.y + 0.0001f)
-                return;
-            position = candidate;
-            floor = nextFloor;
-        }
-
         private float CameraFloor(Vector3 point)
         {
-            float height = SurfaceHeight(point);
+            float height = SurfaceHeight(point) + GroundClearance;
+            terrainSystem?.IncludeRockCameraFloor(point, RoofClearance, ref height);
             if (landingTile.gameObject.activeSelf)
                 IncludeRoof(landingTile.bounds, point, ref height);
             foreach (BuildingView view in buildings.Values)
@@ -220,16 +266,16 @@ namespace ColonyPrototype
                 if (view.Top != null && view.Top.gameObject.activeSelf)
                     IncludeRoof(view.Top.bounds, point, ref height);
             }
-            return height + Clearance;
+            return height;
         }
 
         private static void IncludeRoof(Bounds bounds, Vector3 point, ref float height)
         {
             Vector3 min = bounds.min;
             Vector3 max = bounds.max;
-            if (point.x >= min.x - Clearance && point.x <= max.x + Clearance &&
-                point.z >= min.z - Clearance && point.z <= max.z + Clearance)
-                height = Mathf.Max(height, max.y);
+            if (point.x >= min.x - RoofClearance && point.x <= max.x + RoofClearance &&
+                point.z >= min.z - RoofClearance && point.z <= max.z + RoofClearance)
+                height = Mathf.Max(height, max.y + RoofClearance);
         }
 
         private static bool HitBefore(Ray ray, Bounds bounds, ref float nearest)
@@ -256,16 +302,47 @@ namespace ColonyPrototype
             }
         }
 
+        internal void SetExtraExploredCenters(List<SavedVector2> centers)
+        {
+            extraExploredCenters = centers;
+            lastFogBuildingHash = -1;
+        }
+
         internal void ShowPreview(ColonyFootprint footprint, BuildingKind kind, bool canPlace)
         {
+            HideTerraformPreview();
+            Vector3 groundPos = FootprintGround(footprint);
+            Vector3 shape = MainShape(kind);
+
             preview.gameObject.SetActive(true);
-            PlaceBox(preview, Ground(footprint), MainShape(kind));
-            Tint(preview, canPlace ? BuildingColor(kind) : RaidColor);
+            PlaceBox(preview, groundPos + Vector3.up * 0.05f, shape);
+            Tint(preview, canPlace ? Color.Lerp(BuildingColor(kind), Color.white, 0.28f) : new Color(1f, 0.25f, 0.20f));
+
+            // High-contrast bright base ring so placement spot is unmistakable on every biome texture!
+            previewPad.gameObject.SetActive(true);
+            PlaceBox(previewPad, groundPos + Vector3.up * 0.015f, new Vector3(shape.x + 0.34f, 0.06f, shape.z + 0.34f));
+            Tint(previewPad, canPlace ? new Color(0.16f, 0.98f, 0.62f) : new Color(1f, 0.20f, 0.16f));
         }
 
         internal void HidePreview()
         {
             preview.gameObject.SetActive(false);
+            previewPad.gameObject.SetActive(false);
+        }
+
+        internal void ShowTerraformPreview(Vector3 worldCenter, float brushSize, bool raise, bool valid)
+        {
+            HidePreview();
+            terraformPreview.gameObject.SetActive(true);
+            float y = SurfaceHeight(worldCenter) + 0.06f;
+            PlaceBox(terraformPreview, new Vector3(worldCenter.x, y, worldCenter.z), new Vector3(brushSize, 0.14f, brushSize));
+            Color tint = !valid ? new Color(1f, 0.20f, 0.16f) : raise ? new Color(0.18f, 0.96f, 0.64f) : new Color(1f, 0.72f, 0.18f);
+            Tint(terraformPreview, tint);
+        }
+
+        internal void HideTerraformPreview()
+        {
+            terraformPreview.gameObject.SetActive(false);
         }
 
         internal void Render(ColonyState state)
@@ -273,11 +350,14 @@ namespace ColonyPrototype
             if (!landingTile.gameObject.activeSelf)
             {
                 grid.SetCellType(Landing, CellType.Building);
+                landingPlinth.gameObject.SetActive(true);
                 landingTile.gameObject.SetActive(true);
             }
 
             occupied.Clear();
             visibleBuildings.Clear();
+            fogBuildingPositions.Clear();
+            int fogHash = 17;
             for (int i = 0; i < state.buildings.Count; i++)
             {
                 ColonyBuilding building = state.buildings[i];
@@ -294,6 +374,17 @@ namespace ColonyPrototype
                 MarkBuildingCells(footprint, type);
                 view.Id = building.id;
                 RenderBuilding(view, building);
+
+                float wx = cellOrigin.x + footprint.X * cellSize;
+                float wz = cellOrigin.z + footprint.Z * cellSize;
+                fogBuildingPositions.Add(new Vector2(wx, wz));
+                unchecked { fogHash = fogHash * 31 + building.id * 13 + Mathf.RoundToInt(wx * 4f) + Mathf.RoundToInt(wz * 4f); }
+            }
+
+            if (terrainSystem != null && fogHash != lastFogBuildingHash)
+            {
+                lastFogBuildingHash = fogHash;
+                terrainSystem.UpdateVisibility(fogBuildingPositions, extraExploredCenters);
             }
 
             removedBuildings.Clear();
@@ -477,6 +568,7 @@ namespace ColonyPrototype
                 if (body.position == view.Target)
                     continue;
                 Vector3 next = Vector3.MoveTowards(body.position, view.Target, dt * 6f);
+                next.y = SurfaceHeight(next) + PersonSize.y * 0.5f;
                 // A slow frame or two LAN updates at once can skip a corner of the route.
                 // Keep interpolated bodies separate as well as their simulation destinations.
                 foreach (PersonView other in people.Values)
@@ -653,13 +745,17 @@ namespace ColonyPrototype
             if (landingTile.gameObject.activeSelf)
             {
                 grid.SetCellType(Landing, CellType.Empty);
+                landingPlinth.gameObject.SetActive(false);
                 landingTile.gameObject.SetActive(false);
             }
 
             HidePreview();
+            HideTerraformPreview();
             ShowPersonSelection(0);
             foreach (Renderer marker in markers)
                 marker.gameObject.SetActive(false);
+            extraExploredCenters = null;
+            lastFogBuildingHash = -1;
 
         }
 
@@ -667,12 +763,19 @@ namespace ColonyPrototype
         {
             var building = new GameObject($"{kind} {footprint.X:F2},{footprint.Z:F2}");
             building.transform.SetParent(root, false);
+            Vector3 groundPos = FootprintGround(footprint);
+            Renderer foundation = Box("Foundation", building.transform);
+            Vector3 shape = MainShape(kind);
+            float padDepth = kind == BuildingKind.Road ? 0.18f : 0.55f;
+            PlaceBox(foundation, groundPos - Vector3.up * padDepth, new Vector3(shape.x * 1.04f, padDepth + 0.03f, shape.z * 1.04f));
+            Tint(foundation, new Color(0.36f, 0.34f, 0.33f));
             return new BuildingView
             {
                 Root = building,
+                Foundation = foundation,
                 Main = Box("Structure", building.transform),
                 Top = kind == BuildingKind.Road ? null : Box("Top", building.transform),
-                Ground = Ground(footprint)
+                Ground = groundPos
             };
         }
 
@@ -720,7 +823,20 @@ namespace ColonyPrototype
 
         private Vector3 Ground(ColonyFootprint footprint) => Ground(footprint.X, footprint.Z);
 
-        private float SurfaceHeight(Vector3 position) => terrain.SampleHeight(position) + terrain.transform.position.y;
+        private Vector3 FootprintGround(ColonyFootprint footprint)
+        {
+            float wx = cellOrigin.x + footprint.X * cellSize;
+            float wz = cellOrigin.z + footprint.Z * cellSize;
+            float y = terrainSystem != null
+                ? terrainSystem.GetAverageFootprintHeight(wx, wz, cellSize, cellSize)
+                : SurfaceHeight(new Vector3(wx, 0f, wz));
+            return new Vector3(wx, y, wz);
+        }
+
+        internal float SurfaceHeight(Vector3 position) =>
+            terrainSystem != null && terrainSystem.IsGenerated
+                ? terrainSystem.SampleHeightWorld(position.x, position.z)
+                : terrain.SampleHeight(position) + terrain.transform.position.y;
 
         private Renderer Box(string name, Transform parent)
         {

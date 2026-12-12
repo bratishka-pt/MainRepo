@@ -312,7 +312,7 @@ Camera:
     width: 1
     height: 1
   near clip plane: 0.025
-  far clip plane: 1000
+  far clip plane: 1800
   field of view: 60
   orthographic: 0
   orthographic size: 5
@@ -406,6 +406,8 @@ MonoBehaviour:
   dragSpeed: 0.6
   zoomSpeed: 420
   maxHeight: 80
+  maxAbsoluteHeight: 310
+  minGroundClearance: 2
   rotationSpeed: 140
   minPitch: 35
   maxPitch: 75
@@ -502,13 +504,13 @@ Transform:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 410087039}
   serializedVersion: 2
-  m_LocalRotation: {x: 0.40821788, y: -0.23456968, z: 0.10938163, w: 0.8754261}
+  m_LocalRotation: {x: 0.2846017, y: -0.31069538, z: 0.09796959, w: 0.9016065}
   m_LocalPosition: {x: 0, y: 3, z: 0}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 0}
-  m_LocalEulerAnglesHint: {x: 50, y: -30, z: 0}
+  m_LocalEulerAnglesHint: {x: 35, y: -38, z: 0}
 --- !u!114 &410087042
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -1302,13 +1304,14 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 362da41f57724a5c937f31513bb166cc, type: 3}
-  m_Name:
+  m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ColonyPrototype.ColonyRuntime
   mapCamera: {fileID: 330585545}
   terrain: {fileID: 1647717040}
   grid: {fileID: 744928828}
   legacyInterface: {fileID: 1524656198}
   buildingMaterial: {fileID: 2100000, guid: d7e1387c251d77e429c44eed44d92a96, type: 2}
+  worldSettings: {fileID: 11400000, guid: 9a470f275f82f6145ab3fa7ee58af4c6, type: 2}
 --- !u!1 &2072113571
 GameObject:
   m_ObjectHideFlags: 0

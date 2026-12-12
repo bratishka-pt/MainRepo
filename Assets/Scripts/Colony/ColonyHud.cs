@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace ColonyPrototype
 {
     public sealed class ColonyHud
     {
+        private enum EscapeMenuPage { Main, SaveSlots, LoadSlots }
+
         private const float Margin = 8f;
         private const float SummaryHeight = 82f;
         private bool resourcesOpen;
@@ -34,6 +37,15 @@ namespace ColonyPrototype
         private bool showingGame;
         private bool showingDetail;
         private bool researchOpen;
+        private bool escapeMenuOpen;
+        private bool menuLoadOpen;
+        private EscapeMenuPage escapePage;
+        private Vector2 slotScroll;
+        private List<SaveSlotSummary> slotSummaries = new List<SaveSlotSummary>();
+        private int selectedLoadSlot = -1;
+        private int pendingOverwriteSlot = -1;
+        private string escapeFeedback = "";
+        private bool escapeFeedbackIsError;
         private Action pendingAction;
         private GUIStyle heading;
         private GUIStyle body;
@@ -42,6 +54,55 @@ namespace ColonyPrototype
         private GUIStyle danger;
         private GUIStyle number;
         private GUIStyle button;
+        private GUIStyle splitButton;
+
+        public bool IsResearchOpen => researchOpen;
+        public void CloseResearch() => researchOpen = false;
+
+        public void OnOpenEscapeMenu(ColonyRuntime game)
+        {
+            escapeMenuOpen = true;
+            escapePage = EscapeMenuPage.Main;
+            selectedLoadSlot = -1;
+            pendingOverwriteSlot = -1;
+            escapeFeedback = "";
+            escapeFeedbackIsError = false;
+            RefreshSlots(game);
+        }
+
+        public void OnCloseEscapeMenu()
+        {
+            escapeMenuOpen = false;
+            escapePage = EscapeMenuPage.Main;
+            selectedLoadSlot = -1;
+            pendingOverwriteSlot = -1;
+            escapeFeedback = "";
+            escapeFeedbackIsError = false;
+        }
+
+        public bool TryStepBackEscapeMenu()
+        {
+            if (pendingOverwriteSlot > 0)
+            {
+                pendingOverwriteSlot = -1;
+                return true;
+            }
+            if (escapePage != EscapeMenuPage.Main)
+            {
+                escapePage = EscapeMenuPage.Main;
+                selectedLoadSlot = -1;
+                escapeFeedback = "";
+                return true;
+            }
+            return false;
+        }
+
+        private void RefreshSlots(ColonyRuntime game)
+        {
+            int genVer = game.TerrainSystem != null ? game.TerrainSystem.GeneratorVersion :
+                (game.WorldSettings != null ? game.WorldSettings.generatorVersion : 2);
+            slotSummaries = ColonySaveSystem.GetSlotSummaries(game.SaveSlotCount, genVer);
+        }
 
         private static Rect HeaderRect => new Rect(Margin, Margin, Screen.width - Margin * 2f, 46f);
         private static Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - 66f), Screen.width - Margin * 2f, 58f);
@@ -75,7 +136,7 @@ namespace ColonyPrototype
                 return false;
 
             var point = new Vector2(pointer.x, Screen.height - pointer.y);
-            return researchOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
+            return escapeMenuOpen || researchOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
                 || LeftRect.Contains(point) || RightRect.Contains(point) || (showingDetail && DetailRect.Contains(point));
         }
 
@@ -86,12 +147,13 @@ namespace ColonyPrototype
 
             ColonyState state = game.State;
             showingGame = game.IsInGame && state != null;
+            escapeMenuOpen = showingGame && game.IsEscapeMenuOpen;
             ColonyPerson person = game.SelectedPerson;
-            showingDetail = showingGame && !researchOpen && (person != null || game.InspectingLanding || game.InspectedBuilding != null);
+            showingDetail = showingGame && !researchOpen && !escapeMenuOpen && (person != null || game.InspectingLanding || game.InspectedBuilding != null);
             pendingAction = null;
             if (!showingGame)
             {
-                researchOpen = resourcesOpen = defenseOpen = false;
+                researchOpen = resourcesOpen = defenseOpen = escapeMenuOpen = false;
                 DrawSession(game);
             }
             else
@@ -101,7 +163,7 @@ namespace ColonyPrototype
                 compactRight = !defenseOpen && (game.Role == ColonyRole.Civilian || state.ended);
                 bool wasEnabled = GUI.enabled;
                 bool overDetail = showingDetail && DetailRect.Contains(Event.current.mousePosition);
-                GUI.enabled = wasEnabled && !researchOpen && !overDetail;
+                GUI.enabled = wasEnabled && !researchOpen && !escapeMenuOpen && !overDetail;
                 DrawHeader(game, state);
                 if (SidebarHeight > 30f)
                 {
@@ -111,7 +173,9 @@ namespace ColonyPrototype
 
                 DrawFooter(game, state);
                 GUI.enabled = wasEnabled;
-                if (researchOpen)
+                if (escapeMenuOpen)
+                    DrawEscapeMenu(game, state);
+                else if (researchOpen)
                     DrawResearch(game, state);
                 else if (showingDetail)
                     DrawDetail(game, person, game.InspectedBuilding);
@@ -140,6 +204,12 @@ namespace ColonyPrototype
             };
             button.normal.textColor = Ink;
             button.hover.textColor = Green;
+            splitButton = new GUIStyle(button)
+            {
+                fontSize = 12,
+                padding = new RectOffset(4, 4, 6, 6),
+                margin = new RectOffset(2, 2, 3, 3)
+            };
         }
 
         private static GUIStyle LabelStyle(Color color, int size, FontStyle weight)
@@ -157,8 +227,20 @@ namespace ColonyPrototype
 
         private void DrawSession(ColonyRuntime game)
         {
+            if (menuLoadOpen)
+            {
+                float loadW = Mathf.Min(560f, Screen.width - 2f * Margin);
+                float loadH = Mathf.Min(520f, Screen.height - 2f * Margin);
+                var loadRect = new Rect((Screen.width - loadW) * 0.5f, Mathf.Max(Margin, (Screen.height - loadH) * 0.5f), loadW, loadH);
+                Frame(loadRect);
+                GUILayout.BeginArea(Inset(loadRect, 14f));
+                DrawEscapeSlotPage(game, isLoad: true, fromMainMenu: true);
+                GUILayout.EndArea();
+                return;
+            }
+
             float width = Mathf.Min(456f, Screen.width - 2f * Margin);
-            var menu = new Rect((Screen.width - width) * 0.5f, Mathf.Max(Margin, (Screen.height - 404f) * 0.5f), width, Mathf.Min(404f, Screen.height - 2f * Margin));
+            var menu = new Rect((Screen.width - width) * 0.5f, Mathf.Max(Margin, (Screen.height - 446f) * 0.5f), width, Mathf.Min(446f, Screen.height - 2f * Margin));
             Frame(menu);
             GUILayout.BeginArea(Inset(menu, 12f));
             GUILayout.Label("Колония", number);
@@ -172,7 +254,17 @@ namespace ColonyPrototype
             else
             {
                 if (GUILayout.Button("Играть одному", button))
-                    pendingAction = () => { creating = false; game.StartSolo(); };
+                    pendingAction = () => { creating = false; menuLoadOpen = false; game.StartSolo(); };
+                if (GUILayout.Button("Загрузить игру", button))
+                    pendingAction = () =>
+                    {
+                        creating = false;
+                        RefreshSlots(game);
+                        selectedLoadSlot = -1;
+                        escapeFeedback = "";
+                        escapeFeedbackIsError = false;
+                        menuLoadOpen = true;
+                    };
                 GUILayout.Space(8f);
                 GUILayout.Label("Локальная сеть", heading);
                 if (!creating)
@@ -344,12 +436,35 @@ namespace ColonyPrototype
                 GUILayout.Space(8f);
                 if (DemolitionButton(game.IsDemolishing ? "Отменить снос" : "Снести постройку"))
                     pendingAction = game.ToggleDemolition;
+                GUILayout.Space(4f);
+                // One construction panel cell split into two half-width terrain buttons.
+                DrawTerraformCell(game);
                 GUILayout.Space(5f);
             }
 
             DrawProjects(state);
             GUILayout.EndScrollView();
             GUILayout.EndArea();
+        }
+
+        private void DrawTerraformCell(ColonyRuntime game)
+        {
+            GUILayout.BeginHorizontal();
+            Color previous = GUI.backgroundColor;
+
+            bool raiseActive = game.ActiveTerraform == TerraformMode.Raise;
+            if (raiseActive) GUI.backgroundColor = new Color(0.45f, 0.85f, 0.65f);
+            if (GUILayout.Button(raiseActive ? "• Поднять рельеф" : "Поднять рельеф", splitButton, GUILayout.MinHeight(32f)))
+                pendingAction = () => game.ToggleTerraform(true);
+            GUI.backgroundColor = previous;
+
+            bool lowerActive = game.ActiveTerraform == TerraformMode.Lower;
+            if (lowerActive) GUI.backgroundColor = new Color(0.95f, 0.72f, 0.35f);
+            if (GUILayout.Button(lowerActive ? "• Опустить рельеф" : "Опустить рельеф", splitButton, GUILayout.MinHeight(32f)))
+                pendingAction = () => game.ToggleTerraform(false);
+            GUI.backgroundColor = previous;
+
+            GUILayout.EndHorizontal();
         }
 
         private void DrawBuildButton(ColonyRuntime game, ColonyState state, BuildingKind kind)
@@ -496,23 +611,45 @@ namespace ColonyPrototype
                 hint = "Снос · выберите постройку левой кнопкой и подтвердите стоимость в окне. ПКМ — отмена.";
                 style = danger;
             }
+            else if (game.IsTerraforming)
+            {
+                string op = game.ActiveTerraform == TerraformMode.Raise ? "Поднять рельеф (+0,5 м)" : "Опустить рельеф (−0,5 м)";
+                if (!string.IsNullOrWhiteSpace(game.ToolHoverHint))
+                {
+                    hint = $"{op} · {game.ToolHoverHint}";
+                    style = danger;
+                }
+                else
+                {
+                    hint = $"{op} · квадрат 5×5 м. ЛКМ — изменить землю, ПКМ — отмена.";
+                    style = alert;
+                }
+            }
+            else if (game.IsPlacing)
+            {
+                BuildingPlan plan = ColonyDevelopment.GetBuilding(game.SelectedBuilding);
+                if (!string.IsNullOrWhiteSpace(game.ToolHoverHint))
+                {
+                    hint = $"«{plan.Name}» · Нельзя построить: {game.ToolHoverHint}";
+                    style = danger;
+                }
+                else
+                {
+                    string mode = game.SnapToGrid ? "по сетке" : "свободно";
+                    string people = game.SelectedBuilding == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
+                    hint = $"«{plan.Name}» · {plan.Materials} мат.{people} · {mode}. ЛКМ — заложить стройку, ПКМ — отменить.";
+                    style = alert;
+                }
+            }
             else if (!string.IsNullOrWhiteSpace(game.Status))
             {
                 hint = game.Status;
                 style = alert;
             }
-            else if (game.IsPlacing)
-            {
-                BuildingPlan plan = ColonyDevelopment.GetBuilding(game.SelectedBuilding);
-                string mode = game.SnapToGrid ? "по сетке" : "свободно";
-                string people = game.SelectedBuilding == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
-                hint = $"«{plan.Name}» · {plan.Materials} мат.{people} · {mode}. ЛКМ — заложить стройку, ПКМ — отменить.";
-                style = alert;
-            }
 
             GUI.Label(new Rect(area.x + 8f, area.y + 3f, area.width - 16f, 34f), hint, style);
             GUI.Label(new Rect(area.x + 8f, area.y + 36f, area.width - 16f, 20f),
-                "WASD  движение   ·   Shift / Ctrl  высота   ·   Пробел  пауза   ·   ПКМ  отмена стройки или вращение   ·   Esc  отмена", quiet);
+                "WASD  движение   ·   Shift / Ctrl  высота   ·   Пробел  пауза   ·   ПКМ  отмена / вращение   ·   Esc  отмена / сохранение", quiet);
         }
 
         private void DrawDetail(ColonyRuntime game, ColonyPerson person, ColonyBuilding building)
@@ -552,7 +689,8 @@ namespace ColonyPrototype
             {
                 GUILayout.Label($"{person.firstName} {person.lastName}", heading);
                 GUILayout.Label($"Возраст (лет) · {person.age}", body);
-                GUILayout.Label($"Место работы · {person.workplace ?? "нет"}", body);
+                string wp = string.IsNullOrEmpty(person.workplace) ? "нет" : person.workplace;
+                GUILayout.Label($"Место работы · {wp}", body);
             }
             else if (game.InspectingLanding)
             {
@@ -629,6 +767,256 @@ namespace ColonyPrototype
         {
             Fill(area, Panel);
             Fill(new Rect(area.x, area.y, area.width, 3f), Green);
+        }
+
+        private void DrawEscapeMenu(ColonyRuntime game, ColonyState state)
+        {
+            Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.02f, 0.04f, 0.05f, 0.72f));
+
+            float width = escapePage == EscapeMenuPage.Main
+                ? Mathf.Min(410f, Screen.width - 2f * Margin)
+                : Mathf.Min(560f, Screen.width - 2f * Margin);
+            float height = escapePage == EscapeMenuPage.Main
+                ? Mathf.Min(390f, Screen.height - 2f * Margin)
+                : Mathf.Min(520f, Screen.height - 2f * Margin);
+            var area = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
+            Frame(area);
+
+            GUILayout.BeginArea(Inset(area, 14f));
+            if (escapePage == EscapeMenuPage.Main)
+                DrawEscapeMainPage(game, state);
+            else
+                DrawEscapeSlotPage(game, escapePage == EscapeMenuPage.LoadSlots, fromMainMenu: false);
+            GUILayout.EndArea();
+        }
+
+        private void DrawEscapeMainPage(ColonyRuntime game, ColonyState state)
+        {
+            GUILayout.Label("Пауза", number);
+            int ticks = ColonySimulation.TicksPerDay;
+            string seedInfo = game.TerrainSystem != null ? $" · зерно {game.TerrainSystem.Seed}" : "";
+            GUILayout.Label($"День {state.tick / ticks + 1} · такт {state.tick % ticks + 1}/{ticks}{seedInfo}", centered);
+            GUILayout.Space(10f);
+
+            bool wasEnabled = GUI.enabled;
+            GUI.enabled = wasEnabled && game.CanSaveOrLoad;
+            if (GUILayout.Button("Сохранить игру", button, GUILayout.MinHeight(36f)))
+                pendingAction = () =>
+                {
+                    RefreshSlots(game);
+                    pendingOverwriteSlot = -1;
+                    escapeFeedback = "";
+                    escapeFeedbackIsError = false;
+                    escapePage = EscapeMenuPage.SaveSlots;
+                };
+            if (GUILayout.Button("Загрузить игру", button, GUILayout.MinHeight(36f)))
+                pendingAction = () =>
+                {
+                    RefreshSlots(game);
+                    selectedLoadSlot = -1;
+                    escapeFeedback = "";
+                    escapeFeedbackIsError = false;
+                    escapePage = EscapeMenuPage.LoadSlots;
+                };
+            GUI.enabled = wasEnabled;
+
+            if (game.WorldSettings != null)
+            {
+                GUILayout.Space(6f);
+                string qLabel = game.WorldSettings.qualityPreset == TerrainQualityPreset.High
+                    ? "Качество поверхности · Высокое"
+                    : "Качество поверхности · Обычное";
+                if (GUILayout.Button(qLabel, button, GUILayout.MinHeight(32f)))
+                    pendingAction = game.ToggleQualityPreset;
+
+                bool pomAvailable = game.WorldSettings.qualityPreset == TerrainQualityPreset.High;
+                GUI.enabled = wasEnabled && pomAvailable;
+                string pomLabel = !pomAvailable
+                    ? "Параллакс (POM) · Выкл (обычное качество)"
+                    : (game.WorldSettings.enableParallaxOcclusion ? "Параллакс (POM) · Вкл" : "Параллакс (POM) · Выкл");
+                if (GUILayout.Button(pomLabel, button, GUILayout.MinHeight(32f)))
+                    pendingAction = game.ToggleParallax;
+                GUI.enabled = wasEnabled;
+            }
+
+            GUILayout.Space(8f);
+            if (GUILayout.Button("Продолжить", button, GUILayout.MinHeight(36f)))
+                pendingAction = () => game.CloseEscapeMenu();
+
+            if (!game.CanSaveOrLoad)
+            {
+                GUILayout.Space(4f);
+                GUILayout.Label("Сохранение и загрузка доступны в одиночной игре и у хоста.", quiet);
+            }
+            if (!string.IsNullOrEmpty(escapeFeedback))
+            {
+                GUILayout.Space(4f);
+                GUILayout.Label(escapeFeedback, escapeFeedbackIsError ? danger : positive);
+            }
+        }
+
+        private void DrawEscapeSlotPage(ColonyRuntime game, bool isLoad, bool fromMainMenu)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(isLoad ? "Загрузить игру" : "Сохранить игру", heading);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("Назад", button, GUILayout.Width(86f)))
+                pendingAction = () =>
+                {
+                    selectedLoadSlot = -1;
+                    pendingOverwriteSlot = -1;
+                    escapeFeedback = "";
+                    if (fromMainMenu)
+                        menuLoadOpen = false;
+                    else
+                        escapePage = EscapeMenuPage.Main;
+                };
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label(isLoad
+                ? "Выберите занятую ячейку в списке, затем нажмите кнопку «Загрузить»."
+                : "Нажмите на свободную ячейку для записи или на занятую для перезаписи.", quiet);
+
+            if (!string.IsNullOrEmpty(escapeFeedback))
+            {
+                GUILayout.Space(4f);
+                GUILayout.Label(escapeFeedback, escapeFeedbackIsError ? danger : positive);
+            }
+
+            // Inline overwrite confirmation for Save (NO nested BeginArea!).
+            if (!isLoad && pendingOverwriteSlot > 0)
+            {
+                GUILayout.Space(4f);
+                GUILayout.BeginVertical(GUI.skin.box);
+                GUILayout.Label($"Ячейка {pendingOverwriteSlot} уже занята. Перезаписать сохранение?", alert);
+                GUILayout.BeginHorizontal();
+                int slotToOverwrite = pendingOverwriteSlot;
+                if (GUILayout.Button($"Сохранить в ячейку {slotToOverwrite}", button, GUILayout.MinHeight(32f)))
+                {
+                    pendingAction = () =>
+                    {
+                        pendingOverwriteSlot = -1;
+                        bool ok = game.SaveToSlot(slotToOverwrite, out string msg);
+                        escapeFeedback = msg;
+                        escapeFeedbackIsError = !ok;
+                        RefreshSlots(game);
+                    };
+                }
+                if (GUILayout.Button("Отмена", button, GUILayout.MinHeight(32f)))
+                    pendingAction = () => pendingOverwriteSlot = -1;
+                GUILayout.EndHorizontal();
+                GUILayout.EndVertical();
+            }
+
+            GUILayout.Space(6f);
+            slotScroll = GUILayout.BeginScrollView(slotScroll, GUILayout.ExpandHeight(true));
+            bool wasEnabled = GUI.enabled;
+            Color prevBg = GUI.backgroundColor;
+
+            for (int i = 0; i < slotSummaries.Count; i++)
+            {
+                SaveSlotSummary slot = slotSummaries[i];
+                bool isSelected = isLoad ? (selectedLoadSlot == slot.SlotNumber) : (pendingOverwriteSlot == slot.SlotNumber);
+
+                string prefix = isSelected ? "▶ " : "";
+                string label;
+                if (!slot.HasFile)
+                    label = $"{prefix}Ячейка {slot.SlotNumber}  ·  Свободная ячейка";
+                else if (slot.IsValid)
+                    label = $"{prefix}Ячейка {slot.SlotNumber}  ·  {slot.TimestampText}  ·  {slot.GameTimeText}\n{slot.DetailsText}";
+                else
+                    label = $"{prefix}Ячейка {slot.SlotNumber}  ·  Повреждена / другая версия ({slot.ErrorText})";
+
+                if (isSelected)
+                    GUI.backgroundColor = new Color(0.42f, 0.86f, 0.62f);
+
+                if (GUILayout.Button(label, button, GUILayout.MinHeight(44f)))
+                {
+                    SaveSlotSummary captured = slot;
+                    pendingAction = () =>
+                    {
+                        if (isLoad)
+                        {
+                            // Clicking a slot in Load ONLY selects & highlights it (never loads immediately!).
+                            selectedLoadSlot = captured.SlotNumber;
+                            escapeFeedback = !captured.HasFile
+                                ? $"Ячейка {captured.SlotNumber} пуста. Выберите занятую ячейку."
+                                : (!captured.IsValid ? captured.ErrorText : "");
+                            escapeFeedbackIsError = !captured.HasFile || !captured.IsValid;
+                        }
+                        else
+                        {
+                            if (captured.HasFile)
+                            {
+                                pendingOverwriteSlot = captured.SlotNumber;
+                                escapeFeedback = "";
+                                escapeFeedbackIsError = false;
+                            }
+                            else
+                            {
+                                pendingOverwriteSlot = -1;
+                                bool ok = game.SaveToSlot(captured.SlotNumber, out string msg);
+                                escapeFeedback = msg;
+                                escapeFeedbackIsError = !ok;
+                                RefreshSlots(game);
+                            }
+                        }
+                    };
+                }
+
+                GUI.backgroundColor = prevBg;
+            }
+            GUI.enabled = wasEnabled;
+            GUILayout.EndScrollView();
+
+            // Dedicated "Загрузить" button at the bottom of the Load window!
+            // Inactive until a non-empty slot is selected.
+            if (isLoad)
+            {
+                GUILayout.Space(6f);
+                SaveSlotSummary chosen = default;
+                bool hasChosen = false;
+                for (int i = 0; i < slotSummaries.Count; i++)
+                {
+                    if (slotSummaries[i].SlotNumber == selectedLoadSlot)
+                    {
+                        chosen = slotSummaries[i];
+                        hasChosen = true;
+                        break;
+                    }
+                }
+
+                bool canPressLoad = hasChosen && chosen.HasFile;
+                GUI.enabled = wasEnabled && canPressLoad;
+                if (canPressLoad)
+                    GUI.backgroundColor = new Color(0.45f, 0.88f, 0.64f);
+
+                string loadBtnText = canPressLoad
+                    ? $"Загрузить (ячейка {selectedLoadSlot})"
+                    : "Загрузить";
+
+                if (GUILayout.Button(loadBtnText, button, GUILayout.MinHeight(40f)))
+                {
+                    int slotToLoad = selectedLoadSlot;
+                    pendingAction = () =>
+                    {
+                        bool ok = game.LoadFromSlot(slotToLoad, out string msg);
+                        escapeFeedback = msg;
+                        escapeFeedbackIsError = !ok;
+                        if (ok)
+                        {
+                            menuLoadOpen = false;
+                        }
+                        else
+                        {
+                            RefreshSlots(game);
+                        }
+                    };
+                }
+
+                GUI.backgroundColor = prevBg;
+                GUI.enabled = wasEnabled;
+            }
         }
 
         private void DrawResearch(ColonyRuntime game, ColonyState state)

@@ -17,9 +17,11 @@ namespace ColonyPrototype
         public int shot;
         public float shotX;
         public float shotZ;
+        public float reload;
+        public float lane;
 
-        internal float Reload;
-        internal float Lane;
+        internal float Reload { get => reload; set => reload = value; }
+        internal float Lane { get => lane; set => lane = value; }
         internal Vector2 Position
         {
             get => new Vector2(x, z);
@@ -36,6 +38,20 @@ namespace ColonyPrototype
         public int defenderLosses;
         public int attackerLosses;
         public List<ColonyFighter> fighters = new List<ColonyFighter>();
+    }
+
+    [Serializable]
+    public sealed class ColonyCombatSnapshot
+    {
+        public float objectiveX;
+        public float objectiveZ;
+        public float approachX;
+        public float approachZ;
+        public int initialDefenders;
+        public int initialAttackers;
+        public int nextRaiderId;
+        public float time;
+        public float captureTime;
     }
 
     internal enum BattleResult { Fighting, Repelled, Breach }
@@ -70,6 +86,34 @@ namespace ColonyPrototype
         {
             this.state = state;
             this.logistics = logistics;
+        }
+
+        internal ColonyCombatSnapshot CaptureSnapshot() => new ColonyCombatSnapshot
+        {
+            objectiveX = objective.X,
+            objectiveZ = objective.Y,
+            approachX = approach.X,
+            approachZ = approach.Y,
+            initialDefenders = initialDefenders,
+            initialAttackers = initialAttackers,
+            nextRaiderId = nextRaiderId,
+            time = time,
+            captureTime = captureTime
+        };
+
+        internal void RestoreSnapshot(ColonyCombatSnapshot snap)
+        {
+            casualties.Clear();
+            if (snap == null)
+                return;
+            objective = new Vector2(snap.objectiveX, snap.objectiveZ);
+            approach = new Vector2(snap.approachX, snap.approachZ);
+            initialDefenders = snap.initialDefenders;
+            initialAttackers = snap.initialAttackers;
+            nextRaiderId = snap.nextRaiderId;
+            time = snap.time;
+            captureTime = snap.captureTime;
+            damage = new int[Math.Max(1, state.battle.fighters.Count)];
         }
 
         internal void Begin(IReadOnlyList<ColonyPerson> defenders)
@@ -197,7 +241,8 @@ namespace ColonyPrototype
         {
             Vector2 position = fighter.Position;
             Vector2 destination = FormationPoint(fighter);
-            float step = seconds * (fighter.attacker ? 2.45f : 3.2f);
+            float slopeMult = logistics.GetSpeedMultiplier(position.X, position.Y);
+            float step = seconds * (fighter.attacker ? 2.45f : 3.2f) * slopeMult;
             Vector2 best = position;
             float bestScore = PositionScore(fighter, position, destination, enemy);
             int first = Math.Abs(fighter.id % Directions.Length);
@@ -356,7 +401,9 @@ namespace ColonyPrototype
         private bool CanStand(Vector2 point) => logistics.IsCombatCellOpen((int)Math.Round(point.X), (int)Math.Round(point.Y));
         private static Vector2 Across(Vector2 direction) => new Vector2(-direction.Y, direction.X);
         private static float Lane(int index, int count) => (index - (count - 1) * 0.5f) * 1.55f;
-        private static Vector2 Clamp(Vector2 point) => Vector2.Clamp(point, Vector2.Zero, new Vector2(ColonySimulation.MapSize - 1));
+        private Vector2 Clamp(Vector2 point) => logistics.IsInsidePlayable((int)Math.Round(point.X), (int)Math.Round(point.Y))
+            ? point
+            : Vector2.Clamp(point, Vector2.Zero, new Vector2(ColonySimulation.MapSize - 1));
         private static Vector2 SectorDirection(int sector) => sector == 0 ? Vector2.UnitY : sector == 1 ? Vector2.UnitX : -Vector2.UnitX;
     }
 }

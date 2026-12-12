@@ -2,6 +2,14 @@ using System;
 
 namespace ColonyPrototype
 {
+    public interface IColonyTerrainQuery
+    {
+        bool IsCellInsidePlayable(int cellX, int cellZ);
+        bool IsCellImpassable(int cellX, int cellZ);
+        float GetSlopeSpeedMultiplier(float cellX, float cellZ);
+        string ValidateFootprintPlacement(float cellX, float cellZ, float sizeCellsX, float sizeCellsZ, bool checkVisibility);
+    }
+
     public enum ResearchKind { FortifiedPositions, FieldPacks, ModularAssembly, EnrichedFood }
 
     internal readonly struct ColonyFootprint
@@ -18,6 +26,11 @@ namespace ColonyPrototype
 
         internal bool InsideMap => X >= 0f && X <= ColonySimulation.MapSize - 1
             && Z >= 0f && Z <= ColonySimulation.MapSize - 1;
+
+        internal bool InsidePlayable(IColonyTerrainQuery terrain) =>
+            terrain != null
+                ? terrain.IsCellInsidePlayable(MinX, MinZ) && terrain.IsCellInsidePlayable(MaxX, MaxZ)
+                : InsideMap;
         internal int MinX => (int)Math.Floor(X + EdgeTolerance);
         internal int MaxX => (int)Math.Ceiling(X - EdgeTolerance);
         internal int MinZ => (int)Math.Floor(Z + EdgeTolerance);
@@ -124,13 +137,20 @@ namespace ColonyPrototype
             return "Дождитесь возвращения жителей с задания.";
         }
 
-        internal static string PlacementError(ColonyState state, BuildingKind kind, ColonyFootprint footprint)
+        internal static string PlacementError(ColonyState state, BuildingKind kind, ColonyFootprint footprint,
+            IColonyTerrainQuery terrain = null, bool checkVisibility = true)
         {
             BuildingPlan plan = GetBuilding(kind);
             if (plan == null)
                 return "Неизвестный тип постройки.";
-            if (!footprint.InsideMap)
-                return "Постройка выходит за пределы карты.";
+            if (!footprint.InsidePlayable(terrain))
+                return "Постройка выходит за пределы доступной территории.";
+            if (terrain != null)
+            {
+                string terrainError = terrain.ValidateFootprintPlacement(footprint.X, footprint.Z, 1f, 1f, checkVisibility);
+                if (terrainError != null)
+                    return terrainError;
+            }
             if (kind == BuildingKind.BrickPress && !state.HasResearch(ResearchKind.EnrichedFood))
                 return "Сначала изучите обогащение пищи.";
             if (state.buildings.Count >= MaxBuildings)

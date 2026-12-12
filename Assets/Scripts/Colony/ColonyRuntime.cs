@@ -5,18 +5,21 @@ using UnityEngine;
 
 namespace ColonyPrototype
 {
+    public enum TerraformMode { None, Raise, Lower }
+
     public sealed class ColonyRuntime : MonoBehaviour
     {
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 9;
+        private const int ProtocolVersion = 10;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
         [SerializeField] private GridManager grid;
         [SerializeField] private GameObject legacyInterface;
         [SerializeField] private Material buildingMaterial;
+        [SerializeField] private ColonyWorldSettings worldSettings;
 
         private enum Mode { Menu, Solo, Host, Guest }
         private enum MessageKind { Unknown, Order, Snapshot, Rejection }
@@ -31,13 +34,18 @@ namespace ColonyPrototype
             public ColonyRole guestRole;
             public string error;
             public float resumeLockSeconds;
+            public int terrainSeed;
+            public List<TerrainDeltaEntry> terrainDeltas;
         }
 
         private readonly ColonyHud hud = new ColonyHud();
+        private ColonyTerrainSystem terrainSystem;
         private ColonyMapView map;
         private CameraMovement cameraMovement;
         private ColonySimulation simulation;
         private ColonyLanSession lan;
+        private IReadOnlyList<string> firstNames;
+        private IReadOnlyList<string> lastNames;
         private Mode mode;
         private float timeToTick;
         private float timeSinceMovementStep;
@@ -47,19 +55,30 @@ namespace ColonyPrototype
         private bool ranInBackground;
         private int selectedPersonId;
         private int selectedBuildingId = -1;
+        private bool pausedBeforeEscapeMenu;
+        private int guestTerrainSeed;
+
         private ColonyRole GuestRole => Role == ColonyRole.Civilian ? ColonyRole.Military : ColonyRole.Civilian;
         public bool InspectingLanding => selectedBuildingId == ColonyMapView.LandingId;
         public ColonyBuilding InspectedBuilding => selectedBuildingId > 0
             ? State?.buildings.Find(building => building.id == selectedBuildingId) : null;
 
         public ColonyState State { get; private set; }
+        public ColonyTerrainSystem TerrainSystem => terrainSystem;
+        public ColonyWorldSettings WorldSettings => terrainSystem != null ? terrainSystem.Settings : worldSettings;
         public ColonyRole Role { get; private set; } = ColonyRole.Solo;
         public string Status { get; private set; } = "";
+        public string ToolHoverHint { get; private set; } = "";
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected;
         public bool IsPlacing { get; private set; }
         public bool IsDemolishing { get; private set; }
+        public TerraformMode ActiveTerraform { get; private set; }
+        public bool IsTerraforming => ActiveTerraform != TerraformMode.None;
         public bool SnapToGrid { get; private set; }
+        public bool IsEscapeMenuOpen { get; private set; }
+        public bool CanSaveOrLoad => mode == Mode.Solo || mode == Mode.Host;
+        public int SaveSlotCount => WorldSettings != null ? WorldSettings.saveSlotCount : 10;
         public ColonyPerson SelectedPerson => selectedPersonId > 0
             ? State?.logistics.people.Find(person => person.id == selectedPersonId) : null;
         public BuildingKind SelectedBuilding { get; private set; }
@@ -68,23 +87,57 @@ namespace ColonyPrototype
 
         private void Awake()
         {
-            legacyInterface.SetActive(false);
+            if (legacyInterface != null)
+                legacyInterface.SetActive(false);
+
+            firstNames = LoadNames("Colony/CitizenFirstNames");
+            lastNames = LoadNames("Colony/CitizenLastNames");
+
+            Vector3 cellOrigin = grid.CellToWorld(Vector2Int.zero);
+            float cellSize = grid.CellToWorld(Vector2Int.right).x - cellOrigin.x;
+            terrainSystem = new ColonyTerrainSystem(terrain, worldSettings, transform, cellOrigin.x, cellOrigin.z, cellSize);
+            terrainSystem.ApplyLightingSettings();
+
             cameraMovement = mapCamera.GetComponent<CameraMovement>();
             cameraWasEnabled = cameraMovement.enabled;
             cameraMovement.enabled = false;
             cameraMovement.IsPointerOverInterface = hud.IsOverPanel;
             cameraMovement.CancelMapTool = CancelMapTool;
-            mapCamera.transform.SetPositionAndRotation(new Vector3(48, 23, 35), Quaternion.Euler(53, 0, 0));
+
             ranInBackground = Application.runInBackground;
             Application.runInBackground = true;
-            map = new ColonyMapView(grid, terrain, buildingMaterial, transform);
+
+            map = new ColonyMapView(grid, terrain, buildingMaterial, transform, terrainSystem);
             cameraMovement.ResolveMovement = map.ResolveCameraMovement;
+            cameraMovement.SampleGroundHeight = map.SurfaceHeight;
+            cameraMovement.ApplySettings(terrainSystem.Settings);
+
+            if (mapCamera != null)
+            {
+                mapCamera.farClipPlane = Mathf.Max(mapCamera.farClipPlane, 1800f);
+                mapCamera.backgroundColor = terrainSystem.Settings.fogColor;
+            }
         }
 
-        public void StartSolo()
+        public void ToggleQualityPreset()
+        {
+            if (terrainSystem == null) return;
+            TerrainQualityPreset next = terrainSystem.Settings.qualityPreset == TerrainQualityPreset.High
+                ? TerrainQualityPreset.Standard
+                : TerrainQualityPreset.High;
+            terrainSystem.SetQualityPreset(next);
+        }
+
+        public void ToggleParallax()
+        {
+            if (terrainSystem == null) return;
+            terrainSystem.SetParallaxEnabled(!terrainSystem.Settings.enableParallaxOcclusion);
+        }
+
+        public void StartSolo(int? customSeed = null)
         {
             Begin(Mode.Solo, ColonyRole.Solo);
-            CreateSimulation();
+            CreateSimulation(customSeed);
         }
 
         public void StartHost(int port, ColonyRole hostRole)
@@ -130,12 +183,21 @@ namespace ColonyPrototype
             State = null;
             peerId = 0;
             guestMayResumeAt = 0;
+            guestTerrainSeed = 0;
             mode = Mode.Menu;
             Status = "";
+            ToolHoverHint = "";
+            CloseEscapeMenu(restorePause: false);
             CancelPlacement();
             ClearSelection();
-            map.Reset();
-            cameraMovement.enabled = false;
+            map?.Reset();
+            grid?.ClearAll();
+            if (cameraMovement != null)
+            {
+                cameraMovement.InputSuspended = false;
+                cameraMovement.enabled = false;
+            }
+            terrainSystem?.SetFogEnabled(false);
         }
 
         public void SelectBuilding(BuildingKind kind)
@@ -144,8 +206,11 @@ namespace ColonyPrototype
                 return;
 
             IsDemolishing = false;
+            ActiveTerraform = TerraformMode.None;
+            map?.HideTerraformPreview();
             SelectedBuilding = kind;
             IsPlacing = true;
+            ToolHoverHint = "";
             ClearSelection();
         }
 
@@ -159,6 +224,18 @@ namespace ColonyPrototype
             IsDemolishing = enable;
         }
 
+        public void ToggleTerraform(bool raise)
+        {
+            if (State == null || State.ended || Role == ColonyRole.Military)
+                return;
+
+            TerraformMode desired = raise ? TerraformMode.Raise : TerraformMode.Lower;
+            bool enable = ActiveTerraform != desired;
+            CancelPlacement();
+            ClearSelection();
+            ActiveTerraform = enable ? desired : TerraformMode.None;
+        }
+
         public void ConfirmDemolition(int buildingId, int cost)
         {
             if (!IsDemolishing || InspectedBuilding?.id != buildingId)
@@ -170,7 +247,7 @@ namespace ColonyPrototype
 
         private bool CancelMapTool()
         {
-            if (!IsPlacing && !IsDemolishing)
+            if (!IsPlacing && !IsDemolishing && !IsTerraforming)
                 return false;
             CancelPlacement();
             ClearSelection();
@@ -181,7 +258,10 @@ namespace ColonyPrototype
         {
             IsDemolishing = false;
             IsPlacing = false;
+            ActiveTerraform = TerraformMode.None;
+            ToolHoverHint = "";
             map?.HidePreview();
+            map?.HideTerraformPreview();
         }
 
         public void ToggleGrid() => SnapToGrid = !SnapToGrid;
@@ -192,12 +272,159 @@ namespace ColonyPrototype
             selectedBuildingId = -1;
         }
 
+        public void OpenEscapeMenu()
+        {
+            if (!IsInGame || State == null || IsEscapeMenuOpen)
+                return;
+
+            pausedBeforeEscapeMenu = State.paused;
+            IsEscapeMenuOpen = true;
+            CancelPlacement();
+            ClearSelection();
+            hud.OnOpenEscapeMenu(this);
+            if (cameraMovement != null)
+                cameraMovement.InputSuspended = true;
+        }
+
+        public void CloseEscapeMenu(bool restorePause = true)
+        {
+            if (!IsEscapeMenuOpen)
+                return;
+
+            IsEscapeMenuOpen = false;
+            hud.OnCloseEscapeMenu();
+            if (cameraMovement != null)
+                cameraMovement.InputSuspended = false;
+            if (restorePause && State != null)
+                State.paused = pausedBeforeEscapeMenu;
+        }
+
+        public bool SaveToSlot(int slotNumber, out string message, string overrideDirectory = null)
+        {
+            if (State == null || simulation == null || terrainSystem == null || !terrainSystem.IsGenerated)
+            {
+                message = "Нет активной игры для сохранения.";
+                return false;
+            }
+            if (!CanSaveOrLoad)
+            {
+                message = "Сохранять игру может только одиночный игрок или хост.";
+                return false;
+            }
+
+            int ticksPerDay = ColonySimulation.TicksPerDay;
+            Vector3 camPos = mapCamera != null ? mapCamera.transform.position : Vector3.zero;
+            float camYaw = cameraMovement != null ? cameraMovement.Yaw : 0f;
+            float camPitch = cameraMovement != null ? cameraMovement.Pitch : 53f;
+
+            var saveData = new ColonySaveData
+            {
+                saveFormatVersion = ColonySaveSystem.CurrentFormatVersion,
+                gameDay = State.tick / ticksPerDay + 1,
+                gameTickInDay = State.tick % ticksPerDay + 1,
+                population = State.population,
+                buildingCount = State.buildings.Count,
+                terrainSeed = terrainSystem.Seed,
+                terrainGeneratorVersion = terrainSystem.GeneratorVersion,
+                baseHeightChecksumHex = terrainSystem.BaseHeightChecksum.ToString("X16"),
+                terrainDeltas = terrainSystem.ExportTerrainDeltas(),
+                exploredVisibilityCenters = terrainSystem.ExportVisibilityCenters(),
+                colonyState = State,
+                simulationSnapshot = simulation.CaptureRuntimeSnapshot(),
+                timeToTick = timeToTick,
+                timeSinceMovementStep = timeSinceMovementStep,
+                pausedState = IsEscapeMenuOpen ? pausedBeforeEscapeMenu : State.paused,
+                cameraX = camPos.x,
+                cameraY = camPos.y,
+                cameraZ = camPos.z,
+                cameraYaw = camYaw,
+                cameraPitch = camPitch
+            };
+
+            if (!ColonySaveSystem.TrySaveSlot(slotNumber, saveData, out string error, overrideDirectory))
+            {
+                message = error;
+                return false;
+            }
+
+            message = $"Игра сохранена в слот {slotNumber}.";
+            Status = message;
+            return true;
+        }
+
+        public bool LoadFromSlot(int slotNumber, out string message, string overrideDirectory = null)
+        {
+            if (IsInGame && !CanSaveOrLoad)
+            {
+                message = "Загружать игру может только одиночный игрок или хост.";
+                return false;
+            }
+
+            int expectedGenVersion = terrainSystem != null ? terrainSystem.GeneratorVersion : WorldSettings.generatorVersion;
+            if (!ColonySaveSystem.TryLoadSlot(slotNumber, expectedGenVersion, out ColonySaveData loaded, out string error, overrideDirectory))
+            {
+                message = error;
+                Status = error;
+                return false;
+            }
+
+            try
+            {
+                // If loading directly from the Main Menu after reopening the game, initialize Solo mode cleanly.
+                if (!IsInGame)
+                    Begin(Mode.Solo, ColonyRole.Solo);
+
+                CancelPlacement();
+                ClearSelection();
+                map.Reset();
+                grid.ClearAll();
+
+                SetupTerrain(loaded.terrainSeed, loaded.terrainDeltas);
+                terrainSystem.SetFogEnabled(true);
+                map.SetExtraExploredCenters(loaded.exploredVisibilityCenters);
+
+                if (!string.IsNullOrEmpty(loaded.baseHeightChecksumHex) &&
+                    !string.Equals(loaded.baseHeightChecksumHex, terrainSystem.BaseHeightChecksum.ToString("X16"), StringComparison.OrdinalIgnoreCase))
+                {
+                    Debug.LogWarning($"ColonySave: terrain checksum mismatch for seed {loaded.terrainSeed}.");
+                }
+
+                simulation = ColonySimulation.RestoreFromSave(loaded.colonyState, loaded.simulationSnapshot, firstNames, lastNames, terrainSystem);
+                State = simulation.State;
+                State.paused = loaded.pausedState;
+                pausedBeforeEscapeMenu = loaded.pausedState;
+                timeToTick = Mathf.Clamp(loaded.timeToTick, 0f, TickDuration);
+                timeSinceMovementStep = Mathf.Clamp(loaded.timeSinceMovementStep, 0f, MovementStep * 4f);
+
+                // Render world & buildings first so camera collision and fog match the restored scene.
+                PresentState();
+
+                if (cameraMovement != null)
+                {
+                    cameraMovement.enabled = cameraWasEnabled;
+                    cameraMovement.ApplySettings(terrainSystem.Settings);
+                    cameraMovement.SetPose(new Vector3(loaded.cameraX, loaded.cameraY, loaded.cameraZ), loaded.cameraYaw, loaded.cameraPitch);
+                }
+
+                CloseEscapeMenu(restorePause: false);
+                message = $"Загружено сохранение из ячейки {slotNumber}.";
+                Status = message;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+                message = "Ошибка при восстановлении мира: " + ex.Message;
+                Status = message;
+                return false;
+            }
+        }
+
         public void Send(ColonyCommand command)
         {
             if (State == null)
                 return;
 
-            // Send a desired pause state, so two simultaneous requests cannot cancel each other.
             if (command.kind == CommandKind.TogglePause)
                 command.value = State.paused ? 0 : 1;
 
@@ -233,11 +460,47 @@ namespace ColonyPrototype
             cameraMovement.enabled = cameraWasEnabled;
         }
 
-        private void CreateSimulation()
+        private void CreateSimulation(int? customSeed = null)
         {
-            simulation = new ColonySimulation(LoadNames("Colony/CitizenFirstNames"), LoadNames("Colony/CitizenLastNames"));
+            int seed = customSeed ?? terrainSystem.ChooseNewSeed();
+            SetupTerrain(seed, null);
+
+            simulation = new ColonySimulation(firstNames, lastNames, terrainSystem);
             State = simulation.State;
+            PositionCameraAtStart();
             map.Render(State);
+        }
+
+        private void SetupTerrain(int seed, IReadOnlyList<TerrainDeltaEntry> deltas)
+        {
+            Vector3 landingWorld = grid.CellToWorld(new Vector2Int(ColonyLogistics.LandingX, ColonyLogistics.LandingZ));
+            terrainSystem.Generate(seed, new Vector2(landingWorld.x, landingWorld.z), deltas);
+
+            Vector2 playableMin = terrainSystem.PlayableWorldMin;
+            Vector2 playableMax = terrainSystem.PlayableWorldMax;
+            Vector2Int minCell = grid.WorldToCell(new Vector3(playableMin.x, 0f, playableMin.y));
+            Vector2Int maxCell = grid.WorldToCell(new Vector3(playableMax.x, 0f, playableMax.y));
+            grid.SetPlayableBounds(minCell.x, maxCell.x, minCell.y, maxCell.y);
+
+            if (cameraMovement != null)
+            {
+                cameraMovement.ApplySettings(terrainSystem.Settings);
+                float maxCamWorldY = Mathf.Max(terrainSystem.StartElevation + 140f, terrainSystem.MaxTerrainHeight - 65f);
+                cameraMovement.SetBounds(terrainSystem.CameraWorldMin, terrainSystem.CameraWorldMax, maxCamWorldY);
+            }
+
+            map.RefreshTerrainAnchors();
+        }
+
+        private void PositionCameraAtStart()
+        {
+            Vector2 start = terrainSystem.StartWorldPos;
+            float startY = terrainSystem.StartElevation;
+            Vector3 camPos = new Vector3(start.x - 2.5f, startY + 23f, start.y - 16.5f);
+            if (cameraMovement != null)
+                cameraMovement.SetPose(camPos, 0f, 53f);
+            else if (mapCamera != null)
+                mapCamera.transform.SetPositionAndRotation(camPos, Quaternion.Euler(53f, 0f, 0f));
         }
 
         private static IReadOnlyList<string> LoadNames(string path)
@@ -258,6 +521,9 @@ namespace ColonyPrototype
         private bool TryApply(ColonyRole role, ColonyCommand command, out string error)
         {
             error = "";
+            if (command.kind == CommandKind.Terraform)
+                return ApplyTerraformCommand(role, command, out error);
+
             if (command.kind != CommandKind.TogglePause)
                 return simulation.Apply(role, command, out error);
 
@@ -275,8 +541,34 @@ namespace ColonyPrototype
             if (!simulation.Apply(role, command, out error))
                 return false;
 
-            // The host and the player who paused can resume immediately.
             guestMayResumeAt = requestPause && mode == Mode.Host && role == Role ? now + PauseReservation : 0;
+            return true;
+        }
+
+        private bool ApplyTerraformCommand(ColonyRole role, ColonyCommand command, out string error)
+        {
+            error = "";
+            if (role != ColonyRole.Civilian && role != ColonyRole.Solo)
+            {
+                error = "Изменение рельефа недоступно вашей роли.";
+                return false;
+            }
+            if (State.ended)
+            {
+                error = "Сессия завершена.";
+                return false;
+            }
+            if (!terrainSystem.ValidateTerraform(command.positionX, command.positionZ, command.value, State.buildings, out error))
+                return false;
+
+            if (!terrainSystem.ApplyTerraform(command.positionX, command.positionZ, command.value))
+            {
+                error = "Рельеф на этом участке не изменился.";
+                return false;
+            }
+
+            simulation.NotifyTerrainChanged();
+            map.RefreshTerrainAnchors();
             return true;
         }
 
@@ -289,7 +581,9 @@ namespace ColonyPrototype
                     kind = MessageKind.Snapshot,
                     state = State,
                     guestRole = GuestRole,
-                    resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup)
+                    resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup),
+                    terrainSeed = terrainSystem.Seed,
+                    terrainDeltas = terrainSystem.ExportTerrainDeltas()
                 });
         }
 
@@ -304,6 +598,16 @@ namespace ColonyPrototype
             PollSession();
             if (State == null)
                 return;
+
+            if (HandleEscapeKey())
+                return;
+
+            if (IsEscapeMenuOpen)
+            {
+                map.HidePreview();
+                map.HideTerraformPreview();
+                return;
+            }
 
             if (Input.GetKeyDown(KeyCode.Space) && !State.ended && (mode == Mode.Solo || IsConnected))
                 Send(new ColonyCommand { kind = CommandKind.TogglePause });
@@ -320,6 +624,41 @@ namespace ColonyPrototype
 
             UpdateMapInput();
             map.ShowPersonSelection(selectedPersonId);
+        }
+
+        private bool HandleEscapeKey()
+        {
+            if (!Input.GetKeyDown(KeyCode.Escape))
+                return false;
+
+            // If CameraMovement already consumed Escape this frame to stop free rotation, do nothing else.
+            if (cameraMovement != null && cameraMovement.ConsumedEscapeThisFrame)
+                return true;
+
+            if (IsEscapeMenuOpen)
+            {
+                if (!hud.TryStepBackEscapeMenu())
+                    CloseEscapeMenu();
+                return true;
+            }
+
+            if (hud.IsResearchOpen)
+            {
+                hud.CloseResearch();
+                return true;
+            }
+
+            // First press cancels active tool or selection (preserving existing Escape behavior).
+            if (IsPlacing || IsDemolishing || IsTerraforming || selectedPersonId > 0 || selectedBuildingId != -1)
+            {
+                CancelPlacement();
+                ClearSelection();
+                return true;
+            }
+
+            // Nothing to cancel -> open Escape Save/Load pause menu.
+            OpenEscapeMenu();
+            return true;
         }
 
         private void AdvanceSimulation(float elapsed)
@@ -359,7 +698,6 @@ namespace ColonyPrototype
                 PresentState();
             }
 
-            // A burst of packets never takes ownership of an entire rendering frame.
             for (int count = 0; count < 32 && lan.TryRead(out string payload); count++)
                 Receive(payload);
         }
@@ -387,7 +725,6 @@ namespace ColonyPrototype
 
             if (mode == Mode.Host && message.kind == MessageKind.Order && message.command != null)
             {
-                // The host assigns permissions independently of the payload.
                 if (TryApply(GuestRole, message.command, out string error))
                     PresentState();
                 else if (IsConnected)
@@ -399,6 +736,15 @@ namespace ColonyPrototype
                 {
                     if (message.guestRole != ColonyRole.Civilian && message.guestRole != ColonyRole.Military)
                         return;
+                    if (message.terrainSeed != 0 && (guestTerrainSeed != message.terrainSeed ||
+                        (message.terrainDeltas != null && message.terrainDeltas.Count != terrainSystem.ModifiedVertexCount)))
+                    {
+                        bool firstInit = guestTerrainSeed == 0;
+                        guestTerrainSeed = message.terrainSeed;
+                        SetupTerrain(message.terrainSeed, message.terrainDeltas);
+                        if (firstInit)
+                            PositionCameraAtStart();
+                    }
                     Role = message.guestRole;
                     State = message.state;
                     guestMayResumeAt = Time.realtimeSinceStartup + message.resumeLockSeconds;
@@ -417,13 +763,8 @@ namespace ColonyPrototype
             if (cameraMovement.IsFreelyRotating)
             {
                 map.HidePreview();
-                return;
-            }
-
-            if (Input.GetKeyDown(KeyCode.Escape))
-            {
-                CancelPlacement();
-                ClearSelection();
+                map.HideTerraformPreview();
+                ToolHoverHint = "";
                 return;
             }
 
@@ -431,13 +772,18 @@ namespace ColonyPrototype
             if (hud.IsOverPanel(pointer))
             {
                 map.HidePreview();
+                map.HideTerraformPreview();
+                ToolHoverHint = "";
                 return;
             }
 
             Ray ray = mapCamera.ScreenPointToRay(pointer);
             bool clicked = Input.GetMouseButtonDown(0);
+
             if (IsDemolishing)
             {
+                map.HidePreview();
+                map.HideTerraformPreview();
                 if (State.ended)
                     CancelMapTool();
                 else if (clicked)
@@ -447,6 +793,46 @@ namespace ColonyPrototype
                 }
                 return;
             }
+
+            if (IsTerraforming)
+            {
+                if (State.ended)
+                {
+                    CancelMapTool();
+                    return;
+                }
+                if (!map.TryPickWorldPoint(ray, out Vector3 hitPos))
+                {
+                    map.HideTerraformPreview();
+                    ToolHoverHint = "Укажите видимый участок земли в пределах 500 м от построек.";
+                    return;
+                }
+
+                int dir = ActiveTerraform == TerraformMode.Raise ? 1 : -1;
+                bool valid = terrainSystem.ValidateTerraform(hitPos.x, hitPos.z, dir, State.buildings, out string reason);
+                ToolHoverHint = valid ? "" : reason;
+                map.ShowTerraformPreview(hitPos, terrainSystem.Settings.terraformBrushSize, dir > 0, valid);
+
+                if (clicked)
+                {
+                    if (valid)
+                    {
+                        Send(new ColonyCommand
+                        {
+                            kind = CommandKind.Terraform,
+                            value = dir,
+                            positionX = hitPos.x,
+                            positionZ = hitPos.z
+                        });
+                    }
+                    else
+                    {
+                        Status = reason;
+                    }
+                }
+                return;
+            }
+
             if (clicked)
             {
                 map.Pick(ray, out selectedPersonId, out selectedBuildingId);
@@ -456,8 +842,12 @@ namespace ColonyPrototype
                     return;
                 }
             }
+
             if (!IsPlacing)
+            {
+                ToolHoverHint = "";
                 return;
+            }
             if (State.ended)
             {
                 CancelPlacement();
@@ -466,10 +856,13 @@ namespace ColonyPrototype
             if (!map.TryPickPosition(ray, SnapToGrid, out ColonyFootprint footprint))
             {
                 map.HidePreview();
+                ToolHoverHint = "Место недоступно или скрыто туманом.";
                 return;
             }
 
-            bool canPlace = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint) == null;
+            string placementError = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint, terrainSystem);
+            bool canPlace = placementError == null;
+            ToolHoverHint = placementError ?? "";
             map.ShowPreview(footprint, SelectedBuilding, canPlace);
             if (clicked)
                 Send(new ColonyCommand
@@ -490,11 +883,14 @@ namespace ColonyPrototype
         {
             lan?.Dispose();
             map?.Dispose();
+            terrainSystem?.Dispose();
             if (cameraMovement != null)
             {
                 cameraMovement.IsPointerOverInterface = null;
                 cameraMovement.CancelMapTool = null;
                 cameraMovement.ResolveMovement = null;
+                cameraMovement.SampleGroundHeight = null;
+                cameraMovement.InputSuspended = false;
                 cameraMovement.enabled = cameraWasEnabled;
             }
             if (legacyInterface != null)
