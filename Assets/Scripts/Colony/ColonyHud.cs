@@ -9,7 +9,14 @@ namespace ColonyPrototype
         private enum EscapeMenuPage { Main, SaveSlots, LoadSlots }
 
         private const float Margin = 8f;
-        private const float SummaryHeight = 120f;
+        private const float SummaryHeight = 94f;
+        private const float BuildIconSize = 76f;
+        private Rect alertRect;
+        private GUIStyle actionText;
+        private GUIStyle clockText;
+        private GUIStyle alertText;
+        private string lastHint;
+        private float hintSince;
         private bool resourcesOpen;
         private bool defenseOpen;
         private bool creating;
@@ -112,13 +119,19 @@ namespace ColonyPrototype
 
         private static Rect HeaderRect => new Rect(Margin, Margin, Screen.width - Margin * 2f, 46f);
         private static Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - 66f), Screen.width - Margin * 2f, 58f);
-        private static float SidebarY => HeaderRect.yMax + Margin;
-        private static float SidebarHeight => Mathf.Max(0f, FooterRect.yMin - Margin - SidebarY);
-        private static float SectorWidth => Mathf.Min(330f, Screen.width * 0.39f);
-        private Rect LeftRect => new Rect(Margin, SidebarY, SectorWidth,
-            resourcesOpen || civilBuildOpen ? SidebarHeight : Mathf.Min(SidebarHeight, SummaryHeight + 158f));
-        private Rect RightRect => new Rect(Screen.width - SectorWidth - Margin, SidebarY, SectorWidth,
-            defenseOpen || militaryBuildOpen ? SidebarHeight : Mathf.Min(SidebarHeight, SummaryHeight + 120f));
+        private bool LeftExpanded => resourcesOpen || civilBuildOpen;
+        private bool RightExpanded => defenseOpen || militaryBuildOpen;
+        private static float SectorWidth(bool expanded) => Mathf.Min(expanded ? 330f : 282f, Screen.width * 0.39f);
+        private float CenterGap => Screen.width - 2f * SectorWidth(LeftExpanded || RightExpanded) - 4f * Margin;
+        private float AlertWidth => CenterGap >= 254f ? CenterGap : Screen.width - 2f * Margin;
+        private float SidebarY => CenterGap < 254f && alertRect.height > 0f
+            ? alertRect.yMax + 5f : HeaderRect.yMax + Margin;
+        private float SidebarHeight => Mathf.Max(0f, FooterRect.yMin - Margin - SidebarY);
+        private float SectorHeight(bool expanded) => expanded ? SidebarHeight :
+            Mathf.Min(SidebarHeight, SummaryHeight + BuildIconSize + 20f);
+        private Rect LeftRect => new Rect(Margin, SidebarY, SectorWidth(LeftExpanded), SectorHeight(LeftExpanded));
+        private Rect RightRect => new Rect(Screen.width - SectorWidth(RightExpanded) - Margin, SidebarY,
+            SectorWidth(RightExpanded), SectorHeight(RightExpanded));
 
         private Rect DetailRect
         {
@@ -138,7 +151,7 @@ namespace ColonyPrototype
 
             var point = new Vector2(pointer.x, Screen.height - pointer.y);
             return escapeMenuOpen || researchOpen || IsRosterOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
-                || LeftRect.Contains(point) || RightRect.Contains(point) || (showingDetail && DetailRect.Contains(point));
+                || alertRect.Contains(point) || LeftRect.Contains(point) || RightRect.Contains(point) || (showingDetail && DetailRect.Contains(point));
         }
 
         public void Draw(ColonyRuntime game)
@@ -171,10 +184,13 @@ namespace ColonyPrototype
             }
             else
             {
+                if (Event.current.type == EventType.Repaint)
+                    GUI.tooltip = "";
                 bool wasEnabled = GUI.enabled;
                 bool overDetail = showingDetail && DetailRect.Contains(Event.current.mousePosition);
                 GUI.enabled = wasEnabled && !IsRosterOpen && !researchOpen && !escapeMenuOpen && !overDetail;
                 DrawHeader(game, state);
+                DrawCriticalAlerts(state);
                 if (SidebarHeight > 30f)
                 {
                     DrawSector(game, state, false);
@@ -191,6 +207,10 @@ namespace ColonyPrototype
                     DrawRoster(game);
                 else if (showingDetail)
                     DrawDetail(game, person, game.InspectedBuilding);
+                if (!IsRosterOpen && !researchOpen && !escapeMenuOpen)
+                    DrawTooltip();
+                else
+                    lastHint = null;
             }
 
             // Apply UI actions after drawing, so role and session changes cannot invalidate an IMGUI layout.
@@ -208,6 +228,11 @@ namespace ColonyPrototype
             number.alignment = TextAnchor.MiddleCenter;
             centered = LabelStyle(Muted, 12, FontStyle.Normal);
             centered.alignment = TextAnchor.MiddleCenter;
+            actionText = LabelStyle(Ink, 12, FontStyle.Bold);
+            actionText.alignment = TextAnchor.MiddleCenter;
+            clockText = new GUIStyle(heading) { alignment = TextAnchor.MiddleCenter };
+            alertText = LabelStyle(new Color(1f, 0.87f, 0.81f), 12, FontStyle.Bold);
+            alertText.alignment = TextAnchor.MiddleCenter;
             positive = LabelStyle(Green, 13, FontStyle.Bold);
             button = new GUIStyle(GUI.skin.button)
             {
@@ -328,28 +353,100 @@ namespace ColonyPrototype
         {
             Rect area = HeaderRect;
             Fill(area, Panel);
-            GUILayout.BeginArea(new Rect(area.x + 7f, area.y + 6f, area.width - 14f, 35f));
-            GUILayout.BeginHorizontal();
+            bool compact = area.width < 880f;
+            float y = area.y + 7f;
             string role = game.Role == ColonyRole.Solo ? "Соло" :
                 game.Role == ColonyRole.Civilian ? "Людские ресурсы" : "Министр обороны";
             int ticks = ColonySimulation.TicksPerDay;
             string time = $"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}";
-            GUILayout.Label($"{role}  /  {time}", heading);
-            GUILayout.FlexibleSpace();
+            float menuX = area.xMax - (compact ? 58f : 67f);
+            float techX = menuX - (compact ? 84f : 167f);
+            float pauseX = techX - (compact ? 90f : 106f);
+            float clockWidth = compact ? 144f : 184f;
+            float clockX = Mathf.Min(area.center.x - clockWidth / 2f, pauseX - clockWidth - 8f);
+            GUI.Label(new Rect(area.x + 10f, y, clockX - area.x - 12f, 32f), role, compact ? actionText : heading);
+            Rect clock = new Rect(clockX, y, clockWidth, 32f);
+            Fill(clock, Surface);
+            GUI.Label(clock, new GUIContent(time, $"В сутках {ticks} такта. Пробел ставит игру на паузу и возобновляет её."),
+                compact ? actionText : clockText);
+
             bool wasEnabled = GUI.enabled;
             float resumeLock = game.ResumeLockedSeconds;
             GUI.enabled = wasEnabled && CanSend(game, state) && resumeLock <= 0f;
             string pauseLabel = resumeLock > 0f ? $"Пауза · {Mathf.CeilToInt(resumeLock)} с" :
                 state.paused ? "Продолжить" : "Пауза";
-            if (GUILayout.Button(pauseLabel, button))
+            if (GUI.Button(new Rect(pauseX, y, techX - pauseX - 4f, 32f),
+                new GUIContent(pauseLabel, state.paused ? "Продолжить игру · Пробел" : "Приостановить игру · Пробел"), splitButton))
                 Send(game, CommandKind.TogglePause);
             GUI.enabled = wasEnabled;
-            if (GUILayout.Button("Чертежи и технологии", button))
+            if (GUI.Button(new Rect(techX, y, menuX - techX - 4f, 32f),
+                new GUIContent(compact ? "Технологии" : "Чертежи и технологии", "Открыть чертежи и выбрать проект для исследования."), splitButton))
                 pendingAction = () => researchOpen = !researchOpen;
-            if (GUILayout.Button("Меню", button))
+            if (GUI.Button(new Rect(menuX, y, area.xMax - menuX - 7f, 32f), new GUIContent("Меню", "Выйти в главное меню. Для сохранения нажмите Esc."), splitButton))
                 pendingAction = game.Leave;
-            GUILayout.EndHorizontal();
-            GUILayout.EndArea();
+        }
+
+        // Derive warnings from current conditions so a routine event cannot overwrite a crisis.
+        private void DrawCriticalAlerts(ColonyState state)
+        {
+            alertRect = default;
+            string text = "";
+            if (state.ended)
+            {
+                if (!state.won) text = "Колония потеряна";
+            }
+            else
+            {
+                if (state.battle.active)
+                    text = $"Бой в секторе «{SectorName(state.incomingSector)}»";
+                else if (state.raidArea.IsClosed)
+                    text = $"Снабжение перекрыто · ещё {TicksLeft(state.raidArea.opensAtTick)}";
+                else if (state.GarrisonOnAlert)
+                    text = $"Налёт через {TicksLeft(state.nextRaidTick)} · {SectorName(state.incomingSector)}";
+                if (state.cityShortage > 0)
+                    text += (text.Length == 0 ? "" : "\n") + $"Без еды за сутки · {state.cityShortage} чел.";
+                if (state.soil.clouds.Count > 0)
+                    text += (text.Length == 0 ? "" : "\n") + "Серебряная пыль · опасная зона";
+            }
+            if (text.Length == 0) return;
+
+            string TicksLeft(int until)
+            {
+                int count = until - state.tick;
+                return count == 1 ? "1 такт" : $"{count} такта";
+            }
+
+            var content = new GUIContent(text);
+            float width = Mathf.Min(alertText.CalcSize(content).x + 38f, AlertWidth);
+            float height = alertText.CalcHeight(content, width - 32f) + 12f;
+            alertRect = new Rect(Mathf.Round((Screen.width - width) / 2f), HeaderRect.yMax + 5f, width, height);
+            Fill(alertRect, new Color(0.27f, 0.095f, 0.08f, 0.98f));
+            Fill(new Rect(alertRect.x, alertRect.y, 3f, height), Red);
+            GUI.Label(new Rect(alertRect.x + 4f, alertRect.y, 22f, height), "!", clockText);
+            GUI.Label(new Rect(alertRect.x + 24f, alertRect.y, width - 32f, height), content, alertText);
+        }
+
+        private void DrawTooltip()
+        {
+            if (Event.current.type != EventType.Repaint) return;
+            string hint = GUI.tooltip;
+            if (hint != lastHint)
+            {
+                lastHint = hint;
+                hintSince = Time.unscaledTime;
+            }
+            if (string.IsNullOrEmpty(hint) || Time.unscaledTime - hintSince < 0.3f) return;
+            var content = new GUIContent(hint);
+            float width = Mathf.Min(body.CalcSize(content).x + 20f, 290f, Screen.width - Margin * 2f);
+            float height = body.CalcHeight(content, width - 20f) + 16f;
+            Vector2 mouse = Event.current.mousePosition;
+            float x = Mathf.Clamp(mouse.x + 14f, Margin, Screen.width - width - Margin);
+            float y = mouse.y + 22f;
+            if (y + height > Screen.height - Margin) y = mouse.y - height - 12f;
+            Rect box = new Rect(x, Mathf.Max(Margin, y), width, height);
+            Fill(box, Muted);
+            Fill(Inset(box, 1f), new Color(0.06f, 0.09f, 0.11f));
+            GUI.Label(new Rect(box.x + 10f, box.y + 8f, width - 20f, height - 16f), content, body);
         }
 
         private void DrawResources(ColonyState state)
@@ -475,7 +572,12 @@ namespace ColonyPrototype
             bool selected = game.IsPlacing && game.SelectedBuilding == kind;
             string residents = kind == BuildingKind.Housing ? $" + {ColonySimulation.HousingResidents} жителей" : "";
             string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
-            if (GUILayout.Button($"{(selected ? "• " : "")}{plan.Name} · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{residents}", button))
+            string label = $"{(selected ? "• " : "")}{plan.Name} · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{residents}";
+            string hint = state.materials < plan.Materials ? $"Не хватает материалов · {plan.Materials - state.materials}" :
+                state.metal < plan.Metal ? $"Не хватает металла · {plan.Metal - state.metal}" :
+                kind == BuildingKind.Housing && !GUI.enabled ? ColonyDevelopment.HousingError(state) :
+                $"Разместить на карте · {plan.Name}. R — повернуть, ПКМ — отменить.";
+            if (GUILayout.Button(new GUIContent(label, hint), button))
                 pendingAction = () => game.SelectBuilding(kind);
             GUI.enabled = wasEnabled;
             if (selected)

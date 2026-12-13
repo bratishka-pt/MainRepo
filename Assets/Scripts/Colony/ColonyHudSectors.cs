@@ -11,6 +11,9 @@ namespace ColonyPrototype
             return open;
         }
 
+        private static readonly Color CivilBlue = new Color(0.52f, 0.81f, 0.98f);
+        private static readonly Color Olive = new Color(0.77f, 0.83f, 0.48f);
+
         private void DrawSector(ColonyRuntime game, ColonyState state, bool military)
         {
             Rect area = military ? RightRect : LeftRect;
@@ -18,60 +21,61 @@ namespace ColonyPrototype
                 game.Role == (military ? ColonyRole.Military : ColonyRole.Civilian);
             bool enabled = GUI.enabled;
             GUI.enabled = enabled && allowed;
-            Color gray = new Color(0.52f, 0.52f, 0.52f);
-            Color surface = allowed ? Surface : new Color(0.18f, 0.18f, 0.18f);
-            Color accent = allowed ? (military ? Amber : Green) : gray;
-            Fill(area, allowed ? Panel : new Color(0.12f, 0.12f, 0.12f, 0.97f));
+            Color accent = allowed ? (military ? Olive : CivilBlue) : Color.gray;
+            Color panel = !allowed ? new Color(0.12f, 0.12f, 0.12f) : military
+                ? new Color(0.13f, 0.16f, 0.095f) : new Color(0.075f, 0.14f, 0.20f);
+            Color surface = Color.Lerp(panel, accent, 0.115f);
+            Fill(area, panel);
             Fill(new Rect(area.x, area.y, area.width, 3f), accent);
             GUI.BeginGroup(Inset(area, 7f));
             float width = area.width - 14f;
             float height = area.height - 14f;
-            float block = (SummaryHeight - 4f) / 2f;
-            var first = new Rect(0, 0, width, block);
-            var second = new Rect(0, block + 4f, width, block);
+            var first = new Rect(0, 0, width, 56f);
+            var second = new Rect(0, 60f, width, SummaryHeight - 60f);
             Fill(first, surface);
             Fill(second, surface);
             if (military)
             {
-                Metric(first, "Военнослужащие", state.logistics.CountService(ServiceStatus.Active).ToString(), Ink);
-                Metric(second, "Резервисты", state.logistics.CountService(ServiceStatus.Reserve).ToString(), Ink);
+                Metric(first, "Военнослужащие", state.logistics.CountService(ServiceStatus.Active).ToString(), Ink,
+                    "Все мобилизованные, включая тех, кто ждёт места в гарнизоне.");
+                Metric(second, "Резервисты", state.logistics.CountService(ServiceStatus.Reserve).ToString(), Ink,
+                    "Резерв формируется в сводке населения. Мобилизация доступна в готовой воинской части.");
             }
             else
             {
                 float third = width / 3f;
                 bool complete = state.tick >= ColonySimulation.TicksPerDay;
-                Metric(new Rect(0, 0, third, block), "Жители", state.population.ToString(), Ink);
-                Metric(new Rect(third, 0, third, block), "Своб. мест",
-                    Mathf.Max(0, state.housingCapacity - state.population).ToString(), Ink);
-                Metric(new Rect(2 * third, 0, third, block), "Еда / сутки",
+                for (int i = 1; i < 3; i++)
+                    Fill(new Rect(Mathf.Round(i * third), 8f, 1f, 40f), panel);
+                Metric(new Rect(0, 0, third, first.height), "Жители", state.population.ToString(), Ink,
+                    "Все жители колонии, включая резервистов и военнослужащих.");
+                Metric(new Rect(third, 0, third, first.height), "Своб. мест",
+                    Mathf.Max(0, state.housingCapacity - state.population).ToString(), Ink,
+                    $"Свободные жилые места. Всего мест в колонии · {state.housingCapacity}.");
+                Metric(new Rect(2 * third, 0, third, first.height), "Еда / сутки",
                     complete ? state.dailyBalance.ToString("+0;−0;0") : "—",
-                    !complete || state.dailyBalance == 0 ? Ink : state.dailyBalance > 0 ? Green : Red);
-                Metric(second, "Брикеты на складе", (state.food + state.enrichedFood).ToString(), Ink);
+                    !complete || state.dailyBalance == 0 ? Ink : state.dailyBalance > 0 ? Green : Red,
+                    complete ? "Баланс еды за последние полные сутки." : "Баланс еды появится по итогам первых суток.");
+                Metric(second, "Брикеты на складе", (state.food + state.enrichedFood).ToString(), Ink,
+                    $"Обычные брикеты · {state.food}\nОбогащённые · {state.enrichedFood}\nБез запасов в зданиях и в пути.");
             }
 
             bool building = military ? militaryBuildOpen : civilBuildOpen;
             bool details = military ? defenseOpen : resourcesOpen;
             float y = SummaryHeight + 6f;
-            if (building)
-            {
-                GUI.Label(new Rect(4, y + 4, width - 94, 26), "Строительство", heading);
-                if (GUI.Button(new Rect(width - 86, y, 86, 32), "Закрыть", button))
-                    pendingAction = () => { if (military) militaryBuildOpen = false; else civilBuildOpen = false; };
-            }
-            else
-            {
-                string caption = military ? "Обстановка и оборона" : "Ресурсы и снабжение";
-                if (GUI.Button(new Rect(0, y, width, 32), (details ? "−  " : "+  ") + caption, button))
-                    pendingAction = () =>
-                    {
-                        if (military) { defenseOpen = !defenseOpen; rightScroll = Vector2.zero; }
-                        else { resourcesOpen = !resourcesOpen; leftScroll = Vector2.zero; }
-                    };
-            }
-
-            y += 38f;
+            string caption = military ? "Обстановка и оборона" : "Ресурсы и снабжение";
             if (building || details)
             {
+                GUI.Label(new Rect(0, y, width - 88f, 32f), building ? "Строительство" : caption,
+                    width < 280f ? actionText : clockText);
+                if (GUI.Button(new Rect(width - 84, y, 84, 32),
+                    new GUIContent("Закрыть", "Свернуть панель и вернуться к обзору карты."), button))
+                    pendingAction = () =>
+                    {
+                        if (military) militaryBuildOpen = defenseOpen = false;
+                        else civilBuildOpen = resourcesOpen = false;
+                    };
+                y += 38f;
                 GUILayout.BeginArea(new Rect(0, y, width, Mathf.Max(1f, height - y)));
                 Vector2 scroll = GUILayout.BeginScrollView(military ? rightScroll : leftScroll);
                 if (building)
@@ -92,85 +96,169 @@ namespace ColonyPrototype
             }
             else
             {
-                const float size = 62f;
+                const float size = BuildIconSize;
                 var icon = new Rect(military ? width - size : 0f, y, size, size);
-                if (GUI.Button(icon, new GUIContent("", "Строительство"), button))
+                var actions = new Rect(military ? 0f : size + 6f, y, width - size - 6f, size);
+                string buildHint = military ? "Строительство · разместить воинскую часть." :
+                    "Строительство · возвести или снести здание, изменить рельеф.";
+                if (Action(icon, buildHint))
                     pendingAction = () =>
                     {
                         if (military) { militaryBuildOpen = true; rightScroll = Vector2.zero; }
                         else { civilBuildOpen = true; leftScroll = Vector2.zero; }
                     };
                 DrawBuildIcon(icon, military, allowed);
-                if (!military && GUI.Button(new Rect(0, y + size + 6, width, 32), "Сводка населения", button))
-                    pendingAction = () => OpenRoster(game, CommandKind.EnlistReserve, 0);
+
+                Rect info = actions;
+                if (!military) info.height = 35f;
+                if (Action(info, military ? "Открыть сводку об угрозах, снабжении гарнизона и обороне." :
+                    "Проверить запасы, расход ресурсов и снабжение гарнизона."))
+                    pendingAction = () =>
+                    {
+                        if (military) { defenseOpen = true; rightScroll = Vector2.zero; }
+                        else { resourcesOpen = true; leftScroll = Vector2.zero; }
+                    };
+                if (military)
+                {
+                    GUI.Label(new Rect(info.x, y + 9f, info.width, 29f), caption, actionText);
+                    Fill(new Rect(info.x + 14f, y + 39f, info.width - 28f, 1f), surface);
+                    GUI.Label(new Rect(info.x, y + 41f, info.width, 26f),
+                        $"Готовы · {state.garrisonReady} из {state.garrisonWorkers}", centered);
+                }
+                else
+                {
+                    GUI.Label(info, caption, actionText);
+                    var census = new Rect(info.x, y + 41f, info.width, 35f);
+                    if (Action(census, "Посмотреть жителей и перевести выбранных людей в резерв."))
+                        pendingAction = () => OpenRoster(game, CommandKind.EnlistReserve, 0);
+                    GUI.Label(census, "Сводка населения", actionText);
+                }
             }
             GUI.EndGroup();
             GUI.enabled = enabled;
 
-            void Metric(Rect box, string label, string value, Color tone)
+            bool Action(Rect box, string tooltip)
             {
-                // Disabled GUI fades text a second time. Keep read-only figures legible.
+                bool hovered = GUI.enabled && box.Contains(Event.current.mousePosition);
+                Color face = Color.Lerp(panel, accent, hovered ? 0.34f : 0.19f);
+                Fill(box, hovered ? accent : Color.Lerp(panel, accent, 0.38f));
+                Fill(Inset(box, 1f), face);
+                return GUI.Button(box, new GUIContent("", allowed ? tooltip : ""), GUIStyle.none);
+            }
+
+            void Metric(Rect box, string label, string value, Color tone, string tooltip)
+            {
+                // Keep read-only figures bright enough to read when the rest of the sector is disabled.
                 bool interactive = GUI.enabled;
                 if (!allowed) GUI.enabled = true;
-                centered.normal.textColor = allowed ? Muted : new Color(0.65f, 0.65f, 0.65f);
-                GUI.Label(new Rect(box.x, box.y + 2, box.width, 20), label, centered);
+                centered.normal.textColor = allowed ? Color.Lerp(accent, Ink, 0.46f) : new Color(0.68f, 0.68f, 0.68f);
                 number.normal.textColor = allowed ? tone : new Color(0.74f, 0.74f, 0.74f);
-                GUI.Label(new Rect(box.x, box.y + 21, box.width, 33), value, number);
-                number.normal.textColor = Ink;
+                if (box.y == 0f)
+                {
+                    GUI.Label(new Rect(box.x, 3f, box.width, 20f), label, centered);
+                    GUI.Label(new Rect(box.x, 21f, box.width, 33f), value, number);
+                }
+                else
+                {
+                    centered.alignment = TextAnchor.MiddleLeft;
+                    number.alignment = TextAnchor.MiddleRight;
+                    GUI.Label(new Rect(box.x + 12f, box.y, box.width - 96f, box.height), label, centered);
+                    GUI.Label(new Rect(box.xMax - 94f, box.y, 82f, box.height), value, number);
+                    centered.alignment = number.alignment = TextAnchor.MiddleCenter;
+                }
                 centered.normal.textColor = Muted;
+                number.normal.textColor = Ink;
+                if (interactive) GUI.Label(box, new GUIContent("", tooltip), GUIStyle.none);
                 GUI.enabled = interactive;
             }
         }
 
-        // Draw at the button's native size, keeping the tool silhouettes identical on both sides.
         private static void DrawBuildIcon(Rect rect, bool military, bool allowed)
         {
             if (Event.current.type != EventType.Repaint) return;
-            Color wall = allowed ? (military ? Amber : new Color(0.58f, 0.79f, 0.97f)) : Color.gray;
-            Color metal = allowed ? Ink : Color.gray;
-            Color dark = new Color(0.10f, 0.12f, 0.13f);
-            Color wood = allowed ? new Color(0.96f, 0.64f, 0.32f) : Color.gray;
+            Color wall = military ? Olive : CivilBlue;
+            Color shade = wall * new Color(0.52f, 0.62f, 0.72f);
+            Color light = Color.Lerp(wall, Color.white, 0.58f);
+            Color dark = new Color(0.075f, 0.11f, 0.14f);
+            Color steel = new Color(0.65f, 0.74f, 0.8f);
+
             GUI.BeginGroup(rect);
             if (military)
             {
-                Box(22, 7, 2, 17, metal);
-                Box(24, 7, 13, 8, allowed ? Red : Color.gray);
-                Box(7, 24, 34, 20, wall);
-                for (int x = 7; x <= 31; x += 24)
+                // Flag, curtain wall, crenellated towers and recessed gate.
+                Box(27, 8, 3, 26, light);
+                Box(30, 8, 15, 9, Red);
+                Box(45, 10, 5, 9, new Color(0.79f, 0.29f, 0.19f));
+                Box(8, 30, 44, 27, dark);
+                Box(10, 32, 40, 22, shade);
+                Box(10, 32, 40, 3, light);
+                Box(25, 39, 10, 17, dark);
+                Box(23, 42, 14, 14, dark);
+                for (int x = 8; x <= 38; x += 30)
                 {
-                    Box(x, 17, 4, 8, wall);
-                    Box(x + 6, 17, 4, 8, wall);
-                    Box(x, 21, 10, 23, wall);
-                    Box(x + 4, 25, 2, 6, dark);
+                    Box(x, 26, 14, 29, wall);
+                    Box(x + 11, 26, 3, 29, shade);
+                    for (int i = 0; i < 3; i++) Box(x + 5 * i, 21, 4, 6, wall);
+                    Box(x - 1, 28, 16, 3, light);
+                    Box(x + 4, 35, 4, 8, dark);
+                    Box(x + 2, 48, 5, 2, shade);
                 }
-                Box(20, 33, 8, 11, dark);
             }
             else
             {
-                Box(10, 13, 28, 31, wall);
-                Box(7, 9, 34, 4, metal);
-                for (int floor = 0; floor < 3; floor++)
+                // Two staggered apartment blocks with a parapet and lit windows.
+                Box(7, 23, 46, 34, shade);
+                Box(6, 21, 48, 3, light);
+                Box(16, 12, 27, 44, wall);
+                Box(22, 8, 12, 5, shade);
+                Box(14, 12, 31, 4, light);
+                Box(40, 16, 3, 39, shade);
+                for (int floor = 0; floor < 4; floor++)
+                {
                     for (int col = 0; col < 3; col++)
-                        Box(13 + col * 8, 16 + floor * 8, 5, 5, dark);
-                Box(21, 36, 6, 8, dark);
+                    {
+                        int x = 19 + col * 7, y = 19 + floor * 8;
+                        Box(x, y, 5, 6, dark);
+                        Box(x, y + 1, 4, 4, (floor + 2 * col) % 4 == 1 ? Amber : shade);
+                    }
+                    if (floor == 0) continue;
+                    Box(10, 19 + floor * 8, 4, 5, dark);
+                    Box(46, 19 + floor * 8, 4, 5, dark);
+                }
+                Box(24, 44, 9, 12, dark);
+                Box(22, 43, 13, 2, light);
+                Box(6, 55, 48, 2, light);
             }
+
+            // Both tools share a dark outline to keep them distinct from the facade.
             Matrix4x4 matrix = GUI.matrix;
-            GUIUtility.RotateAroundPivot(43f, new Vector2(40, 41));
-            Box(36, 28, 8, 30, dark);
-            Box(38, 29, 4, 27, metal);
-            Box(33, 22, 14, 12, dark);
-            Box(34, 23, 12, 10, metal);
-            Box(38, 22, 4, 7, dark);
+            GUI.BeginGroup(new Rect(4, 3, 72, 73));
+            GUIUtility.RotateAroundPivot(43f, new Vector2(49, 50));
+            Box(44, 34, 10, 39, dark);
+            Box(46, 36, 6, 35, steel);
+            Box(46, 36, 2, 34, Ink);
+            Box(40, 26, 18, 15, dark);
+            Box(42, 28, 14, 11, Ink);
+            Box(46, 26, 6, 9, dark);
+            Box(48, 66, 2, 3, dark);
             GUI.matrix = matrix;
-            GUIUtility.RotateAroundPivot(-43f, new Vector2(40, 41));
-            Box(36, 28, 8, 30, dark);
-            Box(38, 28, 4, 28, wood);
-            Box(29, 24, 21, 10, dark);
-            Box(31, 26, 17, 6, metal);
+            GUIUtility.RotateAroundPivot(-43f, new Vector2(49, 50));
+            Box(44, 32, 10, 41, dark);
+            Box(46, 34, 6, 37, Amber);
+            Box(50, 35, 2, 36, new Color(0.74f, 0.39f, 0.18f));
+            Box(36, 27, 27, 13, dark);
+            Box(38, 29, 23, 9, steel);
+            Box(38, 29, 23, 3, Ink);
+            Box(41, 32, 2, 6, dark);
             GUI.matrix = matrix;
             GUI.EndGroup();
+            GUI.EndGroup();
 
-            void Box(float x, float y, float w, float h, Color color) => Fill(new Rect(x, y, w, h), color);
+            void Box(float x, float y, float w, float h, Color color)
+            {
+                if (!allowed) color = Color.Lerp(Color.black, Color.gray, color.grayscale * 1.35f);
+                Fill(new Rect(x, y, w, h), color);
+            }
         }
     }
 }
