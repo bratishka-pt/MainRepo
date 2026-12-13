@@ -171,16 +171,14 @@ namespace ColonyPrototype
             public readonly Renderer Cargo;
             public bool WaterLoad;
             public Vector3 Target;
-            public ColonyJob Job;
-            public bool Resting;
+            public ServiceStatus Service;
 
-            public PersonView(Renderer body, Renderer cargo, Vector3 target, ColonyJob job, bool resting)
+            public PersonView(Renderer body, Renderer cargo, Vector3 target, ServiceStatus service)
             {
                 Body = body;
                 Cargo = cargo;
                 Target = target;
-                Job = job;
-                Resting = resting;
+                Service = service;
             }
         }
 
@@ -685,13 +683,13 @@ namespace ColonyPrototype
                     Renderer body = Box($"Colonist {person.id}", root);
                     body.transform.localScale = PersonSize;
                     body.transform.position = target;
-                    Tint(body, PersonColor(person.job, person.resting));
+                    Tint(body, PersonColor(person));
 
                     Renderer cargo = Box("Cargo", body.transform);
                     cargo.transform.localPosition = new Vector3(0.65f, 0.06f, 0);
                     cargo.transform.localScale = new Vector3(0.8f, 0.52f, 0.85f);
                     Tint(cargo, new Color(0.91f, 0.53f, 0.19f));
-                    view = new PersonView(body, cargo, target, person.job, person.resting);
+                    view = new PersonView(body, cargo, target, person.service);
                     people.Add(person.id, view);
                 }
 
@@ -700,11 +698,10 @@ namespace ColonyPrototype
                 else if (target != view.Target)
                     view.Body.transform.position = view.Target;
                 view.Target = target;
-                if (view.Job != person.job || view.Resting != person.resting)
+                if (view.Service != person.service)
                 {
-                    view.Job = person.job;
-                    view.Resting = person.resting;
-                    Tint(view.Body, PersonColor(person.job, person.resting));
+                    view.Service = person.service;
+                    Tint(view.Body, PersonColor(person));
                 }
 
                 bool water = person.cargoKind == ColonyCargo.Water;
@@ -1200,25 +1197,7 @@ namespace ColonyPrototype
             }
         }
 
-        private static Color PersonColor(ColonyJob job, bool resting)
-        {
-            if (resting)
-                return new Color(0.57f, 0.98f, 0.78f);
-
-            switch (job)
-            {
-                case ColonyJob.Designer: return new Color(0.34f, 0.91f, 0.98f);
-                case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);
-                case ColonyJob.Garrison: return GarrisonColor;
-                case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
-                case ColonyJob.IndustryCourier: return new Color(0.68f, 0.64f, 0.92f);
-                case ColonyJob.WaterCourier: return new Color(0.24f, 0.55f, 0.92f);
-                case ColonyJob.Builder: return RaidWarningColor;
-                case ColonyJob.Processor: return new Color(0.76f, 0.56f, 0.82f);
-                case ColonyJob.Industry: return new Color(0.84f, 0.68f, 0.48f);
-                default: return new Color(0.91f, 0.9f, 0.8f);
-            }
-        }
+        private static Color PersonColor(ColonyPerson person) => person.Serving ? GarrisonColor : Color.white;
 
         public void Dispose()
         {

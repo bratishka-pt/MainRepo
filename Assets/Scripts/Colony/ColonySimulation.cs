@@ -13,7 +13,8 @@ namespace ColonyPrototype
     public enum CommandKind
     {
         Place, FarmWorkers, GarrisonWorkers,
-        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform, AssignDesigner
+        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform, AssignDesigner,
+        EnlistReserve, Mobilize, Discharge
     }
 
     [Serializable]
@@ -43,6 +44,7 @@ namespace ColonyPrototype
         public int quarterTurns;
         public int quotedCost;
         public int buildingId;
+        public int[] personIds;
     }
 
     [Serializable]
@@ -407,7 +409,7 @@ namespace ColonyPrototype
 
         public bool Apply(ColonyRole role, ColonyCommand command, out string error)
         {
-            if (command == null || !CanIssue(role, command.kind))
+            if (command == null || !CanIssue(role, command))
                 return Reject("Эта команда недоступна вашей роли.", out error);
 
             if (State.ended)
@@ -424,7 +426,7 @@ namespace ColonyPrototype
                     break;
                 case CommandKind.FarmWorkers:
                 case CommandKind.GarrisonWorkers:
-                    return Reject("Работники фермы и бойцы гарнизона назначаются автоматически.", out error);
+                    return Reject("Работники фермы назначаются автоматически. Гарнизон пополняется через мобилизацию.", out error);
                 case CommandKind.GarrisonRations:
                     applied = ChangeRations(ref State.garrisonRationLimit, command.value, out error);
                     break;
@@ -444,6 +446,11 @@ namespace ColonyPrototype
                         return Reject("Неизвестная цель разведки.", out error);
                     int objective = command.value == 0 ? BlueprintSortie : SupplySortie;
                     applied = BeginSortie(objective, out error);
+                    break;
+                case CommandKind.EnlistReserve:
+                case CommandKind.Mobilize:
+                case CommandKind.Discharge:
+                    applied = ChangeService(command, out error);
                     break;
                 case CommandKind.AssignDesigner:
                     applied = AssignDesigner(command.buildingId, command.value, out error);
@@ -533,11 +540,16 @@ namespace ColonyPrototype
             return true;
         }
 
-        private static bool CanIssue(ColonyRole role, CommandKind kind)
+        public static bool CanBuild(ColonyRole role, BuildingKind kind) =>
+            role == ColonyRole.Solo || role == (kind == BuildingKind.Outpost ? ColonyRole.Military : ColonyRole.Civilian);
+
+        private static bool CanIssue(ColonyRole role, ColonyCommand command)
         {
-            switch (kind)
+            switch (command.kind)
             {
                 case CommandKind.Place:
+                    return CanBuild(role, command.building);
+                case CommandKind.EnlistReserve:
                 case CommandKind.Demolish:
                 case CommandKind.Terraform:
                 case CommandKind.AssignDesigner:
@@ -545,6 +557,8 @@ namespace ColonyPrototype
                 case CommandKind.GarrisonWorkers:
                 case CommandKind.GarrisonRations:
                     return role == ColonyRole.Civilian || role == ColonyRole.Solo;
+                case CommandKind.Mobilize:
+                case CommandKind.Discharge:
                 case CommandKind.Guard:
                 case CommandKind.Fortify:
                 case CommandKind.Counterattack:
@@ -618,7 +632,7 @@ namespace ColonyPrototype
                 State.population > State.housingCapacity - HousingPlaces)
                 return Reject("После сноса не хватит жилых мест. Сначала постройте ещё один модуль.", out error);
             if (site.kind == BuildingKind.Outpost && logistics.DeployedAt(site) > 0)
-                return Reject("Дождитесь возвращения отряда на этот блокпост.", out error);
+                return Reject("Дождитесь возвращения отряда в эту воинскую часть.", out error);
 
             BuildingPlan plan = ColonyDevelopment.GetBuilding(site.kind);
             if (site.IsBlueprint)
@@ -727,6 +741,53 @@ namespace ColonyPrototype
             }
         }
 
+        private bool ChangeService(ColonyCommand command, out string error)
+        {
+            bool enlist = command.kind == CommandKind.EnlistReserve;
+            if (!enlist && !State.buildings.Exists(b => b.id == command.buildingId &&
+                b.kind == BuildingKind.Outpost && b.IsComplete))
+                return Reject("Выберите готовую воинскую часть.", out error);
+            if (command.personIds == null || command.personIds.Length == 0)
+                return Reject("Выберите жителей.", out error);
+
+            // Match stable IDs against the host snapshot. Ignore stale rows and duplicate IDs.
+            var selected = new HashSet<int>(command.personIds);
+            bool changed = false;
+            foreach (ColonyPerson person in State.logistics.people)
+            {
+                if (!selected.Contains(person.id)) continue;
+                if (enlist && person.service == ServiceStatus.Civilian)
+                {
+                    person.civilianJob = person.job;
+                    person.service = ServiceStatus.Reserve;
+                }
+                else if (command.kind == CommandKind.Mobilize && person.service == ServiceStatus.Reserve)
+                    person.service = ServiceStatus.Active;
+                else if (command.kind == CommandKind.Discharge && person.Serving)
+                {
+                    if (person.detached)
+                    {
+                        if (State.battle.active) combat.WithdrawDefender(person);
+                        logistics.ReleaseFromDuty(person);
+                    }
+                    person.service = ServiceStatus.Reserve;
+                }
+                else continue;
+                changed = true;
+            }
+            if (changed && !enlist)
+            {
+                if (State.sortieKind != 0 && logistics.SortieCrew < 2)
+                {
+                    State.sortieKind = State.sortieEndsAt = 0;
+                    logistics.ReturnFromSortie();
+                    State.eventText = "Вылазка отменена после списания участника отряда.";
+                }
+                ReassignWorkers();
+            }
+            return Accept(out error);
+        }
+
         private bool AssignDesigner(int officeId, int personId, out string error)
         {
             ColonyBuilding office = State.buildings.Find(b => b.id == officeId);
@@ -735,7 +796,7 @@ namespace ColonyPrototype
             if (personId != 0)
             {
                 ColonyPerson person = State.logistics.people.Find(p => p.id == personId);
-                if (person == null || person.detached)
+                if (person == null || person.detached || person.Serving)
                     return Reject("Житель недоступен для назначения.", out error);
                 if (person.cargo > 0)
                     return Reject("Сначала дождитесь разгрузки носильщика.", out error);
@@ -756,7 +817,7 @@ namespace ColonyPrototype
                 if (office.kind != BuildingKind.DesignOffice || !office.IsComplete)
                     continue;
                 if (office.designerId > 0 && (assigned >= available ||
-                    !State.logistics.people.Exists(p => p.id == office.designerId && !p.detached)))
+                    !State.logistics.people.Exists(p => p.id == office.designerId && !p.detached && !p.Serving)))
                     office.designerId = 0;
                 office.assignedWorkers = office.designerId > 0 ? 1 : 0;
                 assigned += office.assignedWorkers;
@@ -779,11 +840,13 @@ namespace ColonyPrototype
 
             bool needsCourier = State.farmCapacity > 0 || State.garrisonCapacity > 0;
             int deployed = logistics.DeployedGarrison;
-            int designers = ReserveDesigners(State.population - deployed);
-            int available = State.population - deployed - designers;
+            logistics.RestoreReturningResidents();
+            int serving = Math.Min(State.population, State.logistics.CountService(ServiceStatus.Active));
+            int designers = ReserveDesigners(State.population - serving);
+            int available = State.population - serving - designers;
             State.courierWorkers = available > 0 && needsCourier ? 1 : 0;
             available -= State.courierWorkers;
-            int postCapacity = State.garrisonCapacity - deployed;
+            int postCrew = Math.Min(State.garrisonCapacity, serving) - deployed;
             // Reserve one worker per productive site before assigning extra hands.
             int farms = State.farmCapacity / WorkersPerSite;
             int preferredFarmCrew = Math.Min(farms, (State.population + FarmYield * TicksPerDay - 1) / (FarmYield * TicksPerDay));
@@ -792,19 +855,16 @@ namespace ColonyPrototype
             bool hasReadyProject = State.buildings.Exists(building =>
                 !building.IsComplete && building.HasConstructionSupplies);
             int reserveForBuilders = (hasReadyProject || needsConstructionDelivery) && available > 0 ? 1 : 0;
-            int reserveForPost = postCapacity > 0 && deployed == 0 && available - reserveForBuilders >= 2 ? 1 : 0;
-            int farmCrew = Math.Min(State.farmCapacity, Math.Min(preferredFarmCrew, available - reserveForPost - reserveForBuilders));
+            int farmCrew = Math.Min(State.farmCapacity, Math.Min(preferredFarmCrew, available - reserveForBuilders));
             available -= farmCrew;
             // Keep a carrier available before crews take the remaining workers.
             int readyCrew = hasReadyProject ? 1 : 0;
-            State.industryCourierWorkers = needsConstructionDelivery && available > reserveForPost + readyCrew ? 1 : 0;
+            State.industryCourierWorkers = needsConstructionDelivery && available > readyCrew ? 1 : 0;
             available -= State.industryCourierWorkers;
-            State.constructionWorkers = AssignBuilders(available - reserveForPost);
+            State.constructionWorkers = AssignBuilders(available);
             available -= State.constructionWorkers;
-            State.processorWorkers = Math.Min(State.processorCapacity, available - reserveForPost);
+            State.processorWorkers = Math.Min(State.processorCapacity, available);
             available -= State.processorWorkers;
-            int postCrew = Math.Min(postCapacity, available);
-            available -= postCrew;
             State.industryWorkers = 0;
             foreach (ColonyBuilding building in State.buildings)
             {
@@ -841,7 +901,7 @@ namespace ColonyPrototype
             State.farmWorkers = farmCrew;
             State.garrisonWorkers = postCrew + deployed;
             State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers - State.waterCouriers
-                - State.farmWorkers - State.garrisonWorkers - State.constructionWorkers
+                - State.farmWorkers - serving - State.constructionWorkers
                 - State.processorWorkers - State.industryWorkers - designers;
 
             int farmersLeft = State.farmWorkers;
@@ -874,7 +934,7 @@ namespace ColonyPrototype
                 }
             }
 
-            logistics.Reassign();
+            logistics.Reassign(serving - State.garrisonWorkers);
         }
 
         private int AssignBuilders(int available)
@@ -934,12 +994,12 @@ namespace ColonyPrototype
             if (State.sortieKind != 0)
                 return Reject("Отряд уже находится на вылазке.", out error);
             if (logistics.ReadyGarrison < 2)
-                return Reject("Для вылазки нужны два бойца на блокпосту, получившие брикеты.", out error);
+                return Reject("Для вылазки нужны два бойца в воинской части, получившие брикеты.", out error);
             if (kind == CounterattackSortie && State.raidStrength <= 2)
                 return Reject("Угроза ближайшего налёта уже минимальна.", out error);
 
             if (!logistics.TrySendOnSortie(2))
-                return Reject("Дождитесь возвращения смены, чтобы оставить дежурных на блокпосту.", out error);
+                return Reject("Дождитесь возвращения смены, чтобы оставить дежурных в воинской части.", out error);
 
             State.sortieKind = kind;
             State.sortieEndsAt = State.tick + 2;
@@ -1421,19 +1481,19 @@ namespace ColonyPrototype
 
             int garrisonSupply = Math.Min(State.garrisonWorkersPresent, State.garrisonRationLimit);
             if (State.garrisonCapacity == 0)
-                State.garrisonStatus = "Блокпост ещё предстоит построить.";
+                State.garrisonStatus = "Воинскую часть ещё предстоит построить.";
             else if (State.garrisonWorkers == 0)
-                State.garrisonStatus = "На блокпосте нет бойцов. Назначению мешает нехватка жителей.";
+                State.garrisonStatus = "В воинской части нет бойцов. Мобилизуйте резерв.";
             else if (State.battle.active)
                 State.garrisonStatus = State.battle.defendersAlive > 0
                     ? "Снабжённые бойцы вышли к месту боя."
                     : "Нападающие продвигаются к цели. Боеспособных защитников в секторе нет.";
             else if (State.garrisonWorkersPresent == 0)
-                State.garrisonStatus = State.sortieKind != 0 ? "Отряд находится на вылазке." : "Блокпост ждёт прибытия бойцов.";
+                State.garrisonStatus = State.sortieKind != 0 ? "Отряд находится на вылазке." : "Воинская часть ждёт прибытия бойцов.";
             else if (State.garrisonRationLimit < State.garrisonWorkersPresent)
                 State.garrisonStatus = $"Норма ниже потребности бойцов на месте. Дефицит брикетов — {State.garrisonWorkersPresent - State.garrisonRationLimit}.";
             else if (outpostRations < garrisonSupply)
-                State.garrisonStatus = $"Гарнизон ждёт доставку. Дефицит брикетов на блокпостах — {garrisonSupply - outpostRations}.";
+                State.garrisonStatus = $"Гарнизон ждёт доставку. Дефицит брикетов в воинских частях — {garrisonSupply - outpostRations}.";
             else
                 State.garrisonStatus = $"Запас брикетов — {State.garrisonStock}. Выдача раз в сутки.";
             if (!State.battle.active && State.garrisonShortage > 0)

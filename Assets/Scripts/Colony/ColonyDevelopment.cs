@@ -190,7 +190,7 @@ namespace ColonyPrototype
             // Lot in cells, wall height in residents, excavation below the current surface in cm.
             new BuildingPlan("Жилой модуль", 10, 2, 6, 12, 4, 3, 3.4f, 10),
             new BuildingPlan("Ферма", 12, 2, 4, 10, 6, 4, 0.32f, 5),
-            new BuildingPlan("Блокпост", 16, 2, 8, 16, 2, 2, 2.45f, 35),
+            new BuildingPlan("Воинская часть", 16, 2, 8, 16, 2, 2, 2.45f, 35),
             new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f, 5),
             new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, 25, ResearchKind.EnrichedFood),
             new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f, 10),
@@ -229,7 +229,7 @@ namespace ColonyPrototype
                 ResearchKind.Electrification, 5, site: BuildingKind.Workshop, materials: 8, metal: 6, requiresPower: true),
 
             new ResearchPlan("Опорные плиты",
-                $"Плиты подходят для блокпоста, мастерской, пищевого пресса, жилья, фермы, бюро и модуля отдыха. Один строитель при 100% скорости тратит на монтаж ещё {SlabWork} с.",
+                $"Плиты подходят для воинской части, мастерской, пищевого пресса, жилья, фермы, бюро и модуля отдыха. Один строитель при 100% скорости тратит на монтаж ещё {SlabWork} с.",
                 null, 1, isDrawing: true),
             new ResearchPlan("Усиленные платформы",
                 $"Платформы подходят для участка добычи, литейной и ветроустановки. Один строитель при 100% скорости тратит на монтаж ещё {PlatformWork} с.",

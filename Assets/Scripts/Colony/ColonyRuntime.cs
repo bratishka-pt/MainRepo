@@ -12,7 +12,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 18;
+        private const int ProtocolVersion = 19;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -192,6 +192,8 @@ namespace ColonyPrototype
             peerId = 0;
             guestMayResumeAt = 0;
             guestTerrainSeed = 0;
+            hud.CloseRoster();
+            hud.CloseSidePanels();
             mode = Mode.Menu;
             Status = "";
             ToolHoverHint = "";
@@ -210,7 +212,7 @@ namespace ColonyPrototype
 
         public void SelectBuilding(BuildingKind kind)
         {
-            if (State == null || State.ended || Role == ColonyRole.Military)
+            if (State == null || State.ended || !ColonySimulation.CanBuild(Role, kind))
                 return;
 
             IsDemolishing = false;
@@ -281,7 +283,7 @@ namespace ColonyPrototype
 
         internal void ToggleFoundation()
         {
-            if (!IsPlacing || State == null || State.ended || Role == ColonyRole.Military)
+            if (!IsPlacing || State == null || State.ended || !ColonySimulation.CanBuild(Role, SelectedBuilding))
                 return;
             BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
             if (SurfaceFoundation || State.HasResearch(plan.SurfaceDrawing))
@@ -405,6 +407,8 @@ namespace ColonyPrototype
                 if (!IsInGame)
                     Begin(Mode.Solo, ColonyRole.Solo);
 
+                hud.CloseRoster();
+                hud.CloseSidePanels();
                 CancelPlacement();
                 ClearSelection();
                 map.Reset();
@@ -682,6 +686,8 @@ namespace ColonyPrototype
                 return true;
             }
 
+            if (hud.CloseRoster()) return true;
+
             // First press cancels active tool or selection (preserving existing Escape behavior).
             if (IsPlacing || IsDemolishing || IsTerraforming || selectedPersonId > 0 || selectedBuildingId != -1)
             {
@@ -689,6 +695,8 @@ namespace ColonyPrototype
                 ClearSelection();
                 return true;
             }
+
+            if (hud.CloseSidePanels()) return true;
 
             // Nothing to cancel -> open Escape Save/Load pause menu.
             OpenEscapeMenu();
@@ -805,7 +813,7 @@ namespace ColonyPrototype
                 return;
             }
 
-            if (IsPlacing && !State.ended && !hud.IsResearchOpen)
+            if (IsPlacing && !State.ended && !hud.IsResearchOpen && !hud.IsRosterOpen)
             {
                 if (Input.GetKeyDown(KeyCode.R))
                     PlacementTurns = (PlacementTurns + 1) % 4;
@@ -891,6 +899,12 @@ namespace ColonyPrototype
             if (clicked)
             {
                 map.Pick(ray, out selectedPersonId, out selectedBuildingId);
+                if ((InspectedBuilding != null && !ColonySimulation.CanBuild(Role, InspectedBuilding.kind)) ||
+                    (InspectingLanding && Role == ColonyRole.Military))
+                {
+                    ClearSelection();
+                    return;
+                }
                 if (selectedPersonId > 0 || selectedBuildingId != -1)
                 {
                     CancelPlacement();
@@ -950,7 +964,13 @@ namespace ColonyPrototype
                 });
         }
 
-        private void OnGUI() => hud.Draw(this);
+        private void OnGUI()
+        {
+            hud.Draw(this);
+            // Ctrl selects rows in a roster and otherwise adjusts camera height.
+            if (cameraMovement != null)
+                cameraMovement.InputSuspended = hud.IsRosterOpen || IsEscapeMenuOpen;
+        }
 
         private void OnDestroy()
         {

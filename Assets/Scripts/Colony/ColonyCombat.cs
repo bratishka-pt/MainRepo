@@ -212,6 +212,17 @@ namespace ColonyPrototype
 
         internal IReadOnlyList<int> Casualties => casualties;
 
+        internal void WithdrawDefender(ColonyPerson person)
+        {
+            ColonyFighter fighter = state.battle.fighters.Find(f => !f.attacker && f.id == person.id);
+            if (fighter == null || fighter.health <= 0) return;
+            person.x = fighter.x;
+            person.z = fighter.z;
+            state.battle.fighters.Remove(fighter);
+            initialDefenders--;
+            UpdateCounts();
+        }
+
         internal void RemoveDefender(int id)
         {
             ColonyFighter fighter = state.battle.fighters.Find(unit => !unit.attacker && unit.id == id);

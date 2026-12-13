@@ -4,6 +4,7 @@ using System.Collections.Generic;
 namespace ColonyPrototype
 {
     public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer, WaterCourier }
+    public enum ServiceStatus { Civilian, Reserve, Active }
     public enum ColonyEducation { Unspecified, General, Engineer, Architect }
     public enum ColonyCargo { Food, Raw, Materials, Metal, Water }
 
@@ -23,6 +24,21 @@ namespace ColonyPrototype
         public float x;
         public float z;
         public ColonyJob job;
+        public ServiceStatus service;
+        public ColonyJob civilianJob;
+        public bool Serving => service == ServiceStatus.Active;
+        public string Profession => (service == ServiceStatus.Civilian ? job : civilianJob) switch
+        {
+            ColonyJob.Farm => "фермер",
+            ColonyJob.Courier => "носильщик продовольствия",
+            ColonyJob.Builder => "строитель",
+            ColonyJob.Processor => "оператор пресса",
+            ColonyJob.Industry => "рабочий",
+            ColonyJob.IndustryCourier => "промышленный носильщик",
+            ColonyJob.Designer => "проектировщик",
+            ColonyJob.WaterCourier => "носильщик воды",
+            _ => "безработный"
+        };
         public int cargo;
         public ColonyCargo cargoKind;
         public bool detached;
@@ -42,8 +58,16 @@ namespace ColonyPrototype
     public sealed class ColonyLogisticsState
     {
         public List<ColonyPerson> people = new List<ColonyPerson>();
+        public int CountService(ServiceStatus status)
+        {
+            int count = 0;
+            foreach (ColonyPerson person in people)
+                if (person.service == status) count++;
+            return count;
+        }
+
         public List<ColonyTrail> trails = new List<ColonyTrail>();
-        public string courierStatus = "Работа для носильщика появится после постройки фермы или блокпоста.";
+        public string courierStatus = "Работа для носильщика появится после постройки фермы или воинской части.";
         public string industryCourierStatus = "Промышленных грузов пока нет.";
     }
 
@@ -367,7 +391,15 @@ namespace ColonyPrototype
             routeRevision++;
 
             foreach (ColonyPerson person in state.logistics.people)
+            {
                 EnsureEducation(person);
+                // Old saves only recorded the job, including for detached guards.
+                if (person.job == ColonyJob.Garrison)
+                {
+                    person.service = ServiceStatus.Active;
+                    person.workplace = ColonyDevelopment.GetBuilding(BuildingKind.Outpost).Name;
+                }
+            }
 
             if (snap == null)
             {
@@ -465,7 +497,20 @@ namespace ColonyPrototype
             RebuildOccupancy();
         }
 
-        public void Reassign()
+        // Restore named residents before budgeting jobs so returning service members count too.
+        internal void RestoreReturningResidents()
+        {
+            while (walkers.Count < state.population && returningResidents.Count > 0)
+            {
+                ColonyPerson resident = returningResidents.Dequeue();
+                resident.x = LandingX;
+                resident.z = LandingZ;
+                walkers.Add(new Walker { Person = resident, Cell = Landing });
+                state.logistics.people.Add(resident);
+            }
+        }
+
+        public void Reassign(int waitingForPost = 0)
         {
             RefreshObstacles();
             var slots = new List<(ColonyJob job, ColonyBuilding site)>(state.population);
@@ -507,6 +552,9 @@ namespace ColonyPrototype
                     slots.Add((job, building));
             }
 
+            int waitingStart = slots.Count;
+            for (int index = 0; index < waitingForPost; index++)
+                slots.Add((ColonyJob.Idle, null));
             for (int index = 0; index < state.freeColonists; index++)
                 slots.Add((ColonyJob.Idle, homes.Count == 0 ? null : homes[index % homes.Count]));
 
@@ -514,6 +562,27 @@ namespace ColonyPrototype
             List<Walker> deployedWalkers = available.FindAll(walker => walker.Deployment != Deployment.None);
             available.RemoveAll(walker => walker.Deployment != Deployment.None);
             var assigned = new Walker[slots.Count];
+            // Keep existing guards at their posts. Only mobilized residents may fill vacancies.
+            for (int index = 0; index < waitingStart; index++)
+            {
+                var (job, site) = slots[index];
+                if (job != ColonyJob.Garrison) continue;
+                int match = available.FindIndex(w => w.Person.Serving && w.JobSite == site && w.AtAssignment);
+                if (match < 0)
+                    match = available.FindIndex(w => w.Person.Serving && w.JobSite == site);
+                if (match < 0) continue;
+                assigned[index] = available[match];
+                available.RemoveAt(match);
+            }
+            for (int index = 0; index < waitingStart + waitingForPost; index++)
+            {
+                if (assigned[index] != null || (index < waitingStart && slots[index].job != ColonyJob.Garrison))
+                    continue;
+                int match = available.FindIndex(w => w.Person.Serving);
+                if (match < 0) continue;
+                assigned[index] = available[match];
+                available.RemoveAt(match);
+            }
             // Reserve named staff before matching automatic jobs, even if the old job still exists.
             for (int index = 0; index < slots.Count; index++)
             {
@@ -531,11 +600,7 @@ namespace ColonyPrototype
                 var (job, site) = slots[index];
                 if (assigned[index] != null)
                     continue;
-                int match = job == ColonyJob.Garrison
-                    ? available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site && walker.AtAssignment)
-                    : -1;
-                if (match < 0)
-                    match = available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site);
+                int match = available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site);
                 if (match < 0)
                     continue;
 
@@ -591,7 +656,7 @@ namespace ColonyPrototype
             }
 
             if (state.courierWorkers == 0)
-                state.logistics.courierStatus = "Для доставки нужна ферма или блокпост и свободный колонист.";
+                state.logistics.courierStatus = "Для доставки нужна ферма или воинская часть и свободный колонист.";
             if (state.industryCourierWorkers == 0)
                 state.logistics.industryCourierStatus = HasIndustryCargo || state.buildings.Exists(building =>
                     (building.IsComplete && HandlesIndustryCargo(building.kind)) ||
@@ -606,14 +671,6 @@ namespace ColonyPrototype
                 Walker existing = available[0];
                 available.RemoveAt(0);
                 return existing;
-            }
-
-            if (returningResidents.Count > 0)
-            {
-                ColonyPerson resident = returningResidents.Dequeue();
-                resident.x = LandingX;
-                resident.z = LandingZ;
-                return new Walker { Person = resident, Cell = Landing };
             }
 
             int id = ++nextPersonId;
@@ -1016,6 +1073,14 @@ namespace ColonyPrototype
                 }
             }
             return false;
+        }
+
+        internal void ReleaseFromDuty(ColonyPerson person)
+        {
+            if (!person.detached) return;
+            Walker walker = walkers.Find(w => w.Person == person);
+            walker.Cell = Pack((int)Math.Round(person.x), (int)Math.Round(person.z));
+            ReturnToPost(walker);
         }
 
         internal void ReturnFromSortie()
@@ -1556,7 +1621,7 @@ namespace ColonyPrototype
                     walker.Person.cargo = amount;
                     walker.Delivery = amount > 0 ? Delivery.SupplyOutpost : Delivery.Idle;
                     if (amount > 0)
-                        state.logistics.courierStatus = "Носильщик несёт пищевые брикеты на блокпост.";
+                        state.logistics.courierStatus = "Носильщик несёт пищевые брикеты в воинскую часть.";
                     return amount > 0;
                 case Delivery.SupplyOutpost:
                     amount = Math.Min(walker.Person.cargo, MissingRations(walker.DeliverySite));
@@ -1564,7 +1629,7 @@ namespace ColonyPrototype
                     walker.DeliverySite.foodStock += amount;
                     walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
                     state.logistics.courierStatus = walker.Person.cargo > 0
-                        ? "Носильщик возвращает лишние брикеты на склад." : "Брикеты доставлены на блокпост.";
+                        ? "Носильщик возвращает лишние брикеты на склад." : "Брикеты доставлены в воинскую часть.";
                     return amount > 0;
                 case Delivery.CollectRaw:
                     int wanted = walker.RawDestination == null ? MissingSamples : FactoryRawBuffer - walker.RawDestination.rawStock;

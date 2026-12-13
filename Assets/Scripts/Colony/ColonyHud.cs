@@ -4,17 +4,17 @@ using UnityEngine;
 
 namespace ColonyPrototype
 {
-    public sealed class ColonyHud
+    public sealed partial class ColonyHud
     {
         private enum EscapeMenuPage { Main, SaveSlots, LoadSlots }
 
         private const float Margin = 8f;
-        private const float SummaryHeight = 82f;
+        private const float SummaryHeight = 120f;
         private bool resourcesOpen;
         private bool defenseOpen;
         private bool creating;
-        private bool compactLeft;
-        private bool compactRight;
+        private bool civilBuildOpen;
+        private bool militaryBuildOpen;
         private Vector2 detailScroll;
         private int lastPersonId;
         private int lastBuildingId;
@@ -31,7 +31,7 @@ namespace ColonyPrototype
         private static readonly string[] SectorNames = { "Север", "Восток", "Запад", "Резерв" };
         private static readonly BuildingKind[] Buildable =
         {
-            BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost, BuildingKind.Recreation, BuildingKind.BrickPress,
+            BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Recreation, BuildingKind.BrickPress,
             BuildingKind.DesignOffice, BuildingKind.Quarry, BuildingKind.Workshop, BuildingKind.Foundry, BuildingKind.WindGenerator
         };
 
@@ -114,17 +114,12 @@ namespace ColonyPrototype
         private static Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - 66f), Screen.width - Margin * 2f, 58f);
         private static float SidebarY => HeaderRect.yMax + Margin;
         private static float SidebarHeight => Mathf.Max(0f, FooterRect.yMin - Margin - SidebarY);
-        private Rect LeftRect => new Rect(Margin, SidebarY, Mathf.Min(330f, Screen.width * 0.39f),
-            compactLeft ? Mathf.Min(SidebarHeight, 162f) : SidebarHeight);
-        private Rect RightRect
-        {
-            get
-            {
-                float width = Mathf.Min(310f, Screen.width * 0.32f);
-                return new Rect(Screen.width - width - Margin, SidebarY, width,
-                    compactRight ? Mathf.Min(SidebarHeight, 202f) : SidebarHeight);
-            }
-        }
+        private static float SectorWidth => Mathf.Min(330f, Screen.width * 0.39f);
+        private Rect LeftRect => new Rect(Margin, SidebarY, SectorWidth,
+            resourcesOpen || civilBuildOpen ? SidebarHeight : Mathf.Min(SidebarHeight, SummaryHeight + 158f));
+        private Rect RightRect => new Rect(Screen.width - SectorWidth - Margin, SidebarY, SectorWidth,
+            defenseOpen || militaryBuildOpen ? SidebarHeight : Mathf.Min(SidebarHeight, SummaryHeight + 120f));
+
         private Rect DetailRect
         {
             get
@@ -142,7 +137,7 @@ namespace ColonyPrototype
                 return false;
 
             var point = new Vector2(pointer.x, Screen.height - pointer.y);
-            return escapeMenuOpen || researchOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
+            return escapeMenuOpen || researchOpen || IsRosterOpen || HeaderRect.Contains(point) || FooterRect.Contains(point)
                 || LeftRect.Contains(point) || RightRect.Contains(point) || (showingDetail && DetailRect.Contains(point));
         }
 
@@ -164,26 +159,26 @@ namespace ColonyPrototype
                 lastPersonId = personId;
                 lastBuildingId = buildingId;
             }
-            showingDetail = showingGame && !researchOpen && !escapeMenuOpen && (person != null || game.InspectingLanding || game.InspectedBuilding != null);
+            if (IsRosterOpen && (!showingGame || !RosterAvailable(game)))
+                CloseRoster();
+            showingDetail = showingGame && !IsRosterOpen && !researchOpen && !escapeMenuOpen && (person != null || game.InspectingLanding || game.InspectedBuilding != null);
             pendingAction = null;
             if (!showingGame)
             {
-                researchOpen = resourcesOpen = defenseOpen = escapeMenuOpen = false;
+                CloseSidePanels();
+                researchOpen = escapeMenuOpen = false;
                 DrawSession(game);
             }
             else
             {
-                compactLeft = !resourcesOpen && (game.Role == ColonyRole.Military || state.ended)
-                    && !state.buildings.Exists(building => !building.IsComplete);
-                compactRight = !defenseOpen && (game.Role == ColonyRole.Civilian || state.ended);
                 bool wasEnabled = GUI.enabled;
                 bool overDetail = showingDetail && DetailRect.Contains(Event.current.mousePosition);
-                GUI.enabled = wasEnabled && !researchOpen && !escapeMenuOpen && !overDetail;
+                GUI.enabled = wasEnabled && !IsRosterOpen && !researchOpen && !escapeMenuOpen && !overDetail;
                 DrawHeader(game, state);
                 if (SidebarHeight > 30f)
                 {
-                    DrawLeft(game, state);
-                    DrawRight(game, state);
+                    DrawSector(game, state, false);
+                    DrawSector(game, state, true);
                 }
 
                 DrawFooter(game, state);
@@ -192,6 +187,8 @@ namespace ColonyPrototype
                     DrawEscapeMenu(game, state);
                 else if (researchOpen)
                     DrawResearch(game, state);
+                else if (IsRosterOpen)
+                    DrawRoster(game);
                 else if (showingDetail)
                     DrawDetail(game, person, game.InspectedBuilding);
             }
@@ -300,9 +297,9 @@ namespace ColonyPrototype
                 {
                     GUILayout.Label("Выберите свою роль для создания сессии", quiet);
                     GUI.enabled = wasEnabled && validPort;
-                    if (GUILayout.Button("Министр распоряжения людскими ресурсами", button))
+                    if (GUILayout.Button("Министр управления людскими ресурсами", button))
                         pendingAction = () => { creating = false; game.StartHost(port, ColonyRole.Civilian); };
-                    if (GUILayout.Button("Министр войны", button))
+                    if (GUILayout.Button("Министр обороны", button))
                         pendingAction = () => { creating = false; game.StartHost(port, ColonyRole.Military); };
                     GUI.enabled = wasEnabled;
                     if (GUILayout.Button("Назад", button))
@@ -334,7 +331,7 @@ namespace ColonyPrototype
             GUILayout.BeginArea(new Rect(area.x + 7f, area.y + 6f, area.width - 14f, 35f));
             GUILayout.BeginHorizontal();
             string role = game.Role == ColonyRole.Solo ? "Соло" :
-                game.Role == ColonyRole.Civilian ? "Людские ресурсы" : "Министр войны";
+                game.Role == ColonyRole.Civilian ? "Людские ресурсы" : "Министр обороны";
             int ticks = ColonySimulation.TicksPerDay;
             string time = $"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}";
             GUILayout.Label($"{role}  /  {time}", heading);
@@ -353,29 +350,6 @@ namespace ColonyPrototype
                 pendingAction = game.Leave;
             GUILayout.EndHorizontal();
             GUILayout.EndArea();
-        }
-
-        private void DrawSummary(ColonyState state)
-        {
-            Rect area = GUILayoutUtility.GetRect(0f, SummaryHeight, GUILayout.ExpandWidth(true));
-            Fill(area, Surface);
-            float width = area.width / 3f;
-            bool complete = state.tick >= ColonySimulation.TicksPerDay;
-            string balance = complete ? state.dailyBalance.ToString("+0;−0;0") : "—";
-            Color tone = !complete || state.dailyBalance == 0 ? Ink : state.dailyBalance > 0 ? Green : Red;
-            DrawMetric(area.x, "Жители", state.population.ToString(), $"Мест {state.housingCapacity}", Ink);
-            DrawMetric(area.x + width, "Баланс", balance, "за сутки", tone);
-            DrawMetric(area.x + 2 * width, "Брикеты", state.TotalFood.ToString(),
-                complete ? $"{state.foodProduced} в сутки" : "на складе", Ink);
-
-            void DrawMetric(float x, string label, string value, string caption, Color color)
-            {
-                GUI.Label(new Rect(x, area.y + 3f, width, 20f), label, centered);
-                number.normal.textColor = color;
-                GUI.Label(new Rect(x, area.y + 21f, width, 33f), value, number);
-                number.normal.textColor = Ink;
-                GUI.Label(new Rect(x, area.y + 54f, width, 23f), caption, centered);
-            }
         }
 
         private void DrawResources(ColonyState state)
@@ -444,42 +418,32 @@ namespace ColonyPrototype
             return pressed;
         }
 
-        private void DrawLeft(ColonyRuntime game, ColonyState state)
+        private void DrawConstruction(ColonyRuntime game, ColonyState state, bool military)
         {
-            Frame(LeftRect);
-            GUILayout.BeginArea(Inset(LeftRect, 7f));
-            DrawSummary(state);
-            if (state.cityShortage > 0)
-                GUILayout.Label(state.cityStatus, danger);
-            if (GUILayout.Button(resourcesOpen ? "−  Скрыть ресурсы" : "+  Ресурсы и снабжение", button))
-                pendingAction = () => { resourcesOpen = !resourcesOpen; leftScroll = Vector2.zero; };
-            leftScroll = GUILayout.BeginScrollView(leftScroll);
-            if (resourcesOpen)
-                DrawResources(state);
-            if (game.Role != ColonyRole.Military && !state.ended)
+            if (!state.ended)
             {
-                GUILayout.Label("Строительство", heading);
                 if (GUILayout.Button(game.SnapToGrid ? "Режим · по сетке" : "Режим · свободно", button))
                     pendingAction = game.ToggleGrid;
-                foreach (BuildingKind kind in Buildable)
-                {
-                    if (ColonyDevelopment.BuildingUnlocked(state, ColonyDevelopment.GetBuilding(kind)))
-                        DrawBuildButton(game, state, kind);
-                }
-                if (game.IsPlacing && GUILayout.Button("Отменить размещение", button))
+                if (military)
+                    DrawBuildButton(game, state, BuildingKind.Outpost);
+                else
+                    foreach (BuildingKind kind in Buildable)
+                        if (ColonyDevelopment.BuildingUnlocked(state, ColonyDevelopment.GetBuilding(kind)))
+                            DrawBuildButton(game, state, kind);
+                if (game.IsPlacing && (game.SelectedBuilding == BuildingKind.Outpost) == military &&
+                    GUILayout.Button("Отменить размещение", button))
                     pendingAction = game.CancelPlacement;
-                GUILayout.Space(8f);
-                if (DemolitionButton(game.IsDemolishing ? "Отменить снос" : "Снести постройку"))
-                    pendingAction = game.ToggleDemolition;
-                GUILayout.Space(4f);
-                // One construction panel cell split into two half-width terrain buttons.
-                DrawTerraformCell(game);
+                if (!military)
+                {
+                    GUILayout.Space(8f);
+                    if (DemolitionButton(game.IsDemolishing ? "Отменить снос" : "Снести постройку"))
+                        pendingAction = game.ToggleDemolition;
+                    GUILayout.Space(4f);
+                    DrawTerraformCell(game);
+                }
                 GUILayout.Space(5f);
             }
-
-            DrawProjects(state);
-            GUILayout.EndScrollView();
-            GUILayout.EndArea();
+            DrawProjects(state, military);
         }
 
         private void DrawTerraformCell(ColonyRuntime game)
@@ -547,15 +511,15 @@ namespace ColonyPrototype
                 GUILayout.Label($"Выемка {plan.ExcavationCm} см · обычный срок", quiet);
         }
 
-        private void DrawProjects(ColonyState state)
+        private void DrawProjects(ColonyState state, bool military)
         {
-            if (!state.buildings.Exists(building => !building.IsComplete))
+            if (!state.buildings.Exists(b => !b.IsComplete && (b.kind == BuildingKind.Outpost) == military))
                 return;
 
             GUILayout.Label($"Строители · {state.constructionWorkers}", heading);
             foreach (ColonyBuilding project in state.buildings)
             {
-                if (project.IsComplete)
+                if (project.IsComplete || (project.kind == BuildingKind.Outpost) != military)
                     continue;
 
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(project.kind);
@@ -593,12 +557,8 @@ namespace ColonyPrototype
                 GUILayout.Label($"Строители на площадке · {site.buildersPresent}/{site.builders}", quiet);
         }
 
-        private void DrawRight(ColonyRuntime game, ColonyState state)
+        private void DrawSituation(ColonyRuntime game, ColonyState state)
         {
-            Frame(RightRect);
-            GUILayout.BeginArea(Inset(RightRect, 7f));
-            rightScroll = GUILayout.BeginScrollView(rightScroll);
-            GUILayout.Label("Обстановка", heading);
             if (state.soil.clouds.Count > 0)
             {
                 float remaining = 0f;
@@ -630,16 +590,9 @@ namespace ColonyPrototype
 
             if (!state.ended && state.nextRaidTick > state.tick)
                 GUILayout.Label($"Налёт через {state.nextRaidTick - state.tick} такт. · сила {state.raidStrength}", body);
-            if (GUILayout.Button(defenseOpen ? "−  Скрыть подробности" : "+  Сводка и снабжение постов", button))
-                pendingAction = () => defenseOpen = !defenseOpen;
-            if (defenseOpen)
-                DrawDefenseDetails(game, state);
-            GUILayout.Label($"Готовы к бою · {state.garrisonReady} из {state.garrisonWorkers}", body);
-            if (game.Role != ColonyRole.Civilian && !state.ended)
+            DrawDefenseDetails(game, state);
+            if (!state.ended)
                 DrawDefenseOrders(game, state);
-
-            GUILayout.EndScrollView();
-            GUILayout.EndArea();
         }
 
         private void DrawDefenseDetails(ColonyRuntime game, ColonyState state)
@@ -665,9 +618,6 @@ namespace ColonyPrototype
             if (state.garrisonWorkersPresent > 0 && state.garrisonRationLimit > 0)
                 GUILayout.Label($"Запас по норме · {state.garrisonReserveDays} полн. сут.", body);
             GUILayout.Label(state.garrisonStatus, state.garrisonShortage > 0 ? alert : quiet);
-            if (game.Role != ColonyRole.Military && CanSend(game, state))
-                DrawAdjustment(game, $"Гарнизону · {state.garrisonRationLimit}", CommandKind.GarrisonRations,
-                    state.garrisonRationLimit > 0, state.garrisonRationLimit < ColonySimulation.MaxRations);
         }
 
         private void DrawDefenseOrders(ColonyRuntime game, ColonyState state)
@@ -856,6 +806,13 @@ namespace ColonyPrototype
         {
             BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
             GUILayout.Label(plan.Name, heading);
+            if (building.kind == BuildingKind.Outpost && building.IsComplete && game.Role != ColonyRole.Civilian)
+            {
+                if (GUILayout.Button("Мобилизация резерва", button, GUILayout.Height(36f), GUILayout.ExpandWidth(true)))
+                    pendingAction = () => OpenRoster(game, CommandKind.Mobilize, building.id);
+                if (GUILayout.Button("Военнослужащие", button, GUILayout.Height(36f), GUILayout.ExpandWidth(true)))
+                    pendingAction = () => OpenRoster(game, CommandKind.Discharge, building.id);
+            }
             ColonyFootprint lot = building.Footprint;
             GUILayout.Label($"Размер в клетках · {lot.Width}×{lot.Depth}   Поворот · {lot.Turns * 90}°", quiet);
             if (building.surfaceFoundation)
@@ -965,7 +922,7 @@ namespace ColonyPrototype
 
         private void DrawPersonAssignment(ColonyRuntime game, ColonyPerson person)
         {
-            if (game.Role == ColonyRole.Military || !CanSend(game, game.State))
+            if (person.Serving || game.Role == ColonyRole.Military || !CanSend(game, game.State))
                 return;
             ColonyBuilding free = null;
             foreach (ColonyBuilding office in game.State.buildings)
@@ -1029,7 +986,7 @@ namespace ColonyPrototype
             {
                 foreach (ColonyPerson p in state.logistics.people)
                 {
-                    if ((p.DrawingSpeedPercent == 100) != (pass == 0) || p.job == ColonyJob.Designer)
+                    if ((p.DrawingSpeedPercent == 100) != (pass == 0) || p.Serving || p.job == ColonyJob.Designer)
                         continue;
                     string work = p.detached ? "На задании" : p.cargo > 0 ? "Переносит груз" : p.workplace ?? "Свободен";
                     bool enabled = GUI.enabled;
