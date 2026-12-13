@@ -38,6 +38,17 @@ namespace ColonyPrototype
             return opened.Contains(key);
         }
 
+        // Dry ore processing releases new dust even on a previously opened site.
+        // It must not change the recorded foundation cuts or consume another intact crust cell.
+        internal void EmitMiningDust(ColonyFootprint lot)
+        {
+            clouds.Add(new SilverDust
+            {
+                x = lot.X, z = lot.Z, secondsLeft = SilverDust.Lifetime,
+                radius = 1.5f + 0.5f * (float)Math.Sqrt(lot.Width * lot.Width + lot.Depth * lot.Depth)
+            });
+        }
+
         internal bool Fracture(SoilSurvey survey)
         {
             if (!survey.Hazard)
@@ -121,12 +132,14 @@ namespace ColonyPrototype
             MinCover = float.MaxValue;
         }
 
-        internal void Foundation(ColonySoilState soil, IColonyTerrainQuery terrain, ColonyFootprint lot, BuildingPlan plan)
+        internal void Foundation(ColonySoilState soil, IColonyTerrainQuery terrain, ColonyFootprint lot, int excavationCm)
         {
             Clear();
+            if (excavationCm <= 0)
+                return;
             for (int z = lot.MinZ; z <= lot.MaxZ; z++)
                 for (int x = lot.MinX; x <= lot.MaxX; x++)
-                    Sample(soil, terrain, x, z, plan.ExcavationCm / 100f);
+                    Sample(soil, terrain, x, z, excavationCm / 100f);
         }
 
         internal void Sample(ColonySoilState soil, IColonyTerrainQuery terrain, int x, int z, float removal)

@@ -58,6 +58,185 @@ namespace ColonyPrototype
         }
     }
 
+    // A spring-fed channel with a shallow grade and a closed basin at either end.
+    // The layout is saved separately so old colonies keep their base seed and terrain edits.
+    internal sealed class ColonyRiver
+    {
+        private readonly float halfLength;
+        private const float OuterBank = 14f;
+        internal const float BoundsRadius = 68f;
+        internal readonly int Layout;
+        internal readonly Vector2 Center;
+        private readonly Vector2 along, across;
+        private readonly float level, grade, phase;
+
+        private ColonyRiver(GeneratedTerrainData data, int layout, float flatRadius)
+        {
+            Layout = layout;
+            int index = layout - 1;
+            float angle = (index % 16) * (Mathf.PI / 8f) + (data.Seed & 255) * 0.02454f;
+            across = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+            along = new Vector2(across.y, -across.x);
+            // Try a shorter spring in the same valley before moving farther from the colony.
+            halfLength = (index / 16) % 2 == 0 ? 47f : 24f;
+            Center = data.StartWorldPos + across * (flatRadius + 23f + 18f * (index / 32));
+            phase = (data.Seed & 1023) * 0.00614f + index;
+            float step = data.MapSize / (data.Resolution - 1);
+            float Height(Vector2 p) => ColonyTerrainGenerator.SampleHeightBilinear(data.BaseMeters,
+                data.Resolution, data.TerrainOrigin, step, p.x, p.y);
+            float start = Height(Center - along * halfLength);
+            float end = Height(Center + along * halfLength);
+            level = (start + end + 2f * Height(Center)) * 0.25f - 0.55f;
+            grade = Mathf.Clamp((end - start) / (2f * halfLength), -0.035f, 0.035f);
+        }
+
+        private float Bend(float t) => 4f * Mathf.Sin(0.083f * t + phase) + 1.6f * Mathf.Sin(0.151f * t - phase);
+        private float Width(float t) => 3.6f + 0.55f * Mathf.Cos(0.16f * t + phase)
+            + 1.4f * Mathf.SmoothStep(0f, 1f, (Mathf.Abs(t) - halfLength + 11f) / 11f);
+
+        private float Distance(Vector2 p, out float t)
+        {
+            Vector2 v = p - Center;
+            float longitudinal = Vector2.Dot(v, along);
+            t = Mathf.Clamp(longitudinal, -halfLength, halfLength);
+            float lateral = Vector2.Dot(v, across) - Bend(t);
+            float end = longitudinal - t;
+            return Mathf.Sqrt(lateral * lateral + end * end);
+        }
+
+        internal bool NearChannel(Vector2 p) => Distance(p, out _) < 9f;
+
+        internal bool TryLevel(Vector2 p, out float waterY)
+        {
+            waterY = 0f;
+            if ((p - Center).sqrMagnitude > BoundsRadius * BoundsRadius || Distance(p, out float t) > 7f)
+                return false;
+            waterY = level + grade * t;
+            return true;
+        }
+
+        // Skip all previously occupied terrain, including the interpolation fringe.
+        private bool Fits(GeneratedTerrainData data, ColonyState colony, IReadOnlyList<TerrainDeltaEntry> deltas,
+            Vector2 origin, float cellSize, float step)
+        {
+            bool Near(float x, float z, float extra = 0f) =>
+                Distance(origin + new Vector2(x, z) * cellSize, out _) < OuterBank + 2f * step + extra;
+            if (colony != null)
+            {
+                foreach (ColonyBuilding site in colony.buildings)
+                {
+                    ColonyFootprint lot = site.Footprint;
+                    if (Near(lot.X, lot.Z, (lot.Width + lot.Depth) * cellSize * 0.5f) ||
+                        Near(lot.EntranceX, lot.EntranceZ)) return false;
+                }
+                foreach (ColonyTrail trail in colony.logistics.trails)
+                    if (Near(trail.x, trail.z)) return false;
+                foreach (ColonyPerson person in colony.logistics.people)
+                    if (Near(person.x, person.z)) return false;
+                if (colony.soil != null)
+                    foreach (long cell in colony.soil.brokenCells)
+                        if (Near((int)cell, (int)(cell >> 32))) return false;
+            }
+            if (deltas != null)
+                foreach (TerrainDeltaEntry edit in deltas)
+                    if (Distance(new Vector2(data.TerrainOrigin.x + edit.x * step,
+                        data.TerrainOrigin.z + edit.z * step), out _) < OuterBank + step * 2f) return false;
+            foreach (RockPlacement rock in data.Rocks)
+            {
+                Vector2 pos = new Vector2(rock.Position.x, rock.Position.z);
+                if ((pos - Center).sqrMagnitude < 80f * 80f &&
+                    Distance(pos, out _) < OuterBank + rock.Radius) return false;
+            }
+            foreach (PondPlacement pond in data.Ponds)
+                if (Distance(new Vector2(pond.CenterX, pond.CenterZ), out _) <
+                    OuterBank + Mathf.Max(pond.RadiusX, pond.RadiusZ)) return false;
+            return true;
+        }
+
+        internal static ColonyRiver Create(GeneratedTerrainData data, float flatRadius, int savedLayout,
+            ColonyState colony, IReadOnlyList<TerrainDeltaEntry> deltas, Vector2 origin, float cellSize)
+        {
+            if (savedLayout < 0) return null;
+            float step = data.MapSize / (data.Resolution - 1);
+            ColonyRiver best = null;
+            if (savedLayout > 0)
+                best = new ColonyRiver(data, savedLayout, flatRadius);
+            else
+            {
+                // Pick the gentlest free valley in the nearest available ring.
+                float score = float.MaxValue;
+                for (int id = 1; id <= 640; id++)
+                {
+                    if (best != null && (id - 1) % 16 == 0) break;
+                    var candidate = new ColonyRiver(data, id, flatRadius);
+                    if (!candidate.Fits(data, colony, deltas, origin, cellSize, step)) continue;
+                    float cost = candidate.Shape(data, step, false);
+                    if (cost >= score) continue;
+                    best = candidate;
+                    score = cost;
+                }
+            }
+            best?.Shape(data, step, true);
+            return best;
+        }
+
+        private float Shape(GeneratedTerrainData data, float step, bool apply)
+        {
+            int res = data.Resolution;
+            int cx = Mathf.RoundToInt((Center.x - data.TerrainOrigin.x) / step);
+            int cz = Mathf.RoundToInt((Center.y - data.TerrainOrigin.z) / step);
+            int radius = Mathf.CeilToInt(BoundsRadius / step);
+            float cost = 0f;
+            for (int z = Mathf.Max(0, cz - radius); z <= Mathf.Min(res - 1, cz + radius); z++)
+            {
+                for (int x = Mathf.Max(0, cx - radius); x <= Mathf.Min(res - 1, cx + radius); x++)
+                {
+                    var p = new Vector2(data.TerrainOrigin.x + x * step, data.TerrainOrigin.z + z * step);
+                    float d = Distance(p, out float t);
+                    if (d >= OuterBank) continue;
+                    int i = z * res + x;
+                    if (!apply && (data.FeatureMask[i] & (TerrainFeatureFlags.BorderMountain | TerrainFeatureFlags.Water |
+                        TerrainFeatureFlags.CanyonWall | TerrainFeatureFlags.CanyonFloor)) != 0) return float.MaxValue;
+                    float shore = d - Width(t);
+                    float bed = level + grade * t + Mathf.Clamp(shore * 0.32f, -1.15f, 0.65f);
+                    float blend = Mathf.SmoothStep(0f, 1f, (OuterBank - d) / (OuterBank - 8f));
+                    float h = Mathf.Lerp(data.BaseMeters[i], bed, blend);
+                    cost += Mathf.Abs(h - data.BaseMeters[i]);
+                    if (!apply) continue;
+                    data.BaseMeters[i] = h;
+                    data.NormalizedHeights[z, x] = h / data.MaxHeight;
+                    data.MoistureField[i] = Mathf.Max(blend, data.MoistureField[i]);
+                    if (shore <= 0f) data.FeatureMask[i] |= TerrainFeatureFlags.Water | TerrainFeatureFlags.Riverbed;
+                    else if (shore < 3f) data.FeatureMask[i] |= TerrainFeatureFlags.MoistGround;
+                }
+            }
+            return cost;
+        }
+
+        internal Mesh WaterMesh()
+        {
+            const int segments = 112;
+            var vertices = new Vector3[(segments + 1) * 2];
+            var triangles = new int[segments * 6];
+            for (int k = 0; k <= segments; k++)
+            {
+                float t = Mathf.Lerp(-halfLength - 7f, halfLength + 7f, k / (float)segments);
+                float clamped = Mathf.Clamp(t, -halfLength, halfLength);
+                Vector2 mid = along * t + across * Bend(clamped);
+                Vector2 edge = across * (Width(clamped) + 2f);
+                int i = k * 2;
+                float y = level + clamped * grade;
+                vertices[i] = new Vector3(mid.x - edge.x, y, mid.y - edge.y);
+                vertices[i + 1] = new Vector3(mid.x + edge.x, y, mid.y + edge.y);
+                if (k == segments) continue;
+                int j = k * 6;
+                triangles[j] = i; triangles[j + 1] = i + 1; triangles[j + 2] = i + 2;
+                triangles[j + 3] = i + 1; triangles[j + 4] = i + 3; triangles[j + 5] = i + 2;
+            }
+            return new Mesh { name = "Argyrea river", vertices = vertices, triangles = triangles };
+        }
+    }
+
     public sealed class GeneratedTerrainData
     {
         public int Seed;

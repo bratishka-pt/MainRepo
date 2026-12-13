@@ -3,9 +3,9 @@ using System.Collections.Generic;
 
 namespace ColonyPrototype
 {
-    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer }
+    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer, WaterCourier }
     public enum ColonyEducation { Unspecified, General, Engineer, Architect }
-    public enum ColonyCargo { Food, Raw, Materials, Metal }
+    public enum ColonyCargo { Food, Raw, Materials, Metal, Water }
 
     [Serializable]
     public sealed class ColonyPerson
@@ -133,7 +133,7 @@ namespace ColonyPrototype
         {
             Idle, CollectHarvest, ReturnToWarehouse, CollectRations, SupplyOutpost,
             CollectRaw, CollectStoredRaw, SupplyIndustry, CollectProduct, RecoverIndustryCargo,
-            CollectConstruction, SupplyConstruction
+            CollectConstruction, SupplyConstruction, CollectWater, SupplyWater
         }
         private enum Deployment { None, Sortie, Battle }
 
@@ -250,6 +250,7 @@ namespace ColonyPrototype
         private readonly HashSet<long> blockedCells = new HashSet<long>();
         private readonly HashSet<long> entranceNodes = new HashSet<long>();
         private readonly HashSet<long> raidBlockedCells = new HashSet<long>();
+        private readonly HashSet<long> bankCells = new HashSet<long>();
         private readonly HashSet<long> dustCells = new HashSet<long>();
         private readonly Dictionary<long, byte> visits = new Dictionary<long, byte>();
         private readonly HashSet<long> occupiedNodes = new HashSet<long>();
@@ -278,6 +279,9 @@ namespace ColonyPrototype
             this.firstNames = firstNames;
             this.lastNames = lastNames;
             this.terrain = terrain;
+            if (terrain != null)
+                foreach (ColonyTrail bank in terrain.RiverBanks)
+                    bankCells.Add(Pack(bank.x, bank.z));
             startingPopulation = state.population;
             // Two expedition specialists occupy random, distinct seats. All other rolls are independent.
             if (state.logistics.people.Count == 0 && startingPopulation >= 2)
@@ -331,8 +335,9 @@ namespace ColonyPrototype
                     lastRawDestination = w.LastRawDestination,
                     lastProductSource = w.LastProductSource,
                     preferProducts = w.PreferProducts,
-                    // Replan pickup after loading so the courier targets a restored pile.
-                    delivery = (int)(w.Delivery == Delivery.RecoverIndustryCargo ? Delivery.Idle : w.Delivery),
+                    // Replan an empty pickup from the restored position. Keep filled water loads and their site.
+                    delivery = (int)(w.Delivery == Delivery.RecoverIndustryCargo || w.Delivery == Delivery.CollectWater
+                        ? Delivery.Idle : w.Delivery),
                     delay = w.Delay,
                     deliveryRetry = w.DeliveryRetry,
                     restTime = w.RestTime,
@@ -481,6 +486,8 @@ namespace ColonyPrototype
 
                 if (building.kind == BuildingKind.Housing)
                     homes.Add(building);
+                if (building.kind == BuildingKind.Quarry && building.waterCourierAssigned)
+                    slots.Add((ColonyJob.WaterCourier, building));
 
                 ColonyJob job;
                 switch (building.kind)
@@ -663,6 +670,8 @@ namespace ColonyPrototype
                 return "Продовольственный склад";
             if (job == ColonyJob.IndustryCourier)
                 return "Строительные и промышленные перевозки";
+            if (job == ColonyJob.WaterCourier)
+                return "Носильщик воды · участок добычи";
             if (job == ColonyJob.Idle || site == null)
                 return null;
 
@@ -1101,7 +1110,7 @@ namespace ColonyPrototype
             IsInsidePlayable(x, z) && !IsBlocked(Pack(x, z));
 
         private static bool IsCourier(ColonyJob job) =>
-            job == ColonyJob.Courier || job == ColonyJob.IndustryCourier;
+            job == ColonyJob.Courier || job == ColonyJob.IndustryCourier || job == ColonyJob.WaterCourier;
 
         internal static bool IsFactory(BuildingKind kind) =>
             kind == BuildingKind.Workshop || kind == BuildingKind.Foundry;
@@ -1119,13 +1128,16 @@ namespace ColonyPrototype
                 case ColonyCargo.Raw: return "Сырьё";
                 case ColonyCargo.Materials: return "Стройматериалы";
                 case ColonyCargo.Metal: return "Металл";
+                case ColonyCargo.Water: return "Речная вода";
                 default: return "Брикеты";
             }
         }
 
         private void SetCourierStatus(Walker walker, string message)
         {
-            if (walker.Person.job == ColonyJob.IndustryCourier)
+            if (walker.Person.job == ColonyJob.WaterCourier)
+                walker.JobSite.waterStatus = message;
+            else if (walker.Person.job == ColonyJob.IndustryCourier)
                 state.logistics.industryCourierStatus = message;
             else
                 state.logistics.courierStatus = message;
@@ -1134,6 +1146,8 @@ namespace ColonyPrototype
         private bool AdvanceCourier(Walker walker, float seconds)
         {
             walker.DeliveryRetry -= seconds;
+            if (walker.Person.job == ColonyJob.WaterCourier)
+                return AdvanceWater(walker, seconds);
             bool industrial = walker.Person.job == ColonyJob.IndustryCourier;
             if (walker.Delivery == Delivery.Idle && (walker.DeliveryRetry > 0f ||
                 !(industrial ? ChooseIndustryDelivery(walker) : ChooseDelivery(walker))))
@@ -1185,6 +1199,8 @@ namespace ColonyPrototype
         {
             switch (walker.Delivery)
             {
+                case Delivery.SupplyWater:
+                    return walker.JobSite;
                 case Delivery.CollectHarvest:
                 case Delivery.SupplyOutpost:
                 case Delivery.CollectRaw:
@@ -1205,6 +1221,108 @@ namespace ColonyPrototype
             walker.CargoToRecover = null;
             walker.Delivery = walker.Person.cargo > 0 ? Delivery.ReturnToWarehouse : Delivery.Idle;
             walker.DeliveryRetry = 0f;
+        }
+
+        private bool PlanBankTrip(Walker walker)
+        {
+            // Aim at the closest open bank. The search can stop at another reachable bank
+            // if the direct approach is enclosed, without running a separate search per cell.
+            int best = int.MaxValue;
+            long target = InvalidKey;
+            int x = UnpackX(walker.Cell), z = UnpackZ(walker.Cell);
+            foreach (long cell in bankCells)
+            {
+                int distance = Heuristic(x, z, UnpackX(cell), UnpackZ(cell));
+                if (distance >= best || IsBlocked(cell)) continue;
+                target = cell;
+                best = distance;
+            }
+            if (target == InvalidKey || !PrepareRoute(walker, target, anyBank: true))
+                return false;
+            walker.PickupCell = walker.Goal;
+            walker.Delivery = Delivery.CollectWater;
+            return true;
+        }
+
+        private bool AdvanceWater(Walker walker, float seconds)
+        {
+            ColonyBuilding site = walker.JobSite;
+            string previous = site.waterStatus;
+            if (walker.Delivery == Delivery.Idle)
+            {
+                if (site.waterStock > ColonyDevelopment.WaterReorder)
+                {
+                    site.waterStatus = "Запаса достаточно. Носильщик ждёт следующего рейса.";
+                    return site.waterStatus != previous;
+                }
+                if (walker.DeliveryRetry > 0f) return false;
+                if (!PlanBankTrip(walker))
+                {
+                    site.waterStatus = bankCells.Count == 0 ? "Нет источника речной воды." : "Нет прохода к берегу реки.";
+                    walker.DeliveryRetry = 2f;
+                    return site.waterStatus != previous;
+                }
+            }
+
+            if (walker.Delivery == Delivery.CollectWater)
+            {
+                if (!PrepareRoute(walker, walker.PickupCell))
+                {
+                    ResetDelivery(walker);
+                    site.waterStatus = "Подход к воде закрыт. Ищем другой путь.";
+                    return true;
+                }
+                site.waterStatus = "Носильщик идёт к реке.";
+                bool moved = Move(walker, walker.PickupCell, seconds, out bool atBank);
+                if (!atBank || !bankCells.Contains(walker.Cell))
+                    return moved || site.waterStatus != previous;
+
+                walker.Person.cargo = ColonyDevelopment.WaterCapacity - site.waterStock;
+                walker.Person.cargoKind = ColonyCargo.Water;
+                walker.Delivery = Delivery.SupplyWater;
+                site.waterStatus = $"С реки в пути · {walker.Person.cargo} ед. воды.";
+                return true;
+            }
+
+            ColonyFootprint lot = site.Footprint;
+            long door = Pack(lot.EntranceX, lot.EntranceZ);
+            if (dustCells.Contains(door))
+            {
+                site.waterStatus = "Вход в пыли. Носильщик с водой ждёт открытия прохода.";
+                // Keep approaching during a release. The entrance may reopen for only a few seconds.
+                bool closer = ApproachDustEdge(walker, lot, seconds);
+                return closer || site.waterStatus != previous;
+            }
+            if (!PrepareRoute(walker, door, site))
+            {
+                site.waterStatus = "Нет прохода к участку. Вода у носильщика.";
+                return site.waterStatus != previous;
+            }
+            site.waterStatus = "Носильщик несёт воду ко входу.";
+            bool walking = Move(walker, door, seconds, out bool atDoor, site);
+            if (!atDoor) return walking || site.waterStatus != previous;
+
+            int amount = Math.Min(walker.Person.cargo, ColonyDevelopment.WaterCapacity - site.waterStock);
+            site.waterStock += amount;
+            state.today.waterIn += amount;
+            ClearBag(walker);
+            site.waterStatus = $"Доставлено воды · {amount} ед.";
+            return true;
+        }
+
+        private bool ApproachDustEdge(Walker walker, ColonyFootprint lot, float seconds)
+        {
+            // Stage on the entrance side even when the river is behind the quarry.
+            // This keeps the short gap between dry production ticks usable.
+            for (int distance = 1; distance <= 12; distance++)
+            {
+                int x = lot.EntranceX + lot.FrontX * distance;
+                int z = lot.EntranceZ + lot.FrontZ * distance;
+                long wait = Pack(x, z);
+                if (IsBlocked(wait)) continue;
+                return wait != walker.Cell && Move(walker, wait, seconds, out _);
+            }
+            return false;
         }
 
         private bool ChooseIndustryDelivery(Walker walker)
@@ -1578,6 +1696,9 @@ namespace ColonyPrototype
 
             switch (kind)
             {
+                case ColonyCargo.Water:
+                    ClearBag(walker);
+                    return true;
                 case ColonyCargo.Raw:
                     state.rawMaterials += amount;
                     break;
@@ -1610,7 +1731,8 @@ namespace ColonyPrototype
         }
 
         internal bool HasIndustryCargo => industrySalvage.Count > 0 ||
-            walkers.Exists(walker => walker.Person.cargo > 0 && walker.Person.cargoKind != ColonyCargo.Food);
+            walkers.Exists(walker => walker.Person.cargo > 0 && walker.Person.cargoKind != ColonyCargo.Food &&
+                walker.Person.cargoKind != ColonyCargo.Water);
 
         internal int RawBeingCarried
         {
@@ -1692,8 +1814,9 @@ namespace ColonyPrototype
         {
             if (walker.Person.cargoKind == ColonyCargo.Food)
                 recoveredCargo += walker.Person.cargo;
-            else
+            else if (walker.Person.cargoKind != ColonyCargo.Water)
                 DropIndustryCargo(walker.Cell, walker.Person.cargoKind, walker.Person.cargo, walker.ConstructionCargoSite);
+            // An interrupted water run is emptied locally. It cannot turn into food or warehouse stock.
             ClearBag(walker);
         }
 
@@ -2109,6 +2232,26 @@ namespace ColonyPrototype
             return moved;
         }
 
+        // Long river runs use the existing coarse route in short sections so a single
+        // lane search need not expand thousands of nodes around the full river bend.
+        private static long WaterWaypoint(Walker walker)
+        {
+            if (walker.Person.job != ColonyJob.WaterCourier || walker.EscapingDust || walker.Route.Count < 15)
+                return InvalidKey;
+            int x = UnpackX(walker.Cell), z = UnpackZ(walker.Cell);
+            int best = int.MaxValue, closest = 0;
+            for (int i = walker.Route.Count - 1; i >= 0; i--)
+            {
+                long cell = walker.Route[i];
+                int distance = Heuristic(x, z, UnpackX(cell), UnpackZ(cell));
+                if (distance >= best) continue;
+                closest = i;
+                best = distance;
+                if (best == 0) break;
+            }
+            return closest + 12 < walker.Route.Count - 1 ? walker.Route[closest + 12] : InvalidKey;
+        }
+
         private bool FindWalkablePath(Walker walker)
         {
             walker.Steps.Clear();
@@ -2117,11 +2260,14 @@ namespace ColonyPrototype
             gScore.Clear();
 
             long start = walker.Node;
+            long waypoint = WaterWaypoint(walker);
+            bool door = waypoint == InvalidKey && walker.GoalSite != null;
             // The door is a single lane. Wait for the crossing to finish before searching again.
-            if (walker.GoalSite != null && occupiedNodes.Contains(walker.ApproachNode))
+            if (door && occupiedNodes.Contains(walker.ApproachNode))
                 return false;
-            int gx = walker.GoalSite != null ? UnpackX(walker.ApproachNode) : UnpackX(walker.Goal) * Lanes + 1;
-            int gz = walker.GoalSite != null ? UnpackZ(walker.ApproachNode) : UnpackZ(walker.Goal) * Lanes + 1;
+            long target = waypoint != InvalidKey ? waypoint : walker.Goal;
+            int gx = door ? UnpackX(walker.ApproachNode) : UnpackX(target) * Lanes + 1;
+            int gz = door ? UnpackZ(walker.ApproachNode) : UnpackZ(target) * Lanes + 1;
 
             cameFrom[start] = start;
             gScore[start] = 0;
@@ -2132,7 +2278,7 @@ namespace ColonyPrototype
             {
                 long node = openHeap.Pop().key;
                 long cell = NodeToCell(node);
-                if (!IsBlocked(cell) && AtGoal(walker, node))
+                if (!IsBlocked(cell) && ((waypoint != InvalidKey && cell == waypoint) || AtGoal(walker, node)))
                 {
                     while (node != start)
                     {
@@ -2183,7 +2329,7 @@ namespace ColonyPrototype
                 state.logistics.trails.Add(new ColonyTrail { x = UnpackX(cell), z = UnpackZ(cell) });
         }
 
-        private bool PrepareRoute(Walker walker, long goal, ColonyBuilding site = null)
+        private bool PrepareRoute(Walker walker, long goal, ColonyBuilding site = null, bool anyBank = false)
         {
             if (site != null)
             {
@@ -2191,7 +2337,7 @@ namespace ColonyPrototype
                 goal = Pack(lot.EntranceX, lot.EntranceZ);
                 walker.ApproachNode = DoorNode(lot);
             }
-            if (walker.Goal == goal && walker.GoalSite == site && walker.RouteRevision == routeRevision)
+            if (!anyBank && walker.Goal == goal && walker.GoalSite == site && walker.RouteRevision == routeRevision)
                 return walker.HasRoute;
 
             walker.Goal = goal;
@@ -2220,8 +2366,9 @@ namespace ColonyPrototype
                 long current = openHeap.Pop().key;
                 int cx = UnpackX(current);
                 int cz = UnpackZ(current);
-                if (current == goal)
+                if (current == goal || (anyBank && bankCells.Contains(current) && !IsBlocked(current)))
                 {
+                    walker.Goal = current;
                     while (current != start)
                     {
                         walker.Route.Add(current);

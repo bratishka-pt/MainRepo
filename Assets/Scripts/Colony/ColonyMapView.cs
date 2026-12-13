@@ -17,6 +17,7 @@ namespace ColonyPrototype
         private static readonly Color RaidColor = new Color(0.9f, 0.26f, 0.23f);
         private static readonly Color RaidWarningColor = new Color(0.98f, 0.73f, 0.23f);
         private static readonly Color GarrisonColor = new Color(0.87f, 0.73f, 0.32f);
+        private static readonly Color SurfacePadColor = new Color(0.35f, 0.79f, 0.85f);
         private static readonly Color TrailColor = new Color(0.53f, 0.35f, 0.21f);
         private static readonly Vector3 PersonSize = new Vector3(0.27f, 0.58f, 0.27f);
 
@@ -151,6 +152,8 @@ namespace ColonyPrototype
             public int Id;
             public GameObject Root;
             public Renderer Foundation;
+            public Renderer TankGauge;
+            public int TankLevel = -1;
             public Renderer Entrance;
             public Renderer Main;
             public readonly List<Bounds> Parts = new List<Bounds>();
@@ -165,12 +168,13 @@ namespace ColonyPrototype
         private sealed class PersonView
         {
             public readonly Renderer Body;
-            public readonly GameObject Cargo;
+            public readonly Renderer Cargo;
+            public bool WaterLoad;
             public Vector3 Target;
             public ColonyJob Job;
             public bool Resting;
 
-            public PersonView(Renderer body, GameObject cargo, Vector3 target, ColonyJob job, bool resting)
+            public PersonView(Renderer body, Renderer cargo, Vector3 target, ColonyJob job, bool resting)
             {
                 Body = body;
                 Cargo = cargo;
@@ -423,7 +427,7 @@ namespace ColonyPrototype
             lastFogBuildingHash = -1;
         }
 
-        internal void ShowPreview(ColonyFootprint footprint, BuildingKind kind, bool canPlace)
+        internal void ShowPreview(ColonyFootprint footprint, BuildingKind kind, bool canPlace, bool surfaceFoundation)
         {
             HideTerraformPreview();
             Vector3 groundPos = FootprintGround(footprint);
@@ -436,7 +440,8 @@ namespace ColonyPrototype
             // High-contrast bright base ring so placement spot is unmistakable on every biome texture!
             previewPad.gameObject.SetActive(true);
             PlaceBox(previewPad, groundPos + Vector3.up * 0.015f, new Vector3(footprint.Width * cellSize, 0.06f, footprint.Depth * cellSize));
-            Tint(previewPad, canPlace ? new Color(0.16f, 0.98f, 0.62f) : new Color(1f, 0.20f, 0.16f));
+            Color padTint = surfaceFoundation ? SurfacePadColor : new Color(0.16f, 0.98f, 0.62f);
+            Tint(previewPad, canPlace ? padTint : new Color(1f, 0.20f, 0.16f));
 
             Color entryColor = canPlace ? new Color(1f, 0.82f, 0.21f) : new Color(1f, 0.40f, 0.18f);
             previewDoor.gameObject.SetActive(true);
@@ -518,7 +523,7 @@ namespace ColonyPrototype
                 {
                     if (view != null)
                         Object.Destroy(view.Root);
-                    view = CreateBuilding(building.kind, footprint);
+                    view = CreateBuilding(building.kind, footprint, building.surfaceFoundation);
                     buildings[position] = view;
                 }
 
@@ -528,6 +533,14 @@ namespace ColonyPrototype
                 view.VisibleWorkers = 0;
                 buildingsById[view.Id] = view;
                 RenderBuilding(view, building);
+                if (view.TankGauge != null && view.TankLevel != building.waterStock)
+                {
+                    view.TankLevel = building.waterStock;
+                    float ratio = building.waterStock / (float)ColonyDevelopment.WaterCapacity;
+                    view.TankGauge.transform.localScale = new Vector3(0.52f, 0.05f + 0.38f * ratio, 0.52f);
+                    Tint(view.TankGauge, building.waterStock > 0
+                        ? new Color(0.13f, 0.77f, 0.94f) : new Color(0.95f, 0.34f, 0.13f));
+                }
 
                 float wx = cellOrigin.x + footprint.X * cellSize;
                 float wz = cellOrigin.z + footprint.Z * cellSize;
@@ -674,11 +687,11 @@ namespace ColonyPrototype
                     body.transform.position = target;
                     Tint(body, PersonColor(person.job, person.resting));
 
-                    Renderer cargo = Box("Food cargo", body.transform);
+                    Renderer cargo = Box("Cargo", body.transform);
                     cargo.transform.localPosition = new Vector3(0.65f, 0.06f, 0);
                     cargo.transform.localScale = new Vector3(0.8f, 0.52f, 0.85f);
                     Tint(cargo, new Color(0.91f, 0.53f, 0.19f));
-                    view = new PersonView(body, cargo.gameObject, target, person.job, person.resting);
+                    view = new PersonView(body, cargo, target, person.job, person.resting);
                     people.Add(person.id, view);
                 }
 
@@ -694,7 +707,13 @@ namespace ColonyPrototype
                     Tint(view.Body, PersonColor(person.job, person.resting));
                 }
 
-                view.Cargo.SetActive(person.cargo > 0);
+                bool water = person.cargoKind == ColonyCargo.Water;
+                if (view.WaterLoad != water)
+                {
+                    view.WaterLoad = water;
+                    Tint(view.Cargo, water ? new Color(0.1f, 0.85f, 1f) : new Color(0.91f, 0.53f, 0.19f));
+                }
+                view.Cargo.gameObject.SetActive(person.cargo > 0);
             }
 
             removedPeople.Clear();
@@ -961,16 +980,18 @@ namespace ColonyPrototype
             PlaceBox(marker, bottom, new Vector3(0.48f, height, 0.32f * cellSize));
         }
 
-        private BuildingView CreateBuilding(BuildingKind kind, ColonyFootprint footprint)
+        private BuildingView CreateBuilding(BuildingKind kind, ColonyFootprint footprint, bool surfaceFoundation)
         {
             var building = new GameObject($"{kind} {footprint.X:F2},{footprint.Z:F2}");
             building.transform.SetParent(root, false);
             Vector3 groundPos = FootprintGround(footprint);
-            Renderer foundation = Box("Foundation", building.transform);
+            if (surfaceFoundation)
+                groundPos.y += ColonyDevelopment.GetBuilding(kind).HeavyPlatform ? 0.095f : 0.055f;
+            Renderer foundation = Box(surfaceFoundation ? "Surface base" : "Foundation", building.transform);
             float padDepth = kind == BuildingKind.Road ? 0.18f : 0.55f;
             PlaceBox(foundation, groundPos - Vector3.up * padDepth,
                 new Vector3(footprint.Width * cellSize - 0.02f, padDepth + 0.02f, footprint.Depth * cellSize - 0.02f));
-            Tint(foundation, new Color(0.36f, 0.34f, 0.33f));
+            Tint(foundation, surfaceFoundation ? SurfacePadColor : new Color(0.36f, 0.34f, 0.33f));
             Renderer entrance = Box("Delivery threshold", building.transform);
             PlaceEntry(entrance, footprint, groundPos.y - 0.06f, 0.112f);
             Tint(entrance, new Color(0.96f, 0.70f, 0.23f));
@@ -1005,12 +1026,12 @@ namespace ColonyPrototype
             if (stage == 3)
             {
                 size.y = 0.04f;
-                tint = new Color(0.39f, 0.55f, 0.61f);
+                tint = building.surfaceFoundation ? SurfacePadColor : new Color(0.39f, 0.55f, 0.61f);
             }
             else if (stage == 0)
             {
                 size.y = 0.08f;
-                tint = new Color(0.59f, 0.52f, 0.40f);
+                tint = building.surfaceFoundation ? SurfacePadColor : new Color(0.59f, 0.52f, 0.40f);
             }
             else if (stage == 1)
             {
@@ -1070,6 +1091,13 @@ namespace ColonyPrototype
                     }
                     return;
                 case BuildingKind.Quarry:
+                    Vector3 tank = new Vector3(size.x * 0.34f, size.y, -size.z * 0.3f);
+                    Part("Water tank", tank.x, tank.y, tank.z, 0.68f, 0.3f, 0.68f, dark);
+                    view.TankGauge = Box("Water level", view.Root.transform);
+                    view.TankGauge.transform.rotation = facing;
+                    view.TankGauge.transform.position = view.Ground + facing * tank + Vector3.up * 0.3f;
+                    view.Parts.Add(new Bounds(view.TankGauge.transform.position, new Vector3(0.52f, 0.43f, 0.52f)));
+                    view.Bounds.Encapsulate(view.Parts[view.Parts.Count - 1]);
                     for (int i = 0; i < 3; i++)
                     {
                         float depth = size.z * (0.50f - i * 0.14f);
@@ -1184,6 +1212,7 @@ namespace ColonyPrototype
                 case ColonyJob.Garrison: return GarrisonColor;
                 case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);
                 case ColonyJob.IndustryCourier: return new Color(0.68f, 0.64f, 0.92f);
+                case ColonyJob.WaterCourier: return new Color(0.24f, 0.55f, 0.92f);
                 case ColonyJob.Builder: return RaidWarningColor;
                 case ColonyJob.Processor: return new Color(0.76f, 0.56f, 0.82f);
                 case ColonyJob.Industry: return new Color(0.84f, 0.68f, 0.48f);

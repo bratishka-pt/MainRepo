@@ -61,6 +61,10 @@ namespace ColonyPrototype
         private readonly List<Vector2> visibilityEmitters = new List<Vector2>();
 
         private GeneratedTerrainData generated;
+        private ColonyRiver river;
+        private readonly List<ColonyTrail> riverBanks = new List<ColonyTrail>();
+        public IReadOnlyList<ColonyTrail> RiverBanks => riverBanks;
+        public int RiverLayout => river != null ? river.Layout : -1;
         private float[] currentMeters;
         private float[,] brushPatch;
         private float[] cachedSlopeDeg;
@@ -241,13 +245,16 @@ namespace ColonyPrototype
                 tex.anisoLevel = minAniso;
         }
 
-        public void Generate(int seed, Vector2 startWorldPos, IReadOnlyList<TerrainDeltaEntry> savedDeltas = null)
+        public void Generate(int seed, Vector2 startWorldPos, IReadOnlyList<TerrainDeltaEntry> savedDeltas = null,
+            int riverLayout = 0, ColonyState existingColony = null)
         {
             ClearProps();
             heightDeltas.Clear();
             stampedBuildingMasks.Clear();
 
             generated = ColonyTerrainGenerator.Generate(Settings, seed, startWorldPos);
+            river = ColonyRiver.Create(generated, Settings.startFlatRadius, riverLayout, existingColony, savedDeltas,
+                new Vector2(cellOriginX, cellOriginZ), cellSize);
             int res = generated.Resolution;
             int total = res * res;
 
@@ -272,6 +279,7 @@ namespace ColonyPrototype
                 }
             }
 
+            CollectRiverBanks();
             cachedSlopeDeg = new float[total];
             RecomputeSlopes(0, res - 1, 0, res - 1);
 
@@ -426,7 +434,18 @@ namespace ColonyPrototype
             float step = generated.MapSize / (generated.Resolution - 1);
             int ix = Mathf.Clamp(Mathf.RoundToInt((worldX - generated.TerrainOrigin.x) / step), 0, generated.Resolution - 1);
             int iz = Mathf.Clamp(Mathf.RoundToInt((worldZ - generated.TerrainOrigin.z) / step), 0, generated.Resolution - 1);
-            return generated.FeatureMask[iz * generated.Resolution + ix];
+            TerrainFeatureFlags flags = generated.FeatureMask[iz * generated.Resolution + ix];
+            // Avoid sending a carrier ankle-deep into the river when heightmap vertices are
+            // farther apart than movement cells. Match the interpolated bed to the water surface.
+            if (river != null && (flags & (TerrainFeatureFlags.Water | TerrainFeatureFlags.MoistGround)) != 0 &&
+                river.TryLevel(new Vector2(worldX, worldZ), out float waterY))
+            {
+                if (SampleHeightWorld(worldX, worldZ) <= waterY)
+                    flags |= TerrainFeatureFlags.Water;
+                else
+                    flags &= ~TerrainFeatureFlags.Water;
+            }
+            return flags;
         }
 
         public bool IsInsidePlayableWorld(float worldX, float worldZ)
@@ -442,6 +461,43 @@ namespace ColonyPrototype
             float wx = cellOriginX + cellX * cellSize;
             float wz = cellOriginZ + cellZ * cellSize;
             return IsInsidePlayableWorld(wx, wz);
+        }
+
+        // The wet channel is protected by ValidateTerraform. Blocked land cells are checked
+        // by the pathfinder on each new route, including after a raid or terrain edit.
+        private void CollectRiverBanks()
+        {
+            riverBanks.Clear();
+            if (river == null) return;
+            int cx = Mathf.RoundToInt((river.Center.x - cellOriginX) / cellSize);
+            int cz = Mathf.RoundToInt((river.Center.y - cellOriginZ) / cellSize);
+            int radius = Mathf.CeilToInt(ColonyRiver.BoundsRadius / cellSize);
+            bool Water(float x, float z) => (SampleFeaturesWorld(x, z) & TerrainFeatureFlags.Water) != 0;
+            for (int z = cz - radius; z <= cz + radius; z++)
+            {
+                for (int x = cx - radius; x <= cx + radius; x++)
+                {
+                    float wx = cellOriginX + x * cellSize, wz = cellOriginZ + z * cellSize;
+                    if (!river.NearChannel(new Vector2(wx, wz)) || Water(wx, wz))
+                        continue;
+                    if (Water(wx - cellSize, wz) || Water(wx + cellSize, wz) ||
+                        Water(wx, wz - cellSize) || Water(wx, wz + cellSize))
+                        riverBanks.Add(new ColonyTrail { x = x, z = z });
+                }
+            }
+        }
+
+        internal string RiverDistance(ColonyFootprint lot)
+        {
+            if (riverBanks.Count == 0) return "Река недоступна";
+            float nearest = float.MaxValue;
+            int x = lot.EntranceX, z = lot.EntranceZ;
+            foreach (ColonyTrail bank in riverBanks)
+            {
+                float dx = bank.x - x, dz = bank.z - z;
+                nearest = Mathf.Min(nearest, dx * dx + dz * dz);
+            }
+            return $"До берега по прямой · {Mathf.CeilToInt(Mathf.Sqrt(nearest) * cellSize)} м";
         }
 
         public bool IsCellImpassable(int cellX, int cellZ)
@@ -1226,6 +1282,21 @@ namespace ColonyPrototype
 
         private void SpawnPondsAndRocks()
         {
+            if (river != null)
+            {
+                var channel = new GameObject("Argyrea river") { layer = 2 };
+                channel.transform.SetParent(propRoot, false);
+                channel.transform.position = new Vector3(river.Center.x, 0f, river.Center.y);
+                channel.AddComponent<MeshFilter>().sharedMesh = river.WaterMesh();
+                MeshRenderer water = channel.AddComponent<MeshRenderer>();
+                water.sharedMaterial = waterMaterial;
+                water.shadowCastingMode = ShadowCastingMode.Off;
+                propBlock.Clear();
+                propBlock.SetColor(BaseColorId, new Color(0.30f, 0.78f, 0.76f, 0.9f));
+                water.SetPropertyBlock(propBlock);
+                pondObjects.Add((channel, river.Center, ColonyRiver.BoundsRadius));
+            }
+
             for (int i = 0; i < generated.Ponds.Count; i++)
             {
                 PondPlacement p = generated.Ponds[i];

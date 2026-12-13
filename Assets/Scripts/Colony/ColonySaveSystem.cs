@@ -26,6 +26,7 @@ namespace ColonyPrototype
         public int buildingCount;
 
         public int terrainSeed;
+        public int riverLayout;
         public int terrainGeneratorVersion;
         public string baseHeightChecksumHex;
         public List<TerrainDeltaEntry> terrainDeltas = new List<TerrainDeltaEntry>();
@@ -69,7 +70,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 4;
+        public const int CurrentFormatVersion = 6;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -207,6 +208,10 @@ namespace ColonyPrototype
                     return false;
                 }
 
+                // Earlier sites have the original work budget and always use a conventional foundation.
+                if (parsed.saveFormatVersion < 5)
+                    foreach (ColonyBuilding site in parsed.colonyState.buildings)
+                        site.surfaceFoundation = false;
                 if (parsed.saveFormatVersion < 4 || parsed.colonyState.soil == null)
                     parsed.colonyState.soil = new ColonySoilState();
                 if (parsed.saveFormatVersion < 3)

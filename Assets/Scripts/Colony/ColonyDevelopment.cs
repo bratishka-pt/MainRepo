@@ -6,11 +6,14 @@ namespace ColonyPrototype
     public enum ResearchKind
     {
         FortifiedPositions, FieldPacks, ModularAssembly, EnrichedFood,
-        LocalMaterials, Metallurgy, MachineTools, Mechanization, Electrification, Automation
+        LocalMaterials, Metallurgy, MachineTools, Mechanization, Electrification, Automation,
+        // Existing save files store the enum positions as bits in researchMask.
+        SupportSlabs, ReinforcedPlatforms
     }
 
     public interface IColonyTerrainQuery
     {
+        System.Collections.Generic.IReadOnlyList<ColonyTrail> RiverBanks { get; }
         bool IsCellInsidePlayable(int cellX, int cellZ);
         bool IsCellImpassable(int cellX, int cellZ);
         bool TryGetSilverCover(int cellX, int cellZ, out float meters);
@@ -101,11 +104,17 @@ namespace ColonyPrototype
         internal readonly int Depth;
         internal readonly float HeightInPeople;
         internal readonly int ExcavationCm;
+        internal readonly ResearchKind SurfaceDrawing;
 
-        internal int TotalWork => FoundationWork + AssemblyWork;
+        internal bool HeavyPlatform => SurfaceDrawing == ResearchKind.ReinforcedPlatforms;
+        internal string SurfaceName => HeavyPlatform ? "Усиленная платформа" : "Опорная плита";
+        internal int ExtraWork => HeavyPlatform ? ColonyDevelopment.PlatformWork : ColonyDevelopment.SlabWork;
+        internal int WorkRequired(bool surface) => FoundationWork + AssemblyWork + (surface ? ExtraWork : 0);
+        internal int CutDepthCm(bool surface) => surface ? 0 : ExcavationCm;
 
         internal BuildingPlan(string name, int materials, int crewLimit, int foundationWork, int assemblyWork,
-            int width, int depth, float heightInPeople, int excavationCm, ResearchKind? requires = null, int metal = 0)
+            int width, int depth, float heightInPeople, int excavationCm, ResearchKind? requires = null, int metal = 0,
+            ResearchKind surfaceDrawing = ResearchKind.SupportSlabs)
         {
             Name = name;
             Materials = materials;
@@ -118,6 +127,7 @@ namespace ColonyPrototype
             Depth = depth;
             HeightInPeople = heightInPeople;
             ExcavationCm = excavationCm;
+            SurfaceDrawing = surfaceDrawing;
         }
     }
 
@@ -170,6 +180,8 @@ namespace ColonyPrototype
     internal static class ColonyDevelopment
     {
         private const int MaxBuildings = 160;
+        internal const int SlabWork = 4;
+        internal const int PlatformWork = 8;
         private static readonly ColonyFootprint Landing =
             new ColonyFootprint(ColonyLogistics.LandingX, ColonyLogistics.LandingZ);
 
@@ -182,10 +194,13 @@ namespace ColonyPrototype
             new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f, 5),
             new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, 25, ResearchKind.EnrichedFood),
             new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f, 10),
-            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, 75, ResearchKind.LocalMaterials),
+            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, 75, ResearchKind.LocalMaterials,
+                surfaceDrawing: ResearchKind.ReinforcedPlatforms),
             new BuildingPlan("Мастерская", 3, 1, 4, 6, 3, 3, 2.4f, 30, ResearchKind.LocalMaterials),
-            new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, 60, ResearchKind.Metallurgy),
-            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, 55, ResearchKind.Electrification, metal: 4),
+            new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, 60, ResearchKind.Metallurgy,
+                surfaceDrawing: ResearchKind.ReinforcedPlatforms),
+            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, 55, ResearchKind.Electrification, metal: 4,
+                surfaceDrawing: ResearchKind.ReinforcedPlatforms),
             new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f, 10)
         };
 
@@ -211,9 +226,18 @@ namespace ColonyPrototype
             new ResearchPlan("Электрификация", "Открывает ветроустановку. С техником она даёт 2 ед. мощности.",
                 ResearchKind.Mechanization, 4, site: BuildingKind.Workshop, materials: 6, metal: 5),
             new ResearchPlan("Автоматизация", "Мощность ускоряет оснащённые мастерские и литейные. При отключении они работают вручную.",
-                ResearchKind.Electrification, 5, site: BuildingKind.Workshop, materials: 8, metal: 6, requiresPower: true)
+                ResearchKind.Electrification, 5, site: BuildingKind.Workshop, materials: 8, metal: 6, requiresPower: true),
+
+            new ResearchPlan("Опорные плиты",
+                $"Плиты подходят для блокпоста, мастерской, пищевого пресса, жилья, фермы, бюро и модуля отдыха. Один строитель при 100% скорости тратит на монтаж ещё {SlabWork} с.",
+                null, 1, isDrawing: true),
+            new ResearchPlan("Усиленные платформы",
+                $"Платформы подходят для участка добычи, литейной и ветроустановки. Один строитель при 100% скорости тратит на монтаж ещё {PlatformWork} с.",
+                ResearchKind.SupportSlabs, 2, isDrawing: true)
         };
 
+        internal const int WaterCapacity = 8;
+        internal const int WaterReorder = 4;
         internal const int WorkshopRawCost = 2;
         internal const int FoundryRawCost = 2;
         internal const int PowerPerGenerator = 2;
@@ -242,10 +266,19 @@ namespace ColonyPrototype
 
         internal static string IndustryStage(ColonyState state)
         {
-            for (int i = Research.Length - 1; i >= (int)ResearchKind.LocalMaterials; i--)
+            // The foundation drawings form a separate branch, independent of industry.
+            for (int i = (int)ResearchKind.Automation; i >= (int)ResearchKind.LocalMaterials; i--)
                 if (state.HasResearch((ResearchKind)i))
                     return Research[i].Name;
             return "Высадка";
+        }
+
+        internal static bool AllDrawingsReady(ColonyState state)
+        {
+            for (int i = 0; i < Research.Length; i++)
+                if (Research[i].IsDrawing && !state.HasResearch((ResearchKind)i))
+                    return false;
+            return true;
         }
 
         internal static string ResearchRequirement(ColonyState state, ResearchPlan plan)
@@ -320,7 +353,7 @@ namespace ColonyPrototype
         }
 
         internal static string PlacementError(ColonyState state, BuildingKind kind, ColonyFootprint footprint,
-            IColonyTerrainQuery terrain = null, bool checkVisibility = true)
+            bool surfaceFoundation, IColonyTerrainQuery terrain = null, bool checkVisibility = true)
         {
             BuildingPlan plan = GetBuilding(kind);
             if (plan == null)
@@ -340,6 +373,8 @@ namespace ColonyPrototype
                 return required.IsDrawing ? $"Сначала подготовьте чертёж «{required.Name}»."
                     : $"Сначала внедрите «{required.Name}».";
             }
+            if (surfaceFoundation && !state.HasResearch(plan.SurfaceDrawing))
+                return $"Для строительства без выемки нужен чертёж «{GetResearch(plan.SurfaceDrawing).Name}».";
             if (state.buildings.Count >= MaxBuildings)
                 return "Достигнут предел построек сценария.";
             if (footprint.Overlaps(Landing) || state.buildings.Exists(building => footprint.Overlaps(building.Footprint)))

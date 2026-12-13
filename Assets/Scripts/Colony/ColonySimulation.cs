@@ -33,6 +33,7 @@ namespace ColonyPrototype
     {
         public CommandKind kind;
         public BuildingKind building;
+        public bool surfaceFoundation;
         public int x;
         public int z;
         public bool freePlacement;
@@ -56,12 +57,17 @@ namespace ColonyPrototype
         public float positionZ;
         public int foodStock;
         public int rawStock;
+        public int waterStock;
+        public bool waterCourierAssigned;
+        public string waterStatus;
         public int productStock;
         public int assignedWorkers;
         public int residents;
         public float workLeft;
         public int builders;
         public int buildersPresent;
+        // The build order fixes the foundation. Later drawings never change existing projects.
+        public bool surfaceFoundation;
         public bool silverRisk;
         // Reserved stock stays at the ship until a carrier loads it.
         public int reservedMaterials;
@@ -76,7 +82,9 @@ namespace ColonyPrototype
         // Pre-door saves keep the occupied rectangle even when a side entrance is needed.
         public int legacyDoorTurns;
 
-        public bool IsBlueprint => workLeft >= ColonyDevelopment.GetBuilding(kind).TotalWork;
+        internal int TotalWork => ColonyDevelopment.GetBuilding(kind).WorkRequired(surfaceFoundation);
+        internal int ExcavationCm => ColonyDevelopment.GetBuilding(kind).CutDepthCm(surfaceFoundation);
+        public bool IsBlueprint => workLeft >= TotalWork;
         public int DemolitionCost => IsBlueprint ? 0 : ColonyDevelopment.GetBuilding(kind).Materials / 2;
         public bool IsComplete => workLeft <= 0f;
         public bool HasConstructionSupplies
@@ -84,7 +92,7 @@ namespace ColonyPrototype
             get
             {
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(kind);
-                return workLeft < plan.TotalWork ||
+                return !IsBlueprint ||
                     (deliveredMaterials >= plan.Materials && deliveredMetal >= plan.Metal);
             }
         }
@@ -128,6 +136,7 @@ namespace ColonyPrototype
     {
         public int materialsIn, materialsOut;
         public int rawMaterialsIn, rawMaterialsOut;
+        public int waterIn, waterOut;
         public int metalIn, metalOut;
         public int blueprintsIn, blueprintsOut;
         public int wasteInFifths, wasteOutFifths;
@@ -180,6 +189,7 @@ namespace ColonyPrototype
         public int garrisonReturning;
         public int courierWorkers;
         public int industryCourierWorkers;
+        public int waterCouriers;
         public int constructionWorkers;
         public int farmCapacity;
         public int processorCapacity;
@@ -266,6 +276,7 @@ namespace ColonyPrototype
         private readonly ColonyLogistics logistics;
         private readonly ColonyCombat combat;
         private readonly SoilSurvey foundation = new SoilSurvey();
+        private const string DryMiningWarning = "Сухая добыча подняла серебряную пыль. Доставьте воду с реки.";
         private const string DustWarning = "Вскрыта серебряная корка. Жители обходят опасное облако пыли.";
         private int nextBuildingId;
         private int growthProgress;
@@ -303,7 +314,7 @@ namespace ColonyPrototype
             foreach (ColonyBuilding site in State.buildings)
             {
                 if (!site.IsBlueprint) continue;
-                foundation.Foundation(State.soil, terrain, site.Footprint, ColonyDevelopment.GetBuilding(site.kind));
+                foundation.Foundation(State.soil, terrain, site.Footprint, site.ExcavationCm);
                 site.silverRisk = foundation.Hazard;
             }
         }
@@ -312,9 +323,14 @@ namespace ColonyPrototype
         {
             if (!State.soil.Fracture(survey))
                 return;
+            NotifyDust(DustWarning);
+        }
+
+        private void NotifyDust(string message)
+        {
             logistics.RefreshDustObstacles();
             logistics.ExposeToDust();
-            State.eventText = DustWarning;
+            State.eventText = message;
         }
 
         internal ColonySimulationSnapshot CaptureRuntimeSnapshot() => new ColonySimulationSnapshot
@@ -381,6 +397,10 @@ namespace ColonyPrototype
                 logistics.RestoreSnapshot(null);
             }
             logistics.RefreshDustObstacles();
+            // Saves from before wet mining have no carrier slots yet.
+            if (State.waterCouriers == 0 && State.freeColonists > 0 && State.buildings.Exists(b =>
+                b.kind == BuildingKind.Quarry && b.IsComplete && b.assignedWorkers > 0))
+                ReassignWorkers();
             RefreshPlannedCuts();
             UpdateStatus();
         }
@@ -452,7 +472,7 @@ namespace ColonyPrototype
             if (dusty && State.soil.Advance(seconds))
             {
                 logistics.RefreshDustObstacles();
-                if (State.soil.clouds.Count == 0 && State.eventText == DustWarning)
+                if (State.soil.clouds.Count == 0 && (State.eventText == DustWarning || State.eventText == DryMiningWarning))
                     State.eventText = "Серебряная пыль рассеялась. Открытые работы можно продолжать.";
             }
             // Credit only staff already at their desks at the start of this movement step.
@@ -548,7 +568,7 @@ namespace ColonyPrototype
             ColonyFootprint footprint = ColonyFootprint.At(plan,
                 command.freePlacement ? command.positionX : command.x,
                 command.freePlacement ? command.positionZ : command.z, !command.freePlacement, command.quarterTurns);
-            error = ColonyDevelopment.PlacementError(State, command.building, footprint, terrain);
+            error = ColonyDevelopment.PlacementError(State, command.building, footprint, command.surfaceFoundation, terrain);
             if (error != null)
                 return false;
 
@@ -561,7 +581,7 @@ namespace ColonyPrototype
                 State.population -= HousingResidents;
                 State.today.residentsOut += HousingResidents;
             }
-            foundation.Foundation(State.soil, terrain, footprint, plan);
+            foundation.Foundation(State.soil, terrain, footprint, plan.CutDepthCm(command.surfaceFoundation));
             State.buildings.Add(new ColonyBuilding
             {
                 id = ++nextBuildingId,
@@ -574,8 +594,9 @@ namespace ColonyPrototype
                 positionZ = footprint.Z,
                 reservedMaterials = plan.Materials,
                 reservedMetal = plan.Metal,
+                surfaceFoundation = command.surfaceFoundation,
                 silverRisk = foundation.Hazard,
-                workLeft = plan.TotalWork
+                workLeft = plan.WorkRequired(command.surfaceFoundation)
             });
             ReassignWorkers();
             return Accept(out error);
@@ -649,13 +670,13 @@ namespace ColonyPrototype
                 if (present == 0 || !building.HasConstructionSupplies)
                     continue;
 
-                // The first foundation step excavates the lot. An unstaffed plan never disturbs soil.
-                bool firstCut = building.IsBlueprint;
+                // A surface foundation is assembled on top of the crust, even on a previously thinned lot.
+                bool firstCut = building.IsBlueprint && building.ExcavationCm > 0;
                 building.workLeft = Math.Max(0f, building.workLeft - present * seconds * workRate);
                 changed = true;
                 if (firstCut)
                 {
-                    foundation.Foundation(State.soil, terrain, building.Footprint, ColonyDevelopment.GetBuilding(building.kind));
+                    foundation.Foundation(State.soil, terrain, building.Footprint, building.ExcavationCm);
                     building.silverRisk = false;
                     if (foundation.Hazard)
                     {
@@ -801,11 +822,25 @@ namespace ColonyPrototype
                 State.industryCourierWorkers = 1;
                 available--;
             }
+            // Water runs use spare residents and cannot take the regular industrial carrier.
+            State.waterCouriers = 0;
+            foreach (ColonyBuilding site in State.buildings)
+            {
+                if (site.kind != BuildingKind.Quarry) continue;
+                site.waterCourierAssigned = site.IsComplete && site.assignedWorkers > 0 && available > 0;
+                if (!site.waterCourierAssigned)
+                {
+                    site.waterStatus = null;
+                    continue;
+                }
+                available--;
+                State.waterCouriers++;
+            }
             farmCrew += Math.Min(State.farmCapacity - farmCrew, available);
 
             State.farmWorkers = farmCrew;
             State.garrisonWorkers = postCrew + deployed;
-            State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers
+            State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers - State.waterCouriers
                 - State.farmWorkers - State.garrisonWorkers - State.constructionWorkers
                 - State.processorWorkers - State.industryWorkers - designers;
 
@@ -1039,12 +1074,23 @@ namespace ColonyPrototype
         {
             foreach (ColonyBuilding building in State.buildings)
             {
-                if (building.kind != BuildingKind.Quarry || building.industryWorkersPresent == 0)
+                if (building.kind != BuildingKind.Quarry || building.industryWorkersPresent == 0 ||
+                    State.soil.DustAt(building.Footprint) > 0f)
                     continue;
 
                 int output = ColonyDevelopment.QuarryOutput(State);
                 building.rawStock += output;
                 State.today.rawMaterialsIn += output;
+                if (building.waterStock > 0)
+                {
+                    building.waterStock--;
+                    State.today.waterOut++;
+                }
+                else
+                {
+                    State.soil.EmitMiningDust(building.Footprint);
+                    NotifyDust(DryMiningWarning);
+                }
             }
 
             int power = State.HasResearch(ResearchKind.Automation) ? State.industryPower : 0;

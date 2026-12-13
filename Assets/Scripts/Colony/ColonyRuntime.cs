@@ -12,7 +12,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 16;
+        private const int ProtocolVersion = 18;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -35,6 +35,7 @@ namespace ColonyPrototype
             public string error;
             public float resumeLockSeconds;
             public int terrainSeed;
+            public int riverLayout;
             public List<TerrainDeltaEntry> terrainDeltas;
         }
 
@@ -72,6 +73,7 @@ namespace ColonyPrototype
         public string Status { get; private set; } = "";
         public string ToolHoverHint { get; private set; } = "";
         public string SoilHint { get; private set; } = "";
+        public string WaterHint { get; private set; } = "";
         public bool SoilHazard => previewSoil.Hazard;
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected;
@@ -81,6 +83,7 @@ namespace ColonyPrototype
         public bool IsTerraforming => ActiveTerraform != TerraformMode.None;
         public bool SnapToGrid { get; private set; }
         public int PlacementTurns { get; private set; }
+        public bool SurfaceFoundation { get; private set; }
         public bool IsEscapeMenuOpen { get; private set; }
         public bool CanSaveOrLoad => mode == Mode.Solo || mode == Mode.Host;
         public int SaveSlotCount => WorldSettings != null ? WorldSettings.saveSlotCount : 10;
@@ -215,6 +218,8 @@ namespace ColonyPrototype
             map?.HideTerraformPreview();
             SelectedBuilding = kind;
             PlacementTurns = 0;
+            SurfaceFoundation = false;
+            SoilHint = "";
             IsPlacing = true;
             ToolHoverHint = "";
             ClearSelection();
@@ -264,6 +269,7 @@ namespace ColonyPrototype
         {
             IsDemolishing = false;
             IsPlacing = false;
+            SurfaceFoundation = false;
             ActiveTerraform = TerraformMode.None;
             ToolHoverHint = "";
             SoilHint = "";
@@ -272,6 +278,15 @@ namespace ColonyPrototype
         }
 
         public void ToggleGrid() => SnapToGrid = !SnapToGrid;
+
+        internal void ToggleFoundation()
+        {
+            if (!IsPlacing || State == null || State.ended || Role == ColonyRole.Military)
+                return;
+            BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
+            if (SurfaceFoundation || State.HasResearch(plan.SurfaceDrawing))
+                SurfaceFoundation = !SurfaceFoundation;
+        }
 
         internal void InspectOccupant(int buildingId, int personId)
         {
@@ -340,6 +355,7 @@ namespace ColonyPrototype
                 population = State.population,
                 buildingCount = State.buildings.Count,
                 terrainSeed = terrainSystem.Seed,
+                riverLayout = terrainSystem.RiverLayout,
                 terrainGeneratorVersion = terrainSystem.GeneratorVersion,
                 baseHeightChecksumHex = terrainSystem.BaseHeightChecksum.ToString("X16"),
                 terrainDeltas = terrainSystem.ExportTerrainDeltas(),
@@ -394,7 +410,7 @@ namespace ColonyPrototype
                 map.Reset();
                 grid.ClearAll();
 
-                SetupTerrain(loaded.terrainSeed, loaded.terrainDeltas);
+                SetupTerrain(loaded.terrainSeed, loaded.terrainDeltas, loaded.riverLayout, loaded.colonyState);
                 terrainSystem.SetFogEnabled(true);
                 map.SetExtraExploredCenters(loaded.exploredVisibilityCenters);
 
@@ -486,10 +502,11 @@ namespace ColonyPrototype
             map.Render(State);
         }
 
-        private void SetupTerrain(int seed, IReadOnlyList<TerrainDeltaEntry> deltas)
+        private void SetupTerrain(int seed, IReadOnlyList<TerrainDeltaEntry> deltas,
+            int riverLayout = 0, ColonyState existingColony = null)
         {
             Vector3 landingWorld = grid.CellToWorld(new Vector2Int(ColonyLogistics.LandingX, ColonyLogistics.LandingZ));
-            terrainSystem.Generate(seed, new Vector2(landingWorld.x, landingWorld.z), deltas);
+            terrainSystem.Generate(seed, new Vector2(landingWorld.x, landingWorld.z), deltas, riverLayout, existingColony);
 
             Vector2 playableMin = terrainSystem.PlayableWorldMin;
             Vector2 playableMax = terrainSystem.PlayableWorldMax;
@@ -599,6 +616,7 @@ namespace ColonyPrototype
                     guestRole = GuestRole,
                     resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup),
                     terrainSeed = terrainSystem.Seed,
+                    riverLayout = terrainSystem.RiverLayout,
                     terrainDeltas = terrainSystem.ExportTerrainDeltas()
                 });
         }
@@ -752,13 +770,13 @@ namespace ColonyPrototype
                 {
                     if (message.guestRole != ColonyRole.Civilian && message.guestRole != ColonyRole.Military)
                         return;
-                    if (State == null || guestTerrainSeed != message.terrainSeed ||
+                    if (State == null || guestTerrainSeed != message.terrainSeed || terrainSystem.RiverLayout != message.riverLayout ||
                         State.soil.terrainRevision != message.state.soil.terrainRevision ||
                         (message.terrainDeltas != null && message.terrainDeltas.Count != terrainSystem.ModifiedVertexCount))
                     {
                         bool firstInit = State == null;
                         guestTerrainSeed = message.terrainSeed;
-                        SetupTerrain(message.terrainSeed, message.terrainDeltas);
+                        SetupTerrain(message.terrainSeed, message.terrainDeltas, message.riverLayout);
                         if (firstInit)
                             PositionCameraAtStart();
                     }
@@ -778,6 +796,7 @@ namespace ColonyPrototype
         private void UpdateMapInput()
         {
             SoilHint = "";
+            WaterHint = "";
             if (cameraMovement.IsFreelyRotating)
             {
                 map.HidePreview();
@@ -786,8 +805,13 @@ namespace ColonyPrototype
                 return;
             }
 
-            if (IsPlacing && !State.ended && !hud.IsResearchOpen && Input.GetKeyDown(KeyCode.R))
-                PlacementTurns = (PlacementTurns + 1) % 4;
+            if (IsPlacing && !State.ended && !hud.IsResearchOpen)
+            {
+                if (Input.GetKeyDown(KeyCode.R))
+                    PlacementTurns = (PlacementTurns + 1) % 4;
+                if (Input.GetKeyDown(KeyCode.F))
+                    ToggleFoundation();
+            }
 
             Vector3 pointer = Input.mousePosition;
             if (hud.IsOverPanel(pointer))
@@ -891,15 +915,24 @@ namespace ColonyPrototype
                 return;
             }
 
-            string placementError = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint, terrainSystem);
+            string placementError = ColonyDevelopment.PlacementError(State, SelectedBuilding, footprint,
+                SurfaceFoundation, terrainSystem);
             bool canPlace = placementError == null;
             ToolHoverHint = placementError ?? "";
-            map.ShowPreview(footprint, SelectedBuilding, canPlace);
+            map.ShowPreview(footprint, SelectedBuilding, canPlace, SurfaceFoundation);
             if (canPlace)
             {
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
-                previewSoil.Foundation(State.soil, terrainSystem, footprint, plan);
-                SoilHint = $"Выемка {plan.ExcavationCm} см · {previewSoil.Describe(State)}";
+                if (SelectedBuilding == BuildingKind.Quarry)
+                    WaterHint = terrainSystem.RiverDistance(footprint);
+                int depth = plan.CutDepthCm(SurfaceFoundation);
+                previewSoil.Foundation(State.soil, terrainSystem, footprint, depth);
+                string baseInfo = SurfaceFoundation ? $"{plan.SurfaceName} · +{plan.ExtraWork} чел.·с" : $"Выемка {depth} см";
+                SoilHint = $"{baseInfo} · {previewSoil.Describe(State)}";
+                if (previewSoil.Hazard)
+                    SoilHint += State.HasResearch(plan.SurfaceDrawing)
+                        ? " · F — без выемки"
+                        : $" · без выемки по чертежу «{ColonyDevelopment.GetResearch(plan.SurfaceDrawing).Name}»";
                 map.ShowSoilPreview(previewSoil);
             }
             if (clicked)
@@ -907,6 +940,7 @@ namespace ColonyPrototype
                 {
                     kind = CommandKind.Place,
                     building = SelectedBuilding,
+                    surfaceFoundation = SurfaceFoundation,
                     quarterTurns = PlacementTurns,
                     x = Mathf.FloorToInt(footprint.X),
                     z = Mathf.FloorToInt(footprint.Z),
