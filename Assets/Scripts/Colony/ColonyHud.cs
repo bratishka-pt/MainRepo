@@ -16,6 +16,9 @@ namespace ColonyPrototype
         private bool compactLeft;
         private bool compactRight;
         private Vector2 detailScroll;
+        private int lastPersonId;
+        private int lastBuildingId;
+        private bool expandedDetail;
         private GUIStyle centered;
         private GUIStyle positive;
         private static readonly Color Panel = new Color(0.11f, 0.15f, 0.17f, 0.97f);
@@ -29,7 +32,7 @@ namespace ColonyPrototype
         private static readonly BuildingKind[] Buildable =
         {
             BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Outpost, BuildingKind.Recreation, BuildingKind.BrickPress,
-            BuildingKind.Quarry, BuildingKind.Workshop, BuildingKind.Foundry, BuildingKind.WindGenerator
+            BuildingKind.DesignOffice, BuildingKind.Quarry, BuildingKind.Workshop, BuildingKind.Foundry, BuildingKind.WindGenerator
         };
 
         private Vector2 leftScroll;
@@ -122,12 +125,12 @@ namespace ColonyPrototype
                     compactRight ? Mathf.Min(SidebarHeight, 202f) : SidebarHeight);
             }
         }
-        private static Rect DetailRect
+        private Rect DetailRect
         {
             get
             {
                 float width = Mathf.Min(374f, Screen.width - 2f * Margin);
-                float height = Mathf.Min(266f, SidebarHeight);
+                float height = Mathf.Min(expandedDetail ? 425f : 280f, SidebarHeight);
                 float y = Mathf.Max(Margin, FooterRect.yMin - height - Margin);
                 return new Rect((Screen.width - width) * 0.5f, y, width, height);
             }
@@ -152,6 +155,15 @@ namespace ColonyPrototype
             showingGame = game.IsInGame && state != null;
             escapeMenuOpen = showingGame && game.IsEscapeMenuOpen;
             ColonyPerson person = game.SelectedPerson;
+            expandedDetail = game.InspectedBuilding?.kind == BuildingKind.DesignOffice;
+            int personId = person?.id ?? 0;
+            int buildingId = game.InspectedBuilding?.id ?? 0;
+            if (lastPersonId != personId || lastBuildingId != buildingId)
+            {
+                detailScroll = Vector2.zero;
+                lastPersonId = personId;
+                lastBuildingId = buildingId;
+            }
             showingDetail = showingGame && !researchOpen && !escapeMenuOpen && (person != null || game.InspectingLanding || game.InspectedBuilding != null);
             pendingAction = null;
             if (!showingGame)
@@ -335,7 +347,7 @@ namespace ColonyPrototype
             if (GUILayout.Button(pauseLabel, button))
                 Send(game, CommandKind.TogglePause);
             GUI.enabled = wasEnabled;
-            if (GUILayout.Button("Технологии", button))
+            if (GUILayout.Button("Чертежи и технологии", button))
                 pendingAction = () => researchOpen = !researchOpen;
             if (GUILayout.Button("Меню", button))
                 pendingAction = game.Leave;
@@ -490,7 +502,7 @@ namespace ColonyPrototype
             bool selected = game.IsPlacing && game.SelectedBuilding == kind;
             string residents = kind == BuildingKind.Housing ? $" + {ColonySimulation.HousingResidents} жителей" : "";
             string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
-            if (GUILayout.Button($"{(selected ? "• " : "")}{plan.Name} · {plan.Materials} мат.{metal}{residents}", button))
+            if (GUILayout.Button($"{(selected ? "• " : "")}{plan.Name} · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{residents}", button))
                 pendingAction = () => game.SelectBuilding(kind);
             GUI.enabled = wasEnabled;
         }
@@ -507,7 +519,7 @@ namespace ColonyPrototype
                     continue;
 
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(project.kind);
-                string stage = project.IsBlueprint ? "Чертёж" : project.workLeft > plan.AssemblyWork ? "Фундамент" : "Сборка";
+                string stage = project.IsBlueprint ? "Подготовка" : project.workLeft > plan.AssemblyWork ? "Фундамент" : "Сборка";
                 int percent = Mathf.FloorToInt(100f * (1f - project.workLeft / plan.TotalWork));
                 GUILayout.Label($"{plan.Name} · {stage} {percent}%", body);
                 Rect progress = GUILayoutUtility.GetRect(0f, 4f, GUILayout.ExpandWidth(true));
@@ -666,7 +678,7 @@ namespace ColonyPrototype
                     string mode = game.SnapToGrid ? "по сетке" : "свободно";
                     string people = game.SelectedBuilding == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
                     string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
-                    hint = $"«{plan.Name}» · {plan.Materials} мат.{metal}{people} · {mode}. ЛКМ — заложить стройку, ПКМ — отменить.";
+                    hint = $"«{plan.Name}» · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{people} · {mode}. ЛКМ — заложить стройку, ПКМ — отменить.";
                     style = alert;
                 }
             }
@@ -709,7 +721,7 @@ namespace ColonyPrototype
                     GUILayout.Label($"За снос будет списано материалов · {price}.", alert);
                 bool enabled = GUI.enabled;
                 GUI.enabled = enabled && !game.State.ended && game.State.materials >= price;
-                if (DemolitionButton(building.IsBlueprint ? "Отменить чертёж" : $"Подтвердить снос · {price} мат."))
+                if (DemolitionButton(building.IsBlueprint ? "Отменить стройку" : $"Подтвердить снос · {price} мат."))
                     pendingAction = () => game.ConfirmDemolition(building.id, price);
                 GUI.enabled = enabled;
                 if (game.State.materials < price)
@@ -719,10 +731,14 @@ namespace ColonyPrototype
             {
                 GUILayout.Label($"{person.firstName} {person.lastName}", heading);
                 GUILayout.Label($"Возраст (лет) · {person.age}", body);
+                GUILayout.Label($"Образование · {person.EducationName}", body);
+                GUILayout.Label($"Подготовка чертежей · {person.DrawingSpeedPercent}%",
+                    person.DrawingSpeedPercent == 100 ? positive : body);
                 string wp = string.IsNullOrEmpty(person.workplace) ? "нет" : person.workplace;
                 GUILayout.Label($"Место работы · {wp}", body);
                 if (person.cargo > 0)
                     GUILayout.Label($"Груз · {ColonyLogistics.CargoName(person.cargoKind)} ({person.cargo} ед.)", body);
+                DrawPersonAssignment(game, person);
 
             }
             else if (game.InspectingLanding)
@@ -753,8 +769,15 @@ namespace ColonyPrototype
         {
             BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
             GUILayout.Label(plan.Name, heading);
+            ColonyFootprint lot = building.Footprint;
+            GUILayout.Label($"Размер в клетках · {lot.Width}×{lot.Depth}", quiet);
             if (!building.IsComplete)
                 DrawConstructionStatus(building, plan);
+            if (building.kind == BuildingKind.DesignOffice)
+            {
+                DrawOffice(game, building);
+                return;
+            }
             if (ColonyDevelopment.IsIndustry(building.kind))
             {
                 DrawIndustryDetails(game.State, building, plan);
@@ -805,6 +828,84 @@ namespace ColonyPrototype
                 GUILayout.Label($"Назначено работников · {building.assignedWorkers}", body);
             GUILayout.Label($"Расход · {input}", body);
             GUILayout.Label($"Выпуск · {output}", positive);
+        }
+
+        private void AssignButton(ColonyRuntime game, int officeId, int personId, string caption)
+        {
+            if (GUILayout.Button(caption, button))
+                pendingAction = () =>
+                {
+                    game.Send(new ColonyCommand { kind = CommandKind.AssignDesigner, buildingId = officeId, value = personId });
+                    detailScroll = Vector2.zero;
+                };
+        }
+
+        private void DrawPersonAssignment(ColonyRuntime game, ColonyPerson person)
+        {
+            if (game.Role == ColonyRole.Military || !CanSend(game, game.State))
+                return;
+            ColonyBuilding free = null;
+            foreach (ColonyBuilding office in game.State.buildings)
+            {
+                if (office.kind != BuildingKind.DesignOffice || !office.IsComplete)
+                    continue;
+                if (office.designerId == person.id)
+                {
+                    AssignButton(game, office.id, 0, "Освободить от работы в бюро");
+                    return;
+                }
+                if (office.designerId == 0 && free == null)
+                    free = office;
+            }
+            if (free != null && !person.detached && person.cargo == 0)
+                AssignButton(game, free.id, person.id, "Назначить в проектное бюро");
+        }
+
+        private void DrawOffice(ColonyRuntime game, ColonyBuilding office)
+        {
+            ColonyState state = game.State;
+            GUILayout.Label("Одно рабочее место. Инженер или архитектор готовит чертежи вдвое быстрее остальных.", body);
+            GUILayout.Label($"Строительство · {ColonyDevelopment.GetBuilding(office.kind).Materials} ед. материалов", quiet);
+            if (!office.IsComplete)
+                return;
+
+            ColonyPerson designer = state.logistics.people.Find(p => p.id == office.designerId);
+            bool canAssign = game.Role != ColonyRole.Military && CanSend(game, state);
+            if (designer != null)
+            {
+                GUILayout.Label($"{designer.firstName} {designer.lastName} · {designer.EducationName} · {designer.DrawingSpeedPercent}%", positive);
+                GUILayout.Label(office.designerPresent ? "На месте" : "Ещё не прибыл в бюро", body);
+                if (canAssign)
+                    AssignButton(game, office.id, 0, "Снять с должности");
+            }
+            else
+                GUILayout.Label("Проектировщик не назначен", alert);
+            if (state.DrawingInProgress)
+                DrawDrawingStatus(state);
+            else
+                GUILayout.Label(state.HasResearch(ResearchKind.MachineTools)
+                    ? "Все базовые чертежи готовы. Сотрудника можно освободить."
+                    : "Сейчас нет заказа на чертёж.", quiet);
+            if (GUILayout.Button("Чертежи и технологии", button))
+                pendingAction = () => { researchOpen = true; researchScroll = Vector2.zero; };
+            if (!canAssign)
+                return;
+
+            GUILayout.Label(designer == null ? "Назначить проектировщика" : "Сменить проектировщика", heading);
+            GUILayout.Label("Сотрудник оставит прежнюю работу и останется в бюро между заказами.", quiet);
+            for (int pass = 0; pass < 2; pass++)
+            {
+                foreach (ColonyPerson p in state.logistics.people)
+                {
+                    if ((p.DrawingSpeedPercent == 100) != (pass == 0) || p.job == ColonyJob.Designer)
+                        continue;
+                    string work = p.detached ? "На задании" : p.cargo > 0 ? "Переносит груз" : p.workplace ?? "Свободен";
+                    bool enabled = GUI.enabled;
+                    GUI.enabled = enabled && !p.detached && p.cargo == 0;
+                    AssignButton(game, office.id, p.id, $"{p.firstName} {p.lastName} · {p.DrawingSpeedPercent}%\n{p.EducationName} · {work}");
+                    GUI.enabled = enabled;
+                }
+            }
         }
 
         private static void Frame(Rect area)
@@ -1111,6 +1212,24 @@ namespace ColonyPrototype
             }
         }
 
+        private void DrawDrawingStatus(ColonyState state)
+        {
+            ResearchPlan plan = ColonyDevelopment.GetResearch((ResearchKind)state.activeResearch);
+            float progress = Mathf.Clamp01(state.drawingProgress / plan.WorkSeconds);
+            GUILayout.Label($"Чертёж «{plan.Name}» · {Mathf.FloorToInt(progress * 100f)}%", positive);
+            Rect bar = GUILayoutUtility.GetRect(0f, 5f, GUILayout.ExpandWidth(true));
+            Fill(bar, Surface);
+            Fill(new Rect(bar.x, bar.y, bar.width * progress, bar.height), Green);
+            string blocker = ColonyDevelopment.ResearchWorkBlocker(state, plan);
+            if (blocker != null)
+                GUILayout.Label(blocker, alert);
+            else
+            {
+                float remaining = (plan.WorkSeconds - state.drawingProgress) * 100f / state.drawingRatePercent;
+                GUILayout.Label($"Общий темп · {state.drawingRatePercent}%   Осталось · {Mathf.CeilToInt(remaining)} с", body);
+            }
+        }
+
         private void DrawResearch(ColonyRuntime game, ColonyState state)
         {
             Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.02f, 0.04f, 0.05f, 0.66f));
@@ -1120,33 +1239,38 @@ namespace ColonyPrototype
             Frame(area);
             GUILayout.BeginArea(Inset(area, 12f));
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Внедрение технологий", heading);
+            GUILayout.Label("Чертежи и технологии", heading);
             GUILayout.FlexibleSpace();
             if (GUILayout.Button("Закрыть", button))
                 pendingAction = () => researchOpen = false;
             GUILayout.EndHorizontal();
-            GUILayout.Label("База знаний прибыла с кораблём. Внедрение требует местного сырья, оборудования и работы специалистов.", body);
+            GUILayout.Label("Земные технологии есть в архиве корабля. Назначьте жителя в бюро, чтобы подготовить чертежи под местное сырьё и оборудование.", body);
             GUILayout.Label($"Промышленность · {ColonyDevelopment.IndustryStage(state)}", positive);
             GUILayout.Label($"Свободно на складе · материалы {state.materials}, сырьё {state.rawMaterials}, металл {state.metal}   Мощность {state.industryPower}", quiet);
-            if (state.activeResearch >= 0)
+            if (state.DrawingInProgress)
+                DrawDrawingStatus(state);
+            else if (state.activeResearch >= 0)
                 GUILayout.Label($"Текущий проект · {ColonyDevelopment.GetResearch((ResearchKind)state.activeResearch).Name}", alert);
             GUILayout.Space(6f);
 
             researchScroll = GUILayout.BeginScrollView(researchScroll);
-            DrawResearchSection(game, state, ColonyRole.Civilian, "Промышленность · гражданский");
+            DrawResearchSection(game, state, ColonyRole.Civilian, "Чертежи · гражданский", true);
+            DrawResearchSection(game, state, ColonyRole.Civilian, "Внедрение на производстве · гражданский");
             DrawResearchSection(game, state, ColonyRole.Military, "Прикладные проекты · военный");
             GUILayout.EndScrollView();
             GUILayout.EndArea();
         }
 
-        private void DrawResearchSection(ColonyRuntime game, ColonyState state, ColonyRole role, string title)
+        private void DrawResearchSection(ColonyRuntime game, ColonyState state, ColonyRole role, string title, bool drawings = false)
         {
             GUILayout.Label(title, heading);
+            if (drawings)
+                GUILayout.Label("Инженер и архитектор · 100%. Остальные · 50%. Все бюро помогают готовить один чертёж. Сырьё и металл расходуются на образцы.", quiet);
             for (int i = 0; i < ColonyDevelopment.ResearchCount; i++)
             {
                 var id = (ResearchKind)i;
                 ResearchPlan plan = ColonyDevelopment.GetResearch(id);
-                if (plan.Role == role)
+                if (plan.Role == role && plan.IsDrawing == drawings)
                     DrawResearchNode(game, state, id, plan);
             }
             GUILayout.Space(8f);
@@ -1156,14 +1280,16 @@ namespace ColonyPrototype
         {
             bool unlocked = state.HasResearch(id);
             bool active = state.activeResearch == (int)id;
-            string requirement = unlocked ? null : ColonyDevelopment.ResearchRequirement(state, plan);
+            string requirement = unlocked || active ? null : ColonyDevelopment.ResearchRequirement(state, plan);
             GUILayout.BeginVertical(GUI.skin.box);
             GUILayout.Label(plan.Name, unlocked ? positive : heading);
             GUILayout.Label(plan.Effect, body);
             if (plan.Requires.HasValue)
                 GUILayout.Label($"Предыдущий этап · {ColonyDevelopment.GetResearch(plan.Requires.Value).Name}", quiet);
 
-            if (active)
+            if (active && state.DrawingInProgress)
+                GUILayout.Label("Чертёж заказан", alert);
+            else if (active)
             {
                 string blocker = ColonyDevelopment.ResearchWorkBlocker(state, plan);
                 GUILayout.Label(blocker == null
@@ -1172,17 +1298,18 @@ namespace ColonyPrototype
             }
             else if (unlocked)
             {
-                GUILayout.Label("Внедрено", positive);
+                GUILayout.Label(plan.IsDrawing ? "Чертёж готов" : "Внедрено", positive);
             }
             else
             {
-                GUILayout.Label($"{plan.CostText} · {plan.Duration} такт.", quiet);
+                string duration = plan.IsDrawing ? $"{plan.WorkSeconds:0} с при 100%" : $"{plan.Duration} такт.";
+                GUILayout.Label($"{plan.CostText} · {duration}", quiet);
                 if (requirement != null)
                     GUILayout.Label(requirement, alert);
                 bool wasEnabled = GUI.enabled;
                 GUI.enabled = wasEnabled && plan.CanStart(game.Role) && CanSend(game, state)
                     && state.activeResearch < 0 && requirement == null;
-                if (GUILayout.Button("Внедрить", button))
+                if (GUILayout.Button(plan.IsDrawing ? "Заказать чертёж" : "Внедрить", button))
                     Send(game, CommandKind.Research, (int)id);
                 GUI.enabled = wasEnabled;
             }

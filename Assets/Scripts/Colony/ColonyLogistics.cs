@@ -3,7 +3,8 @@ using System.Collections.Generic;
 
 namespace ColonyPrototype
 {
-    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier }
+    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer }
+    public enum ColonyEducation { Unspecified, General, Engineer, Architect }
     public enum ColonyCargo { Food, Raw, Materials, Metal }
 
     [Serializable]
@@ -13,6 +14,10 @@ namespace ColonyPrototype
         public string firstName;
         public string lastName;
         public int age;
+        public ColonyEducation education;
+        public int DrawingSpeedPercent => education == ColonyEducation.Engineer || education == ColonyEducation.Architect ? 100 : 50;
+        public string EducationName => education == ColonyEducation.Engineer ? "Инженер" :
+            education == ColonyEducation.Architect ? "Архитектор" : "Без профильного образования";
         public string workplace;
         public float x;
         public float z;
@@ -226,6 +231,8 @@ namespace ColonyPrototype
         private readonly IReadOnlyList<string> firstNames;
         private readonly IReadOnlyList<string> lastNames;
         private readonly Random identityRandom = new Random();
+        private readonly int firstEngineer;
+        private readonly int firstArchitect;
         // Residents spent on housing keep their identity when food allows their return.
         private readonly Queue<ColonyPerson> returningResidents = new Queue<ColonyPerson>();
         private readonly List<Walker> walkers = new List<Walker>();
@@ -263,6 +270,13 @@ namespace ColonyPrototype
             this.lastNames = lastNames;
             this.terrain = terrain;
             startingPopulation = state.population;
+            // Two expedition specialists occupy random, distinct seats. All other rolls are independent.
+            if (state.logistics.people.Count == 0 && startingPopulation >= 2)
+            {
+                firstEngineer = identityRandom.Next(1, startingPopulation + 1);
+                int secondSeat = identityRandom.Next(1, startingPopulation);
+                firstArchitect = secondSeat >= firstEngineer ? secondSeat + 1 : secondSeat;
+            }
         }
 
         internal void NotifyTerrainChanged()
@@ -338,6 +352,9 @@ namespace ColonyPrototype
             buildingCount = -1;
             routeRevision++;
 
+            foreach (ColonyPerson person in state.logistics.people)
+                EnsureEducation(person);
+
             if (snap == null)
             {
                 RefreshObstacles(true);
@@ -353,7 +370,10 @@ namespace ColonyPrototype
             if (snap.returningResidents != null)
             {
                 foreach (ColonyPerson p in snap.returningResidents)
+                {
+                    EnsureEducation(p);
                     returningResidents.Enqueue(p);
+                }
             }
 
             if (snap.visits != null)
@@ -403,7 +423,8 @@ namespace ColonyPrototype
                         LastProductSource = ws.lastProductSource,
                         PreferProducts = ws.preferProducts,
                         Cell = Pack(cx, cz),
-                        Delivery = (Delivery)ws.delivery,
+                        // Salvage pickup points depend on the current lot perimeter. Re-plan on load.
+                        Delivery = (Delivery)ws.delivery == Delivery.RecoverIndustryCargo ? Delivery.Idle : (Delivery)ws.delivery,
                         Delay = ws.delay,
                         DeliveryRetry = ws.deliveryRetry,
                         RestTime = ws.restTime,
@@ -450,6 +471,7 @@ namespace ColonyPrototype
                     case BuildingKind.Farm: job = ColonyJob.Farm; break;
                     case BuildingKind.Outpost: job = ColonyJob.Garrison; break;
                     case BuildingKind.BrickPress: job = ColonyJob.Processor; break;
+                    case BuildingKind.DesignOffice: job = ColonyJob.Designer; break;
                     case BuildingKind.Quarry:
                     case BuildingKind.Workshop:
                     case BuildingKind.Foundry:
@@ -468,9 +490,23 @@ namespace ColonyPrototype
             List<Walker> deployedWalkers = available.FindAll(walker => walker.Deployment != Deployment.None);
             available.RemoveAll(walker => walker.Deployment != Deployment.None);
             var assigned = new Walker[slots.Count];
+            // Reserve named staff before matching automatic jobs, even if the old job still exists.
             for (int index = 0; index < slots.Count; index++)
             {
                 var (job, site) = slots[index];
+                if (job != ColonyJob.Designer)
+                    continue;
+                int selected = available.FindIndex(walker => walker.Person.id == site.designerId);
+                if (selected < 0)
+                    continue;
+                assigned[index] = available[selected];
+                available.RemoveAt(selected);
+            }
+            for (int index = 0; index < slots.Count; index++)
+            {
+                var (job, site) = slots[index];
+                if (assigned[index] != null)
+                    continue;
                 int match = job == ColonyJob.Garrison
                     ? available.FindIndex(walker => walker.Person.job == job && walker.JobSite == site && walker.AtAssignment)
                     : -1;
@@ -576,12 +612,27 @@ namespace ColonyPrototype
                     firstName = PickName(firstNames, "Колонист"),
                     lastName = PickName(lastNames, $"№{id}"),
                     age = identityRandom.Next(20, 56),
+                    education = RollEducation(id),
                     x = UnpackX(spawn),
                     z = UnpackZ(spawn)
                 },
                 Cell = spawn,
                 Delay = Math.Min(0.65f, id * 0.08f)
             };
+        }
+
+        private ColonyEducation RollEducation(int id)
+        {
+            if (id == firstEngineer) return ColonyEducation.Engineer;
+            if (id == firstArchitect) return ColonyEducation.Architect;
+            int roll = identityRandom.Next(100);
+            return roll < 5 ? ColonyEducation.Engineer : roll < 10 ? ColonyEducation.Architect : ColonyEducation.General;
+        }
+
+        private void EnsureEducation(ColonyPerson person)
+        {
+            if (person.education == ColonyEducation.Unspecified)
+                person.education = RollEducation(person.id);
         }
 
         private string PickName(IReadOnlyList<string> names, string fallback) =>
@@ -816,6 +867,16 @@ namespace ColonyPrototype
 
             long neighbor = LandingNeighbors[(walker.Person.id - 1) % LandingNeighbors.Length];
             return IsBlocked(neighbor) ? Landing : neighbor;
+        }
+
+        internal ColonyPerson DesignerAt(ColonyBuilding office)
+        {
+            foreach (Walker walker in walkers)
+                if (walker.Person.id == office.designerId && walker.Person.job == ColonyJob.Designer &&
+                    walker.JobSite == office && walker.AtAssignment && walker.RestSite == null &&
+                    walker.Deployment == Deployment.None && office.Footprint.HasEntranceAt(UnpackX(walker.Cell), UnpackZ(walker.Cell)))
+                    return walker.Person;
+            return null;
         }
 
         internal int WorkersAt(ColonyBuilding site, ColonyJob job)
@@ -1128,7 +1189,7 @@ namespace ColonyPrototype
                     continue;
 
                 var survey = new Walker { Cell = walker.Route[walker.Route.Count - 1] };
-                // Research pays for samples at the depot; factory deliveries bypass it.
+                // Drawings use samples from the depot. Factory deliveries bypass it.
                 bool needsSamples = MissingSamples > 0 && PrepareRoute(survey, Landing);
                 ColonyBuilding factory = needsSamples ? null : ChooseRawDestination(survey, walker.LastRawDestination);
                 if (!needsSamples && factory == null)
@@ -1232,14 +1293,18 @@ namespace ColonyPrototype
         {
             int x = UnpackX(center);
             int z = UnpackZ(center);
-            if (IsCombatCellOpen(x - 1, z) && PrepareRoute(walker, cell = Pack(x - 1, z)))
-                return true;
-            if (IsCombatCellOpen(x + 1, z) && PrepareRoute(walker, cell = Pack(x + 1, z)))
-                return true;
-            if (IsCombatCellOpen(x, z - 1) && PrepareRoute(walker, cell = Pack(x, z - 1)))
-                return true;
-            if (IsCombatCellOpen(x, z + 1) && PrepareRoute(walker, cell = Pack(x, z + 1)))
-                return true;
+            foreach (ColonyBuilding building in state.buildings)
+            {
+                ColonyFootprint lot = building.Footprint;
+                if (x < lot.MinX || x > lot.MaxX || z < lot.MinZ || z > lot.MaxZ ||
+                    (building.kind == BuildingKind.Road && building.IsComplete))
+                    continue;
+                if (PrepareRoute(walker, Index(building), building))
+                {
+                    cell = walker.Route[walker.Route.Count - 1];
+                    return true;
+                }
+            }
             cell = InvalidKey;
             return false;
         }
@@ -1750,6 +1815,7 @@ namespace ColonyPrototype
                 {
                     node = FindSpace(x, z);
                     walker.Goal = InvalidKey;
+                    walker.AtAssignment = false;
                 }
                 SetNode(walker, node);
                 occupiedNodes.Add(node);

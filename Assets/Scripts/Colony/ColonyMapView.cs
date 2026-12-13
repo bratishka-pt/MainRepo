@@ -59,7 +59,8 @@ namespace ColonyPrototype
             public GameObject Root;
             public Renderer Foundation;
             public Renderer Main;
-            public Renderer Top;
+            public readonly List<Bounds> Parts = new List<Bounds>();
+            public Bounds Bounds;
             public Vector3 Ground;
             public int Stage = -1;
         }
@@ -170,7 +171,7 @@ namespace ColonyPrototype
             return true;
         }
 
-        internal bool TryPickPosition(Ray ray, bool snapToGrid, out ColonyFootprint footprint)
+        internal bool TryPickPosition(Ray ray, BuildingKind kind, bool snapToGrid, out ColonyFootprint footprint)
         {
             footprint = default;
             if (!TryPickWorldPoint(ray, out Vector3 hitPoint))
@@ -180,8 +181,8 @@ namespace ColonyPrototype
             if (grid.GetCellType(cell) == CellType.OutOfBounds)
                 return false;
 
-            footprint = snapToGrid ? new ColonyFootprint(cell.x, cell.y) :
-                new ColonyFootprint((hitPoint.x - cellOrigin.x) / cellSize, (hitPoint.z - cellOrigin.z) / cellSize);
+            footprint = ColonyFootprint.At(ColonyDevelopment.GetBuilding(kind),
+                (hitPoint.x - cellOrigin.x) / cellSize, (hitPoint.z - cellOrigin.z) / cellSize, snapToGrid);
             return true;
         }
 
@@ -196,11 +197,11 @@ namespace ColonyPrototype
                 buildingId = LandingId;
             foreach (BuildingView building in buildings.Values)
             {
-                if (HitBefore(ray, building.Main.bounds, ref distance))
-                    buildingId = building.Id;
-                if (building.Top != null && building.Top.gameObject.activeSelf &&
-                    HitBefore(ray, building.Top.bounds, ref distance))
-                    buildingId = building.Id;
+                if (!building.Bounds.IntersectRay(ray))
+                    continue;
+                foreach (Bounds part in building.Parts)
+                    if (HitBefore(ray, part, ref distance))
+                        buildingId = building.Id;
             }
 
             foreach (KeyValuePair<int, PersonView> entry in people)
@@ -262,9 +263,13 @@ namespace ColonyPrototype
                 IncludeRoof(landingTile.bounds, point, ref height);
             foreach (BuildingView view in buildings.Values)
             {
-                IncludeRoof(view.Main.bounds, point, ref height);
-                if (view.Top != null && view.Top.gameObject.activeSelf)
-                    IncludeRoof(view.Top.bounds, point, ref height);
+                Vector3 min = view.Bounds.min;
+                Vector3 max = view.Bounds.max;
+                if (point.x < min.x - RoofClearance || point.x > max.x + RoofClearance ||
+                    point.z < min.z - RoofClearance || point.z > max.z + RoofClearance)
+                    continue;
+                foreach (Bounds part in view.Parts)
+                    IncludeRoof(part, point, ref height);
             }
             return height;
         }
@@ -312,7 +317,7 @@ namespace ColonyPrototype
         {
             HideTerraformPreview();
             Vector3 groundPos = FootprintGround(footprint);
-            Vector3 shape = MainShape(kind);
+            Vector3 shape = MainShape(kind, footprint);
 
             preview.gameObject.SetActive(true);
             PlaceBox(preview, groundPos + Vector3.up * 0.05f, shape);
@@ -320,7 +325,7 @@ namespace ColonyPrototype
 
             // High-contrast bright base ring so placement spot is unmistakable on every biome texture!
             previewPad.gameObject.SetActive(true);
-            PlaceBox(previewPad, groundPos + Vector3.up * 0.015f, new Vector3(shape.x + 0.34f, 0.06f, shape.z + 0.34f));
+            PlaceBox(previewPad, groundPos + Vector3.up * 0.015f, new Vector3(footprint.Width * cellSize, 0.06f, footprint.Depth * cellSize));
             Tint(previewPad, canPlace ? new Color(0.16f, 0.98f, 0.62f) : new Color(1f, 0.20f, 0.16f));
         }
 
@@ -364,10 +369,12 @@ namespace ColonyPrototype
                 ColonyFootprint footprint = building.Footprint;
                 var position = new Vector2(footprint.X, footprint.Z);
                 visibleBuildings.Add(position);
-                if (!buildings.TryGetValue(position, out BuildingView view))
+                if (!buildings.TryGetValue(position, out BuildingView view) || view.Id != building.id)
                 {
+                    if (view != null)
+                        Object.Destroy(view.Root);
                     view = CreateBuilding(building.kind, footprint);
-                    buildings.Add(position, view);
+                    buildings[position] = view;
                 }
 
                 CellType type = building.kind == BuildingKind.Road && building.IsComplete ? CellType.Road : CellType.Building;
@@ -765,16 +772,15 @@ namespace ColonyPrototype
             building.transform.SetParent(root, false);
             Vector3 groundPos = FootprintGround(footprint);
             Renderer foundation = Box("Foundation", building.transform);
-            Vector3 shape = MainShape(kind);
             float padDepth = kind == BuildingKind.Road ? 0.18f : 0.55f;
-            PlaceBox(foundation, groundPos - Vector3.up * padDepth, new Vector3(shape.x * 1.04f, padDepth + 0.03f, shape.z * 1.04f));
+            PlaceBox(foundation, groundPos - Vector3.up * padDepth,
+                new Vector3(footprint.Width * cellSize - 0.02f, padDepth + 0.02f, footprint.Depth * cellSize - 0.02f));
             Tint(foundation, new Color(0.36f, 0.34f, 0.33f));
             return new BuildingView
             {
                 Root = building,
                 Foundation = foundation,
                 Main = Box("Structure", building.transform),
-                Top = kind == BuildingKind.Road ? null : Box("Top", building.transform),
                 Ground = groundPos
             };
         }
@@ -787,7 +793,13 @@ namespace ColonyPrototype
                 return;
 
             view.Stage = stage;
-            Vector3 size = MainShape(building.kind);
+            ColonyFootprint footprint = building.Footprint;
+            Vector3 size = MainShape(building.kind, footprint);
+            if (stage != 2)
+            {
+                size.x = footprint.Width * cellSize * 0.95f;
+                size.z = footprint.Depth * cellSize * 0.95f;
+            }
             Color tint = BuildingColor(building.kind);
             if (stage == 3)
             {
@@ -807,16 +819,69 @@ namespace ColonyPrototype
 
             PlaceBox(view.Main, view.Ground, size);
             Tint(view.Main, tint);
-            if (view.Top == null)
-                return;
+            view.Parts.Clear();
+            view.Bounds = view.Foundation.bounds;
+            view.Parts.Add(view.Bounds);
+            view.Parts.Add(view.Main.bounds);
+            view.Bounds.Encapsulate(view.Main.bounds);
+            if (stage == 2 && building.kind != BuildingKind.Road)
+                AddBuildingDetails(view, building.kind, size, footprint, tint);
+        }
 
-            view.Top.gameObject.SetActive(stage == 2);
-            if (stage == 2)
+        private void AddBuildingDetails(BuildingView view, BuildingKind kind, Vector3 size,
+            ColonyFootprint footprint, Color tint)
+        {
+            float h = PersonSize.y;
+            Color light = Color.Lerp(tint, Color.white, 0.42f);
+            Color dark = Color.Lerp(tint, Color.black, 0.56f);
+            void Part(string name, float x, float y, float z, float w, float height, float d, Color shade)
             {
-                var cap = new Vector3(size.x * 0.72f, building.kind == BuildingKind.Farm ? 0.08f : 0.24f, size.z * 0.72f);
-                PlaceBox(view.Top, view.Ground + Vector3.up * size.y, cap);
-                Tint(view.Top, Color.Lerp(tint, Color.white, 0.27f));
+                Renderer part = Box(name, view.Root.transform);
+                PlaceBox(part, view.Ground + new Vector3(x, y, z), new Vector3(w, height, d));
+                Tint(part, shade);
+                view.Parts.Add(part.bounds);
+                view.Bounds.Encapsulate(part.bounds);
             }
+
+            // Keep the doors at human scale, regardless of lot width or number of floors.
+            switch (kind)
+            {
+                case BuildingKind.Farm:
+                    int rows = footprint.Depth + 1;
+                    for (int i = 0; i < rows; i++)
+                    {
+                        float z = ((i + 0.5f) / rows - 0.5f) * size.z;
+                        Part("Crop row", 0f, size.y, z, size.x * 0.93f, h * 0.24f, size.z * 0.60f / rows,
+                            Color.Lerp(tint, light, i % 2 == 0 ? 0.7f : 0.3f));
+                    }
+                    return;
+                case BuildingKind.Quarry:
+                    for (int i = 0; i < 3; i++)
+                    {
+                        float depth = size.z * (0.50f - i * 0.14f);
+                        Part("Terrace", 0f, size.y + i * h * 0.37f, (size.z - depth) * 0.5f,
+                            size.x, h * 0.37f, depth, Color.Lerp(tint, light, i * 0.38f));
+                    }
+                    return;
+                case BuildingKind.WindGenerator:
+                    float span = footprint.Width * cellSize * 0.88f;
+                    Part("Nacelle", 0f, size.y, 0f, h * 0.8f, h * 0.65f, h, light);
+                    Part("Rotor X", 0f, size.y + h * 0.24f, -h * 0.56f, span, h * 0.16f, h * 0.13f, light);
+                    Part("Rotor Y", 0f, size.y + h * 0.32f - span * 0.5f, -h * 0.56f, h * 0.16f, span, h * 0.13f, light);
+                    return;
+            }
+
+            float front = -size.z * 0.5f;
+            Part("Door", -size.x * 0.2f, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
+            Part("Roof", 0f, size.y, 0f, size.x * 1.04f, h * 0.14f, size.z * 1.04f, light);
+            if (kind == BuildingKind.Foundry)
+                Part("Chimney", size.x * 0.28f, size.y, size.z * 0.21f, h * 0.8f, h * 2.4f, h * 0.8f, dark);
+            if (kind == BuildingKind.Housing || kind == BuildingKind.DesignOffice || kind == BuildingKind.Recreation)
+                Part("Window", size.x * 0.21f, h * 0.73f, front, size.x * 0.36f, h * 0.5f, 0.04f, light);
+            if (kind == BuildingKind.Housing)
+                Part("Upper windows", 0f, h * 2.36f, front, size.x * 0.78f, h * 0.5f, 0.04f, light);
+            if (kind == BuildingKind.Outpost)
+                Part("Lookout", 0f, size.y, 0f, size.x * 0.70f, h * 0.62f, size.z * 0.70f, dark);
         }
 
         private Vector3 Ground(Vector2Int cell)
@@ -833,7 +898,7 @@ namespace ColonyPrototype
             float wx = cellOrigin.x + footprint.X * cellSize;
             float wz = cellOrigin.z + footprint.Z * cellSize;
             float y = terrainSystem != null
-                ? terrainSystem.GetAverageFootprintHeight(wx, wz, cellSize, cellSize)
+                ? terrainSystem.GetFoundationHeight(wx, wz, footprint.Width * cellSize, footprint.Depth * cellSize)
                 : SurfaceHeight(new Vector3(wx, 0f, wz));
             return new Vector3(wx, y, wz);
         }
@@ -867,27 +932,20 @@ namespace ColonyPrototype
             renderer.SetPropertyBlock(color);
         }
 
-        private static Vector3 MainShape(BuildingKind kind)
+        private Vector3 MainShape(BuildingKind kind, ColonyFootprint footprint)
         {
-            switch (kind)
-            {
-                case BuildingKind.Housing: return new Vector3(0.92f, 1.15f, 0.92f);
-                case BuildingKind.Farm: return new Vector3(0.92f, 0.31f, 0.92f);
-                case BuildingKind.Outpost: return new Vector3(0.85f, 1.55f, 0.85f);
-                case BuildingKind.BrickPress: return new Vector3(0.92f, 0.78f, 0.92f);
-                case BuildingKind.Recreation: return new Vector3(0.86f, 0.56f, 0.86f);
-                case BuildingKind.Quarry: return new Vector3(0.92f, 0.30f, 0.92f);
-                case BuildingKind.Workshop: return new Vector3(0.90f, 0.78f, 0.88f);
-                case BuildingKind.Foundry: return new Vector3(0.92f, 1.12f, 0.92f);
-                case BuildingKind.WindGenerator: return new Vector3(0.58f, 1.70f, 0.58f);
-                default: return new Vector3(0.98f, 0.08f, 0.98f);
-            }
+            float height = ColonyDevelopment.GetBuilding(kind).HeightInPeople * PersonSize.y;
+            if (kind == BuildingKind.WindGenerator)
+                return new Vector3(0.52f * PersonSize.y, height, 0.52f * PersonSize.y);
+            float coverage = kind == BuildingKind.Road ? 0.98f : 0.92f;
+            return new Vector3(footprint.Width * cellSize * coverage, height, footprint.Depth * cellSize * coverage);
         }
 
         private static Color BuildingColor(BuildingKind kind)
         {
             switch (kind)
             {
+                case BuildingKind.DesignOffice: return new Color(0.25f, 0.57f, 0.67f);
                 case BuildingKind.Housing: return new Color(0.39f, 0.66f, 0.86f);
                 case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);
                 case BuildingKind.Outpost: return new Color(0.81f, 0.62f, 0.32f);
@@ -908,6 +966,7 @@ namespace ColonyPrototype
 
             switch (job)
             {
+                case ColonyJob.Designer: return new Color(0.34f, 0.91f, 0.98f);
                 case ColonyJob.Farm: return new Color(0.55f, 0.81f, 0.39f);
                 case ColonyJob.Garrison: return GarrisonColor;
                 case ColonyJob.Courier: return new Color(0.30f, 0.81f, 0.88f);

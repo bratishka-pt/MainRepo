@@ -25,26 +25,47 @@ namespace ColonyPrototype
         internal readonly float X;
         internal readonly float Z;
 
-        internal ColonyFootprint(float x, float z)
+        internal readonly int Width;
+        internal readonly int Depth;
+
+        internal ColonyFootprint(float x, float z, int width = 1, int depth = 1)
         {
             X = x;
             Z = z;
+            Width = width;
+            Depth = depth;
         }
 
-        internal bool InsideMap => X >= 0f && X <= ColonySimulation.MapSize - 1
-            && Z >= 0f && Z <= ColonySimulation.MapSize - 1;
+        // Even spans straddle a cell boundary. Both ends of a snapped lot align with the grid.
+        internal static ColonyFootprint At(BuildingPlan plan, float x, float z, bool snap)
+        {
+            if (snap)
+            {
+                x = SnapCenter(x, plan.Width);
+                z = SnapCenter(z, plan.Depth);
+            }
+            return new ColonyFootprint(x, z, plan.Width, plan.Depth);
+        }
+
+        private static float SnapCenter(float value, int span) => span % 2 == 0
+            ? (float)Math.Floor(value) + 0.5f : (float)Math.Floor(value + 0.5f);
+
+        internal bool InsideMap => MinX >= 0 && MaxX < ColonySimulation.MapSize
+            && MinZ >= 0 && MaxZ < ColonySimulation.MapSize;
 
         internal bool InsidePlayable(IColonyTerrainQuery terrain) =>
-            terrain != null
+            Math.Abs(X) < int.MaxValue - Width && Math.Abs(Z) < int.MaxValue - Depth &&
+            (terrain != null
                 ? terrain.IsCellInsidePlayable(MinX, MinZ) && terrain.IsCellInsidePlayable(MaxX, MaxZ)
-                : InsideMap;
-        internal int MinX => (int)Math.Floor(X + EdgeTolerance);
-        internal int MaxX => (int)Math.Ceiling(X - EdgeTolerance);
-        internal int MinZ => (int)Math.Floor(Z + EdgeTolerance);
-        internal int MaxZ => (int)Math.Ceiling(Z - EdgeTolerance);
+                : InsideMap);
+        internal int MinX => (int)Math.Floor(X - (Width - 1) * 0.5f + EdgeTolerance);
+        internal int MaxX => (int)Math.Ceiling(X + (Width - 1) * 0.5f - EdgeTolerance);
+        internal int MinZ => (int)Math.Floor(Z - (Depth - 1) * 0.5f + EdgeTolerance);
+        internal int MaxZ => (int)Math.Ceiling(Z + (Depth - 1) * 0.5f - EdgeTolerance);
 
         internal bool Overlaps(ColonyFootprint other) =>
-            Math.Abs(X - other.X) < 1f - EdgeTolerance && Math.Abs(Z - other.Z) < 1f - EdgeTolerance;
+            Math.Abs(X - other.X) < (Width + other.Width) * 0.5f - EdgeTolerance &&
+            Math.Abs(Z - other.Z) < (Depth + other.Depth) * 0.5f - EdgeTolerance;
 
         internal bool HasEntranceAt(int x, int z) =>
             ((x == MinX - 1 || x == MaxX + 1) && z >= MinZ && z <= MaxZ)
@@ -60,11 +81,14 @@ namespace ColonyPrototype
         internal readonly int CrewLimit;
         internal readonly int FoundationWork;
         internal readonly int AssemblyWork;
+        internal readonly int Width;
+        internal readonly int Depth;
+        internal readonly float HeightInPeople;
 
         internal int TotalWork => FoundationWork + AssemblyWork;
 
         internal BuildingPlan(string name, int materials, int crewLimit, int foundationWork, int assemblyWork,
-            ResearchKind? requires = null, int metal = 0)
+            int width, int depth, float heightInPeople, ResearchKind? requires = null, int metal = 0)
         {
             Name = name;
             Materials = materials;
@@ -73,6 +97,9 @@ namespace ColonyPrototype
             CrewLimit = crewLimit;
             FoundationWork = foundationWork;
             AssemblyWork = assemblyWork;
+            Width = width;
+            Depth = depth;
+            HeightInPeople = heightInPeople;
         }
     }
 
@@ -90,11 +117,13 @@ namespace ColonyPrototype
         internal readonly int RawMaterials;
         internal readonly int Metal;
         internal readonly bool RequiresPower;
+        internal readonly bool IsDrawing;
+        internal float WorkSeconds => Duration * ColonySimulation.TickDuration;
         internal readonly string CostText;
 
         internal ResearchPlan(string name, string effect, ResearchKind? requires, int duration,
             ColonyRole role = ColonyRole.Civilian, BuildingKind? site = null, int materials = 0,
-            int rawMaterials = 0, int metal = 0, int blueprintCost = 0, bool requiresPower = false)
+            int rawMaterials = 0, int metal = 0, int blueprintCost = 0, bool requiresPower = false, bool isDrawing = false)
         {
             Name = name;
             Effect = effect;
@@ -107,6 +136,7 @@ namespace ColonyPrototype
             Metal = metal;
             BlueprintCost = blueprintCost;
             RequiresPower = requiresPower;
+            IsDrawing = isDrawing;
 
             var costs = new System.Collections.Generic.List<string>();
             if (materials > 0) costs.Add($"{materials} мат.");
@@ -127,16 +157,18 @@ namespace ColonyPrototype
 
         private static readonly BuildingPlan[] Buildings =
         {
-            new BuildingPlan("Жилой модуль", 10, 2, 6, 12),
-            new BuildingPlan("Ферма", 12, 2, 4, 10),
-            new BuildingPlan("Блокпост", 16, 2, 8, 16),
-            new BuildingPlan("Дорога", 2, 1, 2, 3),
-            new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, ResearchKind.EnrichedFood),
-            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8),
-            new BuildingPlan("Участок добычи", 3, 1, 3, 5, ResearchKind.LocalMaterials),
-            new BuildingPlan("Мастерская", 3, 1, 4, 6, ResearchKind.LocalMaterials),
-            new BuildingPlan("Литейная", 6, 2, 5, 9, ResearchKind.Metallurgy),
-            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, ResearchKind.Electrification, metal: 4)
+            // Width and depth in cells, wall height in multiples of the resident model.
+            new BuildingPlan("Жилой модуль", 10, 2, 6, 12, 4, 3, 3.4f),
+            new BuildingPlan("Ферма", 12, 2, 4, 10, 6, 4, 0.32f),
+            new BuildingPlan("Блокпост", 16, 2, 8, 16, 2, 2, 2.45f),
+            new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f),
+            new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, ResearchKind.EnrichedFood),
+            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f),
+            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, ResearchKind.LocalMaterials),
+            new BuildingPlan("Мастерская", 3, 1, 4, 6, 3, 3, 2.4f, ResearchKind.LocalMaterials),
+            new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, ResearchKind.Metallurgy),
+            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, ResearchKind.Electrification, metal: 4),
+            new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f)
         };
 
         private static readonly ResearchPlan[] Research =
@@ -151,11 +183,11 @@ namespace ColonyPrototype
                 ResearchKind.LocalMaterials, 2, ColonyRole.Military, BuildingKind.Workshop, materials: 3),
 
             new ResearchPlan("Ремесленные мастерские", "Открывает добычу местного сырья и производство стройматериалов.",
-                null, 1),
+                null, 1, isDrawing: true),
             new ResearchPlan("Литейное дело", "Открывает литейную. Она выплавляет металл из местного сырья.",
-                ResearchKind.LocalMaterials, 2, site: BuildingKind.Workshop, materials: 4, rawMaterials: 4),
+                ResearchKind.LocalMaterials, 2, rawMaterials: 4, isDrawing: true),
             new ResearchPlan("Станки и стандарты", "Мастерская выпускает на 1 материал больше за такт. Строители работают на 25% быстрее.",
-                ResearchKind.Metallurgy, 3, site: BuildingKind.Workshop, materials: 4, metal: 3),
+                ResearchKind.Metallurgy, 3, metal: 3, isDrawing: true),
             new ResearchPlan("Механизация добычи", "Участок добычи выпускает 6 ед. сырья за такт вместо 4.",
                 ResearchKind.MachineTools, 3, site: BuildingKind.Workshop, materials: 5, metal: 4),
             new ResearchPlan("Электрификация", "Открывает ветроустановку. С техником она даёт 2 ед. мощности.",
@@ -202,7 +234,8 @@ namespace ColonyPrototype
         {
             if (plan.Requires.HasValue && !state.HasResearch(plan.Requires.Value))
                 return $"Сначала «{GetResearch(plan.Requires.Value).Name}»";
-            string blocker = ResearchWorkBlocker(state, plan);
+            // An assigned drafter may still be walking to the office when the order is placed.
+            string blocker = plan.IsDrawing ? DrawingRequirement(state) : ResearchWorkBlocker(state, plan);
             if (blocker != null)
                 return blocker;
             if (state.materials < plan.Materials)
@@ -216,8 +249,25 @@ namespace ColonyPrototype
             return null;
         }
 
+        private static string DrawingRequirement(ColonyState state)
+        {
+            bool built = false;
+            foreach (ColonyBuilding office in state.buildings)
+            {
+                if (office.kind != BuildingKind.DesignOffice || !office.IsComplete)
+                    continue;
+                built = true;
+                if (office.designerId > 0)
+                    return null;
+            }
+            return built ? "Назначьте жителя в проектное бюро" : "Постройте проектное бюро";
+        }
+
         internal static string ResearchWorkBlocker(ColonyState state, ResearchPlan plan)
         {
+            if (plan.IsDrawing && state.researchEndsAtTick == 0)
+                return DrawingRequirement(state) ?? (state.drawingRatePercent > 0
+                    ? null : "Ждём прибытия проектировщика в бюро");
             if (plan.Site.HasValue && !state.buildings.Exists(building =>
                 building.kind == plan.Site.Value && building.IsComplete && building.industryWorkersPresent > 0))
                 return "Нужна готовая мастерская с рабочим на месте";
@@ -249,12 +299,16 @@ namespace ColonyPrototype
                 return "Постройка выходит за пределы доступной территории.";
             if (terrain != null)
             {
-                string terrainError = terrain.ValidateFootprintPlacement(footprint.X, footprint.Z, 1f, 1f, checkVisibility);
+                string terrainError = terrain.ValidateFootprintPlacement(footprint.X, footprint.Z, footprint.Width, footprint.Depth, checkVisibility);
                 if (terrainError != null)
                     return terrainError;
             }
             if (!BuildingUnlocked(state, plan))
-                return $"Сначала внедрите «{GetResearch(plan.Requires.Value).Name}».";
+            {
+                ResearchPlan required = GetResearch(plan.Requires.Value);
+                return required.IsDrawing ? $"Сначала подготовьте чертёж «{required.Name}»."
+                    : $"Сначала внедрите «{required.Name}».";
+            }
             if (state.buildings.Count >= MaxBuildings)
                 return "Достигнут предел построек сценария.";
             if (footprint.Overlaps(Landing) || state.buildings.Exists(building => footprint.Overlaps(building.Footprint)))

@@ -7,13 +7,13 @@ namespace ColonyPrototype
     public enum BuildingKind
     {
         Housing, Farm, Outpost, Road, BrickPress, Recreation,
-        Quarry, Workshop, Foundry, WindGenerator
+        Quarry, Workshop, Foundry, WindGenerator, DesignOffice
     }
 
     public enum CommandKind
     {
         Place, FarmWorkers, GarrisonWorkers,
-        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform
+        Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform, AssignDesigner
     }
 
     [Serializable]
@@ -40,6 +40,7 @@ namespace ColonyPrototype
         public float positionZ;
         public int value;
         public int quotedCost;
+        public int buildingId;
     }
 
     [Serializable]
@@ -66,6 +67,9 @@ namespace ColonyPrototype
         public int deliveredMaterials;
         public int deliveredMetal;
         public int industryWorkersPresent;
+        public int designerId;
+        public bool designerPresent;
+        public bool legacyFootprint;
 
         public bool IsBlueprint => workLeft >= ColonyDevelopment.GetBuilding(kind).TotalWork;
         public int DemolitionCost => IsBlueprint ? 0 : ColonyDevelopment.GetBuilding(kind).Materials / 2;
@@ -80,8 +84,17 @@ namespace ColonyPrototype
             }
         }
 
-        internal ColonyFootprint Footprint => freePlacement
-            ? new ColonyFootprint(positionX, positionZ) : new ColonyFootprint(x, z);
+        internal ColonyFootprint Footprint
+        {
+            get
+            {
+                float cx = freePlacement ? positionX : x;
+                float cz = freePlacement ? positionZ : z;
+                if (legacyFootprint)
+                    return new ColonyFootprint(cx, cz);
+                return ColonyFootprint.At(ColonyDevelopment.GetBuilding(kind), cx, cz, !freePlacement);
+            }
+        }
     }
 
     [Serializable]
@@ -181,6 +194,11 @@ namespace ColonyPrototype
         public int researchMask;
         public int activeResearch = -1;
         public int researchEndsAtTick;
+        public float drawingProgress;
+        public int drawingRatePercent;
+        // A pre-office save may have a paid project with its original tick deadline.
+        internal bool DrawingInProgress => activeResearch >= 0 && researchEndsAtTick == 0 &&
+            ColonyDevelopment.GetResearch((ResearchKind)activeResearch).IsDrawing;
         public int sortieKind;
         public int sortieEndsAt;
         public int nextRaidTick = 8;
@@ -190,7 +208,7 @@ namespace ColonyPrototype
         public int raidBreaches;
         public bool ended;
         public bool won;
-        public string eventText = "Экспедиция высадилась. Начните строительство и подготовьте гарнизон к первому налёту.";
+        public string eventText = "Обеспечьте колонию едой и защитой. Оставьте 8 материалов на проектное бюро, участок добычи и мастерскую.";
         public string farmStatus;
         public string cityStatus;
         public string garrisonStatus;
@@ -361,6 +379,9 @@ namespace ColonyPrototype
                     int objective = command.value == 0 ? BlueprintSortie : SupplySortie;
                     applied = BeginSortie(objective, out error);
                     break;
+                case CommandKind.AssignDesigner:
+                    applied = AssignDesigner(command.buildingId, command.value, out error);
+                    break;
                 case CommandKind.Research:
                     applied = BeginResearch(role, (ResearchKind)command.value, out error);
                     break;
@@ -381,6 +402,8 @@ namespace ColonyPrototype
             if (State.paused || State.ended || seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds))
                 return false;
 
+            // Credit only staff already at their desks at the start of this movement step.
+            bool drafted = AdvanceDrawing(seconds);
             bool moved = logistics.Advance(seconds);
             if (logistics.TakeSuppliedConstruction())
                 ReassignWorkers();
@@ -388,9 +411,9 @@ namespace ColonyPrototype
             bool fighting = State.battle.active;
             if (fighting)
                 AdvanceBattle(seconds);
-            if (moved || built || fighting)
+            if (moved || built || drafted || fighting)
                 UpdateStatus();
-            return moved || built || fighting;
+            return moved || built || drafted || fighting;
         }
 
         public bool Advance()
@@ -414,7 +437,7 @@ namespace ColonyPrototype
             {
                 if (State.sortieKind != 0 && State.tick >= State.sortieEndsAt)
                     FinishSortie();
-                if (State.activeResearch >= 0)
+                if (State.activeResearch >= 0 && !State.DrawingInProgress)
                 {
                     RefreshIndustryPresence();
                     AdvanceResearch();
@@ -444,6 +467,7 @@ namespace ColonyPrototype
                 case CommandKind.Place:
                 case CommandKind.Demolish:
                 case CommandKind.Terraform:
+                case CommandKind.AssignDesigner:
                 case CommandKind.FarmWorkers:
                 case CommandKind.GarrisonWorkers:
                 case CommandKind.GarrisonRations:
@@ -463,12 +487,15 @@ namespace ColonyPrototype
 
         private bool Place(ColonyCommand command, out string error)
         {
-            var footprint = command.freePlacement ? new ColonyFootprint(command.positionX, command.positionZ)
-                : new ColonyFootprint(command.x, command.z);
+            BuildingPlan plan = ColonyDevelopment.GetBuilding(command.building);
+            if (plan == null)
+                return Reject("Неизвестный тип постройки.", out error);
+            ColonyFootprint footprint = ColonyFootprint.At(plan,
+                command.freePlacement ? command.positionX : command.x,
+                command.freePlacement ? command.positionZ : command.z, !command.freePlacement);
             error = ColonyDevelopment.PlacementError(State, command.building, footprint, terrain);
             if (error != null)
                 return false;
-            BuildingPlan plan = ColonyDevelopment.GetBuilding(command.building);
 
             State.materials -= plan.Materials;
             State.today.materialsOut += plan.Materials;
@@ -483,8 +510,8 @@ namespace ColonyPrototype
             {
                 id = ++nextBuildingId,
                 kind = command.building,
-                x = (int)Math.Floor(footprint.X + 0.5f),
-                z = (int)Math.Floor(footprint.Z + 0.5f),
+                x = (int)Math.Floor(footprint.X + (command.freePlacement ? 0.5f : 0f)),
+                z = (int)Math.Floor(footprint.Z + (command.freePlacement ? 0.5f : 0f)),
                 freePlacement = command.freePlacement,
                 positionX = footprint.X,
                 positionZ = footprint.Z,
@@ -527,7 +554,7 @@ namespace ColonyPrototype
                     State.population += returned;
                     State.today.residentsIn += returned;
                 }
-                State.eventText = $"Чертёж «{plan.Name}» отменён. Резерв на складе освобождён.";
+                State.eventText = $"Стройка «{plan.Name}» отменена. Резерв на складе освобождён.";
             }
             else
             {
@@ -608,6 +635,43 @@ namespace ColonyPrototype
             }
         }
 
+        private bool AssignDesigner(int officeId, int personId, out string error)
+        {
+            ColonyBuilding office = State.buildings.Find(b => b.id == officeId);
+            if (office == null || office.kind != BuildingKind.DesignOffice || !office.IsComplete)
+                return Reject("Выберите готовое проектное бюро.", out error);
+            if (personId != 0)
+            {
+                ColonyPerson person = State.logistics.people.Find(p => p.id == personId);
+                if (person == null || person.detached)
+                    return Reject("Житель недоступен для назначения.", out error);
+                if (person.cargo > 0)
+                    return Reject("Сначала дождитесь разгрузки носильщика.", out error);
+                if (State.buildings.Exists(b => b != office && b.designerId == personId))
+                    return Reject("Житель уже назначен в другое бюро.", out error);
+            }
+
+            office.designerId = personId;
+            ReassignWorkers();
+            return Accept(out error);
+        }
+
+        private int ReserveDesigners(int available)
+        {
+            int assigned = 0;
+            foreach (ColonyBuilding office in State.buildings)
+            {
+                if (office.kind != BuildingKind.DesignOffice || !office.IsComplete)
+                    continue;
+                if (office.designerId > 0 && (assigned >= available ||
+                    !State.logistics.people.Exists(p => p.id == office.designerId && !p.detached)))
+                    office.designerId = 0;
+                office.assignedWorkers = office.designerId > 0 ? 1 : 0;
+                assigned += office.assignedWorkers;
+            }
+            return assigned;
+        }
+
         private void ReassignWorkers()
         {
             // The landing ship supplies the initial beds. New modules fill in build order.
@@ -623,8 +687,10 @@ namespace ColonyPrototype
 
             bool needsCourier = State.farmCapacity > 0 || State.garrisonCapacity > 0;
             int deployed = logistics.DeployedGarrison;
-            State.courierWorkers = State.population > deployed && needsCourier ? 1 : 0;
-            int available = State.population - State.courierWorkers - deployed;
+            int designers = ReserveDesigners(State.population - deployed);
+            int available = State.population - deployed - designers;
+            State.courierWorkers = available > 0 && needsCourier ? 1 : 0;
+            available -= State.courierWorkers;
             int postCapacity = State.garrisonCapacity - deployed;
             // Reserve one worker per productive site before assigning extra hands.
             int farms = State.farmCapacity / WorkersPerSite;
@@ -670,7 +736,7 @@ namespace ColonyPrototype
             State.garrisonWorkers = postCrew + deployed;
             State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers
                 - State.farmWorkers - State.garrisonWorkers - State.constructionWorkers
-                - State.processorWorkers - State.industryWorkers;
+                - State.processorWorkers - State.industryWorkers - designers;
 
             int farmersLeft = State.farmWorkers;
             int processorsLeft = State.processorWorkers;
@@ -808,11 +874,11 @@ namespace ColonyPrototype
         {
             ResearchPlan plan = ColonyDevelopment.GetResearch(research);
             if (plan == null)
-                return Reject("Неизвестный проект внедрения.", out error);
+                return Reject("Неизвестный проект.", out error);
             if (!plan.CanStart(role))
-                return Reject("Этот проект внедряет другая роль.", out error);
+                return Reject("Этот проект доступен другой роли.", out error);
             if (State.HasResearch(research) || State.activeResearch >= 0)
-                return Reject("Проект уже завершён или колония внедряет другую технологию.", out error);
+                return Reject("Проект уже готов или колония занята другим проектом.", out error);
             string requirement = ColonyDevelopment.ResearchRequirement(State, plan);
             if (requirement != null)
                 return Reject(requirement + ".", out error);
@@ -826,9 +892,37 @@ namespace ColonyPrototype
             State.blueprints -= plan.BlueprintCost;
             State.today.blueprintsOut += plan.BlueprintCost;
             State.activeResearch = (int)research;
-            State.researchEndsAtTick = State.tick + plan.Duration;
-            State.eventText = $"Внедрение начато: «{plan.Name}».";
+            State.drawingProgress = 0f;
+            State.researchEndsAtTick = plan.IsDrawing ? 0 : State.tick + plan.Duration;
+            State.eventText = plan.IsDrawing ? $"Заказан чертёж «{plan.Name}»."
+                : $"Начато внедрение «{plan.Name}».";
             return Accept(out error);
+        }
+
+        private void RefreshDesigners()
+        {
+            State.drawingRatePercent = 0;
+            foreach (ColonyBuilding office in State.buildings)
+            {
+                if (office.kind != BuildingKind.DesignOffice || !office.IsComplete)
+                    continue;
+                ColonyPerson designer = office.designerId == 0 ? null : logistics.DesignerAt(office);
+                office.designerPresent = designer != null;
+                if (designer != null)
+                    State.drawingRatePercent += designer.DrawingSpeedPercent;
+            }
+        }
+
+        private bool AdvanceDrawing(float seconds)
+        {
+            if (!State.DrawingInProgress || State.drawingRatePercent == 0)
+                return false;
+
+            ResearchPlan plan = ColonyDevelopment.GetResearch((ResearchKind)State.activeResearch);
+            State.drawingProgress += seconds * State.drawingRatePercent / 100f;
+            if (State.drawingProgress >= plan.WorkSeconds)
+                FinishProject(plan);
+            return true;
         }
 
         private void AdvanceResearch()
@@ -843,10 +937,17 @@ namespace ColonyPrototype
             if (State.tick < State.researchEndsAtTick)
                 return;
 
-            State.researchMask |= 1 << (int)research;
+            FinishProject(plan);
+        }
+
+        private void FinishProject(ResearchPlan plan)
+        {
+            State.researchMask |= 1 << State.activeResearch;
             State.activeResearch = -1;
             State.researchEndsAtTick = 0;
-            State.eventText = $"Технология внедрена: «{plan.Name}».";
+            State.drawingProgress = 0f;
+            State.eventText = plan.IsDrawing ? $"Готов чертёж «{plan.Name}»."
+                : $"Внедрена технология «{plan.Name}».";
         }
 
         private void RefreshIndustryPresence()
@@ -1132,6 +1233,7 @@ namespace ColonyPrototype
 
         private void UpdateStatus()
         {
+            RefreshDesigners();
             RefreshIndustryPresence();
             State.restingColonists = logistics.RestingColonists;
             State.farmStock = 0;

@@ -474,16 +474,24 @@ namespace ColonyPrototype
             return Mathf.Lerp(1f, Settings.slopeSpeedMultiplier, t);
         }
 
-        public float GetAverageFootprintHeight(float worldX, float worldZ, float sizeX, float sizeZ)
+        private static int FootprintSamples(float sizeX, float sizeZ) =>
+            Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(sizeX, sizeZ)) + 1, 3, 7);
+
+        internal float GetFoundationHeight(float worldX, float worldZ, float sizeX, float sizeZ)
         {
-            float hx = sizeX * 0.5f;
-            float hz = sizeZ * 0.5f;
-            float sum = SampleHeightWorld(worldX, worldZ)
-                + SampleHeightWorld(worldX - hx, worldZ - hz)
-                + SampleHeightWorld(worldX + hx, worldZ - hz)
-                + SampleHeightWorld(worldX - hx, worldZ + hz)
-                + SampleHeightWorld(worldX + hx, worldZ + hz);
-            return sum * 0.2f;
+            // The top face of a large pad must clear the highest point, including its uphill edge.
+            int n = FootprintSamples(sizeX, sizeZ);
+            float top = SampleHeightWorld(worldX, worldZ);
+            for (int z = 0; z < n; z++)
+            {
+                float pz = worldZ + (z / (float)(n - 1) - 0.5f) * sizeZ;
+                for (int x = 0; x < n; x++)
+                {
+                    float px = worldX + (x / (float)(n - 1) - 0.5f) * sizeX;
+                    top = Mathf.Max(top, SampleHeightWorld(px, pz));
+                }
+            }
+            return top;
         }
 
         public string ValidateFootprintPlacement(float cellX, float cellZ, float sizeCellsX, float sizeCellsZ, bool checkVisibility)
@@ -506,8 +514,7 @@ namespace ColonyPrototype
             if (checkVisibility && !IsVisible(worldX, worldZ))
                 return "Нельзя строить в тумане.";
 
-            int gridN = Mathf.Max(3, Mathf.CeilToInt(Mathf.Max(sizeX, sizeZ)) + 1);
-            gridN = Mathf.Min(gridN, 7);
+            int gridN = FootprintSamples(sizeX, sizeZ);
 
             float minH = float.MaxValue;
             float maxH = float.MinValue;
@@ -522,6 +529,8 @@ namespace ColonyPrototype
                     float tx = gridN == 1 ? 0.5f : sx / (float)(gridN - 1);
                     float px = worldX - hx + tx * sizeX;
 
+                    if (checkVisibility && !IsVisible(px, pz))
+                        return "Часть площадки скрыта туманом.";
                     TerrainFeatureFlags f = SampleFeaturesWorld(px, pz);
                     if ((f & TerrainFeatureFlags.BorderMountain) != 0)
                         return "Горная граница недоступна для строительства.";
@@ -601,7 +610,9 @@ namespace ColonyPrototype
                     ColonyFootprint fp = buildings[i].Footprint;
                     float bx = cellOriginX + fp.X * cellSize;
                     float bz = cellOriginZ + fp.Z * cellSize;
-                    if (Mathf.Abs(worldX - bx) < buildingPad && Mathf.Abs(worldZ - bz) < buildingPad)
+                    float padX = buildingPad + (fp.Width - 1) * cellSize * 0.5f;
+                    float padZ = buildingPad + (fp.Depth - 1) * cellSize * 0.5f;
+                    if (Mathf.Abs(worldX - bx) < padX && Mathf.Abs(worldZ - bz) < padZ)
                     {
                         reason = "Нельзя изменять землю под зданием или стройкой.";
                         return false;

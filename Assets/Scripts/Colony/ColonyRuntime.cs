@@ -12,7 +12,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 13;
+        private const int ProtocolVersion = 14;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -853,7 +853,7 @@ namespace ColonyPrototype
                 CancelPlacement();
                 return;
             }
-            if (!map.TryPickPosition(ray, SnapToGrid, out ColonyFootprint footprint))
+            if (!map.TryPickPosition(ray, SelectedBuilding, SnapToGrid, out ColonyFootprint footprint))
             {
                 map.HidePreview();
                 ToolHoverHint = "Место недоступно или скрыто туманом.";
@@ -869,8 +869,8 @@ namespace ColonyPrototype
                 {
                     kind = CommandKind.Place,
                     building = SelectedBuilding,
-                    x = (int)footprint.X,
-                    z = (int)footprint.Z,
+                    x = Mathf.FloorToInt(footprint.X),
+                    z = Mathf.FloorToInt(footprint.Z),
                     freePlacement = !SnapToGrid,
                     positionX = footprint.X,
                     positionZ = footprint.Z

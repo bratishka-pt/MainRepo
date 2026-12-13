@@ -69,7 +69,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 1;
+        public const int CurrentFormatVersion = 2;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -188,7 +188,7 @@ namespace ColonyPrototype
                     return false;
                 }
 
-                if (parsed.saveFormatVersion != CurrentFormatVersion)
+                if (parsed.saveFormatVersion > CurrentFormatVersion)
                 {
                     error = $"Несовместимая версия сохранения (файл v{parsed.saveFormatVersion}, требуется v{CurrentFormatVersion}).";
                     return false;
@@ -205,6 +205,13 @@ namespace ColonyPrototype
                 {
                     error = $"Данные колонии в слоте {slotNumber} повреждены.";
                     return false;
+                }
+
+                if (parsed.saveFormatVersion == 1)
+                {
+                    // Enlarging existing lots in place would cover neighbours and cut supply routes.
+                    foreach (ColonyBuilding building in parsed.colonyState.buildings)
+                        building.legacyFootprint = true;
                 }
 
                 if (parsed.colonyState.fortifications == null || parsed.colonyState.fortifications.Length < 3)
