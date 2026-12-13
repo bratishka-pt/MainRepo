@@ -12,7 +12,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 14;
+        private const int ProtocolVersion = 16;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -57,6 +57,8 @@ namespace ColonyPrototype
         private int selectedBuildingId = -1;
         private bool pausedBeforeEscapeMenu;
         private int guestTerrainSeed;
+        private readonly SoilSurvey previewSoil = new SoilSurvey();
+        private readonly SoilSurvey appliedSoil = new SoilSurvey();
 
         private ColonyRole GuestRole => Role == ColonyRole.Civilian ? ColonyRole.Military : ColonyRole.Civilian;
         public bool InspectingLanding => selectedBuildingId == ColonyMapView.LandingId;
@@ -69,6 +71,8 @@ namespace ColonyPrototype
         public ColonyRole Role { get; private set; } = ColonyRole.Solo;
         public string Status { get; private set; } = "";
         public string ToolHoverHint { get; private set; } = "";
+        public string SoilHint { get; private set; } = "";
+        public bool SoilHazard => previewSoil.Hazard;
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected;
         public bool IsPlacing { get; private set; }
@@ -76,6 +80,7 @@ namespace ColonyPrototype
         public TerraformMode ActiveTerraform { get; private set; }
         public bool IsTerraforming => ActiveTerraform != TerraformMode.None;
         public bool SnapToGrid { get; private set; }
+        public int PlacementTurns { get; private set; }
         public bool IsEscapeMenuOpen { get; private set; }
         public bool CanSaveOrLoad => mode == Mode.Solo || mode == Mode.Host;
         public int SaveSlotCount => WorldSettings != null ? WorldSettings.saveSlotCount : 10;
@@ -209,6 +214,7 @@ namespace ColonyPrototype
             ActiveTerraform = TerraformMode.None;
             map?.HideTerraformPreview();
             SelectedBuilding = kind;
+            PlacementTurns = 0;
             IsPlacing = true;
             ToolHoverHint = "";
             ClearSelection();
@@ -260,11 +266,20 @@ namespace ColonyPrototype
             IsPlacing = false;
             ActiveTerraform = TerraformMode.None;
             ToolHoverHint = "";
+            SoilHint = "";
             map?.HidePreview();
             map?.HideTerraformPreview();
         }
 
         public void ToggleGrid() => SnapToGrid = !SnapToGrid;
+
+        internal void InspectOccupant(int buildingId, int personId)
+        {
+            if (State == null || !State.logistics.people.Exists(p => p.id == personId && p.insideBuildingId == buildingId))
+                return;
+            selectedBuildingId = -1;
+            selectedPersonId = personId;
+        }
 
         public void ClearSelection()
         {
@@ -561,13 +576,14 @@ namespace ColonyPrototype
             if (!terrainSystem.ValidateTerraform(command.positionX, command.positionZ, command.value, State.buildings, out error))
                 return false;
 
-            if (!terrainSystem.ApplyTerraform(command.positionX, command.positionZ, command.value))
+            if (!terrainSystem.Terraform(command.positionX, command.positionZ, command.value,
+                State.soil, appliedSoil, true))
             {
                 error = "Рельеф на этом участке не изменился.";
                 return false;
             }
 
-            simulation.NotifyTerrainChanged();
+            simulation.NotifyTerrainChanged(appliedSoil);
             map.RefreshTerrainAnchors();
             return true;
         }
@@ -736,10 +752,11 @@ namespace ColonyPrototype
                 {
                     if (message.guestRole != ColonyRole.Civilian && message.guestRole != ColonyRole.Military)
                         return;
-                    if (message.terrainSeed != 0 && (guestTerrainSeed != message.terrainSeed ||
-                        (message.terrainDeltas != null && message.terrainDeltas.Count != terrainSystem.ModifiedVertexCount)))
+                    if (State == null || guestTerrainSeed != message.terrainSeed ||
+                        State.soil.terrainRevision != message.state.soil.terrainRevision ||
+                        (message.terrainDeltas != null && message.terrainDeltas.Count != terrainSystem.ModifiedVertexCount))
                     {
-                        bool firstInit = guestTerrainSeed == 0;
+                        bool firstInit = State == null;
                         guestTerrainSeed = message.terrainSeed;
                         SetupTerrain(message.terrainSeed, message.terrainDeltas);
                         if (firstInit)
@@ -760,6 +777,7 @@ namespace ColonyPrototype
 
         private void UpdateMapInput()
         {
+            SoilHint = "";
             if (cameraMovement.IsFreelyRotating)
             {
                 map.HidePreview();
@@ -767,6 +785,9 @@ namespace ColonyPrototype
                 ToolHoverHint = "";
                 return;
             }
+
+            if (IsPlacing && !State.ended && !hud.IsResearchOpen && Input.GetKeyDown(KeyCode.R))
+                PlacementTurns = (PlacementTurns + 1) % 4;
 
             Vector3 pointer = Input.mousePosition;
             if (hud.IsOverPanel(pointer))
@@ -810,8 +831,18 @@ namespace ColonyPrototype
 
                 int dir = ActiveTerraform == TerraformMode.Raise ? 1 : -1;
                 bool valid = terrainSystem.ValidateTerraform(hitPos.x, hitPos.z, dir, State.buildings, out string reason);
+                if (valid && !terrainSystem.Terraform(hitPos.x, hitPos.z, dir, State.soil, previewSoil, false))
+                {
+                    valid = false;
+                    reason = "Рельеф на этом участке не изменится.";
+                }
                 ToolHoverHint = valid ? "" : reason;
                 map.ShowTerraformPreview(hitPos, terrainSystem.Settings.terraformBrushSize, dir > 0, valid);
+                if (valid)
+                {
+                    SoilHint = previewSoil.Describe(State);
+                    map.ShowSoilPreview(previewSoil);
+                }
 
                 if (clicked)
                 {
@@ -853,7 +884,7 @@ namespace ColonyPrototype
                 CancelPlacement();
                 return;
             }
-            if (!map.TryPickPosition(ray, SelectedBuilding, SnapToGrid, out ColonyFootprint footprint))
+            if (!map.TryPickPosition(ray, SelectedBuilding, SnapToGrid, PlacementTurns, out ColonyFootprint footprint))
             {
                 map.HidePreview();
                 ToolHoverHint = "Место недоступно или скрыто туманом.";
@@ -864,11 +895,19 @@ namespace ColonyPrototype
             bool canPlace = placementError == null;
             ToolHoverHint = placementError ?? "";
             map.ShowPreview(footprint, SelectedBuilding, canPlace);
+            if (canPlace)
+            {
+                BuildingPlan plan = ColonyDevelopment.GetBuilding(SelectedBuilding);
+                previewSoil.Foundation(State.soil, terrainSystem, footprint, plan);
+                SoilHint = $"Выемка {plan.ExcavationCm} см · {previewSoil.Describe(State)}";
+                map.ShowSoilPreview(previewSoil);
+            }
             if (clicked)
                 Send(new ColonyCommand
                 {
                     kind = CommandKind.Place,
                     building = SelectedBuilding,
+                    quarterTurns = PlacementTurns,
                     x = Mathf.FloorToInt(footprint.X),
                     z = Mathf.FloorToInt(footprint.Z),
                     freePlacement = !SnapToGrid,

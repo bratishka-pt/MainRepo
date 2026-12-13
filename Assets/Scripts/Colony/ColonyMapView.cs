@@ -31,6 +31,7 @@ namespace ColonyPrototype
         private readonly Renderer[] markers = new Renderer[Sectors.Length];
         private readonly MaterialPropertyBlock color = new MaterialPropertyBlock();
         private readonly Dictionary<Vector2, BuildingView> buildings = new Dictionary<Vector2, BuildingView>();
+        private readonly Dictionary<int, BuildingView> buildingsById = new Dictionary<int, BuildingView>();
         private readonly HashSet<Vector2> visibleBuildings = new HashSet<Vector2>();
         private readonly List<Vector2> removedBuildings = new List<Vector2>();
         private readonly HashSet<Vector2Int> buildingCells = new HashSet<Vector2Int>();
@@ -48,21 +49,117 @@ namespace ColonyPrototype
         private readonly Renderer landingPlinth;
         private readonly Renderer preview;
         private readonly Renderer previewPad;
+        private readonly Renderer previewDoor;
+        private readonly Renderer previewApproach;
         private readonly Renderer terraformPreview;
+        private readonly Material dustMaterial;
+        private readonly DustPatch dustPreview;
+        private readonly List<DustPatch> dustPatches = new List<DustPatch>();
+        private int groundRevision;
         private readonly Renderer personMarker;
         private bool raidAreaClosed;
         private int lastFogBuildingHash = -1;
+
+        // Each patch conforms to the terrain. Only the simulation phase changes between releases.
+        private sealed class DustPatch
+        {
+            private const int Side = 19;
+            private const int Count = Side * Side;
+            private static readonly int Phase = Shader.PropertyToID("_Phase");
+            private readonly Mesh mesh;
+            private readonly MeshRenderer renderer;
+            private readonly MaterialPropertyBlock properties = new MaterialPropertyBlock();
+            private readonly Vector3[] vertices;
+            private Vector3 lastArea;
+            private int revision = -1;
+
+            internal DustPatch(Transform parent, Material material, int layers)
+            {
+                var obj = new GameObject(layers == 1 ? "Silver crust warning" : "Airborne silver dust");
+                obj.transform.SetParent(parent, false);
+                renderer = obj.AddComponent<MeshRenderer>();
+                renderer.sharedMaterial = material;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                renderer.receiveShadows = false;
+                renderer.enabled = false;
+                mesh = new Mesh { name = obj.name };
+                mesh.MarkDynamic();
+                obj.AddComponent<MeshFilter>().sharedMesh = mesh;
+                vertices = new Vector3[layers * Count];
+                var uv = new List<Vector3>(vertices.Length);
+                var triangles = new List<int>(layers * (Side - 1) * (Side - 1) * 6);
+                for (int layer = 0; layer < layers; layer++)
+                {
+                    for (int z = 0; z < Side; z++)
+                    {
+                        for (int x = 0; x < Side; x++)
+                        {
+                            uv.Add(new Vector3(Offset(x), Offset(z), layer / (float)Mathf.Max(1, layers - 1)));
+                            if (x == 0 || z == 0) continue;
+                            int i = layer * Count + z * Side + x;
+                            triangles.Add(i - Side - 1);
+                            triangles.Add(i - 1);
+                            triangles.Add(i);
+                            triangles.Add(i);
+                            triangles.Add(i - Side);
+                            triangles.Add(i - Side - 1);
+                        }
+                    }
+                }
+                mesh.vertices = vertices;
+                mesh.SetUVs(0, uv);
+                mesh.SetTriangles(triangles, 0);
+            }
+
+            private static float Offset(int i) => i * 2f / (Side - 1) - 1f;
+
+            internal void Show(ColonyMapView map, float cx, float cz, float radius, float phase)
+            {
+                var area = new Vector3(cx, cz, radius);
+                if (revision != map.groundRevision || lastArea != area)
+                {
+                    lastArea = area;
+                    revision = map.groundRevision;
+                    for (int z = 0; z < Side; z++)
+                    {
+                        for (int x = 0; x < Side; x++)
+                        {
+                            Vector3 pos = map.cellOrigin + new Vector3(cx + Offset(x) * radius, 0f, cz + Offset(z) * radius) * map.cellSize;
+                            pos.y = map.SurfaceHeight(pos) + 0.13f;
+                            vertices[z * Side + x] = map.root.InverseTransformPoint(pos);
+                        }
+                    }
+                    for (int start = Count; start < vertices.Length; start += Count)
+                        Array.Copy(vertices, 0, vertices, start, Count);
+                    mesh.vertices = vertices;
+                    mesh.RecalculateBounds();
+                    Bounds bounds = mesh.bounds;
+                    bounds.Expand(new Vector3(0f, 6f, 0f));
+                    mesh.bounds = bounds;
+                }
+                properties.SetFloat(Phase, phase);
+                renderer.SetPropertyBlock(properties);
+                renderer.enabled = true;
+            }
+
+            internal void Hide() => renderer.enabled = false;
+            internal void Release() => Object.Destroy(mesh);
+        }
 
         private sealed class BuildingView
         {
             public int Id;
             public GameObject Root;
             public Renderer Foundation;
+            public Renderer Entrance;
             public Renderer Main;
             public readonly List<Bounds> Parts = new List<Bounds>();
             public Bounds Bounds;
             public Vector3 Ground;
             public int Stage = -1;
+            public BuildingKind Kind;
+            public ColonyFootprint Lot;
+            public int VisibleWorkers;
         }
 
         private sealed class PersonView
@@ -107,6 +204,14 @@ namespace ColonyPrototype
             cellSize = grid.CellToWorld(Vector2Int.right).x - cellOrigin.x;
             root = new GameObject("Colony map").transform;
             root.SetParent(parent, false);
+            Shader silver = Resources.Load<Shader>("Colony/Shaders/ColonySilverDust");
+            if (silver != null)
+            {
+                dustMaterial = new Material(silver);
+                dustPreview = new DustPatch(root, dustMaterial, 1);
+            }
+            else
+                Debug.LogError("Не найден шейдер серебряной пыли ColonySilverDust.");
             Material highlightMat = terrainSystem != null && terrainSystem.HighlightFogMaterial != null
                 ? terrainSystem.HighlightFogMaterial : material;
             preview = Box("Placement preview", root);
@@ -115,6 +220,10 @@ namespace ColonyPrototype
             previewPad.sharedMaterial = highlightMat;
             previewPad.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             previewPad.gameObject.SetActive(false);
+            previewDoor = Box("Entrance preview", root);
+            previewApproach = Box("Door clearance preview", root);
+            previewDoor.sharedMaterial = previewApproach.sharedMaterial = highlightMat;
+            previewApproach.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
 
             terraformPreview = Box("Terraform preview", root);
             terraformPreview.sharedMaterial = highlightMat;
@@ -144,6 +253,7 @@ namespace ColonyPrototype
 
         internal void RefreshTerrainAnchors()
         {
+            groundRevision++;
             Vector3 landingPos = Ground(Landing);
             PlaceBox(landingPlinth, landingPos - Vector3.up * 0.55f, new Vector3(cellSize * 1.06f, 0.56f, cellSize * 1.06f));
             PlaceBox(landingTile, landingPos, new Vector3(cellSize, 0.13f, cellSize));
@@ -171,7 +281,7 @@ namespace ColonyPrototype
             return true;
         }
 
-        internal bool TryPickPosition(Ray ray, BuildingKind kind, bool snapToGrid, out ColonyFootprint footprint)
+        internal bool TryPickPosition(Ray ray, BuildingKind kind, bool snapToGrid, int turns, out ColonyFootprint footprint)
         {
             footprint = default;
             if (!TryPickWorldPoint(ray, out Vector3 hitPoint))
@@ -182,7 +292,7 @@ namespace ColonyPrototype
                 return false;
 
             footprint = ColonyFootprint.At(ColonyDevelopment.GetBuilding(kind),
-                (hitPoint.x - cellOrigin.x) / cellSize, (hitPoint.z - cellOrigin.z) / cellSize, snapToGrid);
+                (hitPoint.x - cellOrigin.x) / cellSize, (hitPoint.z - cellOrigin.z) / cellSize, snapToGrid, turns);
             return true;
         }
 
@@ -327,12 +437,24 @@ namespace ColonyPrototype
             previewPad.gameObject.SetActive(true);
             PlaceBox(previewPad, groundPos + Vector3.up * 0.015f, new Vector3(footprint.Width * cellSize, 0.06f, footprint.Depth * cellSize));
             Tint(previewPad, canPlace ? new Color(0.16f, 0.98f, 0.62f) : new Color(1f, 0.20f, 0.16f));
+
+            Color entryColor = canPlace ? new Color(1f, 0.82f, 0.21f) : new Color(1f, 0.40f, 0.18f);
+            previewDoor.gameObject.SetActive(true);
+            previewApproach.gameObject.SetActive(true);
+            PlaceEntry(previewDoor, footprint, groundPos.y + 0.06f, PersonSize.y * 1.24f);
+            Vector3 approach = Ground(new Vector2Int(footprint.EntranceX, footprint.EntranceZ));
+            PlaceBox(previewApproach, approach + Vector3.up * 0.07f, new Vector3(cellSize * 0.92f, 0.06f, cellSize * 0.92f));
+            Tint(previewDoor, entryColor);
+            Tint(previewApproach, entryColor);
         }
 
         internal void HidePreview()
         {
+            dustPreview?.Hide();
             preview.gameObject.SetActive(false);
             previewPad.gameObject.SetActive(false);
+            previewDoor.gameObject.SetActive(false);
+            previewApproach.gameObject.SetActive(false);
         }
 
         internal void ShowTerraformPreview(Vector3 worldCenter, float brushSize, bool raise, bool valid)
@@ -347,11 +469,33 @@ namespace ColonyPrototype
 
         internal void HideTerraformPreview()
         {
+            dustPreview?.Hide();
             terraformPreview.gameObject.SetActive(false);
+        }
+
+        internal void ShowSoilPreview(SoilSurvey survey)
+        {
+            if (survey.Hazard)
+                dustPreview?.Show(this, survey.CenterX, survey.CenterZ, survey.Radius, -1f);
+        }
+
+        private void RenderDust(ColonySoilState soil)
+        {
+            if (dustMaterial == null) return;
+            for (int i = 0; i < soil.clouds.Count; i++)
+            {
+                if (i == dustPatches.Count)
+                    dustPatches.Add(new DustPatch(root, dustMaterial, 5));
+                SilverDust cloud = soil.clouds[i];
+                dustPatches[i].Show(this, cloud.x, cloud.z, cloud.radius, 1f - cloud.secondsLeft / SilverDust.Lifetime);
+            }
+            for (int i = soil.clouds.Count; i < dustPatches.Count; i++)
+                dustPatches[i].Hide();
         }
 
         internal void Render(ColonyState state)
         {
+            RenderDust(state.soil);
             if (!landingTile.gameObject.activeSelf)
             {
                 grid.SetCellType(Landing, CellType.Building);
@@ -361,6 +505,7 @@ namespace ColonyPrototype
 
             occupied.Clear();
             visibleBuildings.Clear();
+            buildingsById.Clear();
             fogBuildingPositions.Clear();
             int fogHash = 17;
             for (int i = 0; i < state.buildings.Count; i++)
@@ -380,6 +525,8 @@ namespace ColonyPrototype
                 CellType type = building.kind == BuildingKind.Road && building.IsComplete ? CellType.Road : CellType.Building;
                 MarkBuildingCells(footprint, type);
                 view.Id = building.id;
+                view.VisibleWorkers = 0;
+                buildingsById[view.Id] = view;
                 RenderBuilding(view, building);
 
                 float wx = cellOrigin.x + footprint.X * cellSize;
@@ -510,8 +657,16 @@ namespace ColonyPrototype
             {
                 if (person.detached)
                     continue;
+                Vector3 target;
+                if (person.insideBuildingId != 0)
+                {
+                    if (!buildingsById.TryGetValue(person.insideBuildingId, out BuildingView site) ||
+                        !OutdoorPosition(site, out target))
+                        continue;
+                }
+                else
+                    target = PersonPosition(person);
                 visiblePeople.Add(person.id);
-                Vector3 target = PersonPosition(person);
                 if (!people.TryGetValue(person.id, out PersonView view))
                 {
                     Renderer body = Box($"Colonist {person.id}", root);
@@ -556,6 +711,27 @@ namespace ColonyPrototype
             }
         }
 
+        private static bool OutdoorPosition(BuildingView site, out Vector3 position)
+        {
+            position = default;
+            bool field = site.Stage == 2 && site.Kind == BuildingKind.Farm;
+            bool turbine = site.Stage == 2 && site.Kind == BuildingKind.WindGenerator;
+            bool quarry = site.Stage == 2 && site.Kind == BuildingKind.Quarry;
+            if (site.Stage != 3 && site.Stage != 0 && !field && !quarry && !turbine)
+                return false;
+
+            // Workers already passed the gate. Show them on the open part of the site.
+            int slot = site.VisibleWorkers++;
+            float x = ((slot & 1) == 0 ? -1f : 1f) * Mathf.Min(0.65f, site.Lot.FacadeWidth * 0.21f);
+            float z = (slot < 2 ? -1f : 1f) * Mathf.Min(0.68f, site.Lot.FacadeDepth * 0.22f);
+            float floor = turbine ? site.Foundation.bounds.max.y : site.Main.bounds.max.y;
+            if (field)
+                floor += PersonSize.y * 0.24f;
+            position = site.Ground + Quaternion.Euler(0f, site.Lot.Turns * 90f, 0f) * new Vector3(x, 0f, z);
+            position.y = floor + PersonSize.y * 0.5f;
+            return true;
+        }
+
         private Vector3 PersonPosition(ColonyPerson person)
         {
             Vector3 position = cellOrigin + new Vector3(person.x * cellSize, 0, person.z * cellSize);
@@ -563,6 +739,13 @@ namespace ColonyPrototype
             position.y = SurfaceHeight(position) + PersonSize.y * 0.5f;
             if (onLandingTile)
                 position.y += landingTile.transform.localScale.y;
+            if (person.thresholdId != 0 && buildingsById.TryGetValue(person.thresholdId, out BuildingView site))
+            {
+                Bounds entry = site.Entrance.bounds;
+                float distance = Vector2.Distance(new Vector2(position.x, position.z), new Vector2(entry.center.x, entry.center.z));
+                float onStep = Mathf.Clamp01(1.4f - distance * 2f);
+                position.y = Mathf.Lerp(position.y, entry.max.y + PersonSize.y * 0.5f, onStep);
+            }
             return position;
         }
 
@@ -575,7 +758,7 @@ namespace ColonyPrototype
                 if (body.position == view.Target)
                     continue;
                 Vector3 next = Vector3.MoveTowards(body.position, view.Target, dt * 6f);
-                next.y = SurfaceHeight(next) + PersonSize.y * 0.5f;
+                next.y = Mathf.Max(next.y, SurfaceHeight(next) + PersonSize.y * 0.5f);
                 // A slow frame or two LAN updates at once can skip a corner of the route.
                 // Keep interpolated bodies separate as well as their simulation destinations.
                 foreach (PersonView other in people.Values)
@@ -730,12 +913,15 @@ namespace ColonyPrototype
 
         internal void Reset()
         {
+            foreach (DustPatch patch in dustPatches)
+                patch.Hide();
             foreach (BuildingView building in buildings.Values)
                 Object.Destroy(building.Root);
             foreach (Vector2Int cell in buildingCells)
                 grid.SetCellType(cell, CellType.Empty);
             buildingCells.Clear();
             buildings.Clear();
+            buildingsById.Clear();
             foreach (Renderer tile in trails.Values)
                 Object.Destroy(tile.gameObject);
             trails.Clear();
@@ -766,6 +952,15 @@ namespace ColonyPrototype
 
         }
 
+        private void PlaceEntry(Renderer marker, ColonyFootprint lot, float bottomY, float height)
+        {
+            float x = lot.DoorX + lot.FrontX * 0.15f;
+            float z = lot.DoorZ + lot.FrontZ * 0.15f;
+            Vector3 bottom = new Vector3(cellOrigin.x + x * cellSize, bottomY, cellOrigin.z + z * cellSize);
+            marker.transform.rotation = Quaternion.Euler(0f, lot.Turns * 90f, 0f);
+            PlaceBox(marker, bottom, new Vector3(0.48f, height, 0.32f * cellSize));
+        }
+
         private BuildingView CreateBuilding(BuildingKind kind, ColonyFootprint footprint)
         {
             var building = new GameObject($"{kind} {footprint.X:F2},{footprint.Z:F2}");
@@ -776,10 +971,16 @@ namespace ColonyPrototype
             PlaceBox(foundation, groundPos - Vector3.up * padDepth,
                 new Vector3(footprint.Width * cellSize - 0.02f, padDepth + 0.02f, footprint.Depth * cellSize - 0.02f));
             Tint(foundation, new Color(0.36f, 0.34f, 0.33f));
+            Renderer entrance = Box("Delivery threshold", building.transform);
+            PlaceEntry(entrance, footprint, groundPos.y - 0.06f, 0.112f);
+            Tint(entrance, new Color(0.96f, 0.70f, 0.23f));
             return new BuildingView
             {
                 Root = building,
+                Kind = kind,
+                Lot = footprint,
                 Foundation = foundation,
+                Entrance = entrance,
                 Main = Box("Structure", building.transform),
                 Ground = groundPos
             };
@@ -822,6 +1023,8 @@ namespace ColonyPrototype
             view.Parts.Clear();
             view.Bounds = view.Foundation.bounds;
             view.Parts.Add(view.Bounds);
+            view.Parts.Add(view.Entrance.bounds);
+            view.Bounds.Encapsulate(view.Entrance.bounds);
             view.Parts.Add(view.Main.bounds);
             view.Bounds.Encapsulate(view.Main.bounds);
             if (stage == 2 && building.kind != BuildingKind.Road)
@@ -831,23 +1034,34 @@ namespace ColonyPrototype
         private void AddBuildingDetails(BuildingView view, BuildingKind kind, Vector3 size,
             ColonyFootprint footprint, Color tint)
         {
+            Quaternion facing = Quaternion.Euler(0f, footprint.Turns * 90f, 0f);
+            if ((footprint.Turns & 1) != 0)
+                size = new Vector3(size.z, size.y, size.x);
             float h = PersonSize.y;
             Color light = Color.Lerp(tint, Color.white, 0.42f);
             Color dark = Color.Lerp(tint, Color.black, 0.56f);
             void Part(string name, float x, float y, float z, float w, float height, float d, Color shade)
             {
                 Renderer part = Box(name, view.Root.transform);
-                PlaceBox(part, view.Ground + new Vector3(x, y, z), new Vector3(w, height, d));
+                part.transform.rotation = facing;
+                PlaceBox(part, view.Ground + facing * new Vector3(x, y, z), new Vector3(w, height, d));
                 Tint(part, shade);
                 view.Parts.Add(part.bounds);
                 view.Bounds.Encapsulate(part.bounds);
             }
 
-            // Keep the doors at human scale, regardless of lot width or number of floors.
+            float front = -footprint.FacadeDepth * cellSize * ColonyFootprint.WallCoverage * 0.5f;
+            float door = footprint.DoorOffset * cellSize;
+            if (kind == BuildingKind.Farm || kind == BuildingKind.Quarry || kind == BuildingKind.WindGenerator)
+            {
+                Part("Left gatepost", door - 0.24f, 0f, front, 0.07f, h * 1.28f, 0.09f, dark);
+                Part("Right gatepost", door + 0.24f, 0f, front, 0.07f, h * 1.28f, 0.09f, dark);
+                Part("Gate", door, h * 1.28f, front, 0.55f, 0.07f, 0.09f, light);
+            }
             switch (kind)
             {
                 case BuildingKind.Farm:
-                    int rows = footprint.Depth + 1;
+                    int rows = footprint.FacadeDepth + 1;
                     for (int i = 0; i < rows; i++)
                     {
                         float z = ((i + 0.5f) / rows - 0.5f) * size.z;
@@ -864,15 +1078,14 @@ namespace ColonyPrototype
                     }
                     return;
                 case BuildingKind.WindGenerator:
-                    float span = footprint.Width * cellSize * 0.88f;
+                    float span = footprint.FacadeWidth * cellSize * 0.88f;
                     Part("Nacelle", 0f, size.y, 0f, h * 0.8f, h * 0.65f, h, light);
                     Part("Rotor X", 0f, size.y + h * 0.24f, -h * 0.56f, span, h * 0.16f, h * 0.13f, light);
                     Part("Rotor Y", 0f, size.y + h * 0.32f - span * 0.5f, -h * 0.56f, h * 0.16f, span, h * 0.13f, light);
                     return;
             }
 
-            float front = -size.z * 0.5f;
-            Part("Door", -size.x * 0.2f, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
+            Part("Door", door, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
             Part("Roof", 0f, size.y, 0f, size.x * 1.04f, h * 0.14f, size.z * 1.04f, light);
             if (kind == BuildingKind.Foundry)
                 Part("Chimney", size.x * 0.28f, size.y, size.z * 0.21f, h * 0.8f, h * 2.4f, h * 0.8f, dark);
@@ -937,7 +1150,7 @@ namespace ColonyPrototype
             float height = ColonyDevelopment.GetBuilding(kind).HeightInPeople * PersonSize.y;
             if (kind == BuildingKind.WindGenerator)
                 return new Vector3(0.52f * PersonSize.y, height, 0.52f * PersonSize.y);
-            float coverage = kind == BuildingKind.Road ? 0.98f : 0.92f;
+            float coverage = kind == BuildingKind.Road ? 0.98f : ColonyFootprint.WallCoverage;
             return new Vector3(footprint.Width * cellSize * coverage, height, footprint.Depth * cellSize * coverage);
         }
 
@@ -981,6 +1194,11 @@ namespace ColonyPrototype
         public void Dispose()
         {
             Reset();
+            dustPreview?.Release();
+            foreach (DustPatch patch in dustPatches)
+                patch.Release();
+            if (dustMaterial != null)
+                Object.Destroy(dustMaterial);
             Object.Destroy(root.gameObject);
         }
     }

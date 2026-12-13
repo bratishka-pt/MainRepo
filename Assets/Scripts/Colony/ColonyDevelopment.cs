@@ -13,6 +13,7 @@ namespace ColonyPrototype
     {
         bool IsCellInsidePlayable(int cellX, int cellZ);
         bool IsCellImpassable(int cellX, int cellZ);
+        bool TryGetSilverCover(int cellX, int cellZ, out float meters);
         float GetSlopeSpeedMultiplier(float cellX, float cellZ);
         string ValidateFootprintPlacement(float cellX, float cellZ, float sizeCellsX, float sizeCellsZ, bool checkVisibility);
     }
@@ -27,25 +28,42 @@ namespace ColonyPrototype
 
         internal readonly int Width;
         internal readonly int Depth;
+        internal readonly int Turns;
 
-        internal ColonyFootprint(float x, float z, int width = 1, int depth = 1)
+        internal ColonyFootprint(float x, float z, int width = 1, int depth = 1, int turns = 0)
         {
             X = x;
             Z = z;
             Width = width;
             Depth = depth;
+            Turns = turns;
         }
 
         // Even spans straddle a cell boundary. Both ends of a snapped lot align with the grid.
-        internal static ColonyFootprint At(BuildingPlan plan, float x, float z, bool snap)
+        internal static ColonyFootprint At(BuildingPlan plan, float x, float z, bool snap, int turns)
         {
+            int width = (turns & 1) == 0 ? plan.Width : plan.Depth;
+            int depth = (turns & 1) == 0 ? plan.Depth : plan.Width;
             if (snap)
             {
-                x = SnapCenter(x, plan.Width);
-                z = SnapCenter(z, plan.Depth);
+                x = SnapCenter(x, width);
+                z = SnapCenter(z, depth);
             }
-            return new ColonyFootprint(x, z, plan.Width, plan.Depth);
+            return new ColonyFootprint(x, z, width, depth, turns);
         }
+
+        // Facing and threshold are shared by the model, preview, placement checks and both pathfinders.
+        internal int FrontX => Turns == 1 ? -1 : Turns == 3 ? 1 : 0;
+        internal int FrontZ => Turns == 0 ? -1 : Turns == 2 ? 1 : 0;
+        internal int FacadeWidth => (Turns & 1) == 0 ? Width : Depth;
+        internal int FacadeDepth => (Turns & 1) == 0 ? Depth : Width;
+        internal const float WallCoverage = 0.92f;
+        internal float DoorOffset => -0.2f * WallCoverage * FacadeWidth;
+        internal float DoorX => X - FrontZ * DoorOffset + FrontX * FacadeDepth * WallCoverage * 0.5f;
+        internal float DoorZ => Z + FrontX * DoorOffset + FrontZ * FacadeDepth * WallCoverage * 0.5f;
+        internal int EntranceX => FrontX < 0 ? MinX - 1 : FrontX > 0 ? MaxX + 1 : (int)Math.Floor(DoorX + 0.5f);
+        internal int EntranceZ => FrontZ < 0 ? MinZ - 1 : FrontZ > 0 ? MaxZ + 1 : (int)Math.Floor(DoorZ + 0.5f);
+        internal bool CoversCell(int x, int z) => x >= MinX && x <= MaxX && z >= MinZ && z <= MaxZ;
 
         private static float SnapCenter(float value, int span) => span % 2 == 0
             ? (float)Math.Floor(value) + 0.5f : (float)Math.Floor(value + 0.5f);
@@ -67,9 +85,7 @@ namespace ColonyPrototype
             Math.Abs(X - other.X) < (Width + other.Width) * 0.5f - EdgeTolerance &&
             Math.Abs(Z - other.Z) < (Depth + other.Depth) * 0.5f - EdgeTolerance;
 
-        internal bool HasEntranceAt(int x, int z) =>
-            ((x == MinX - 1 || x == MaxX + 1) && z >= MinZ && z <= MaxZ)
-            || ((z == MinZ - 1 || z == MaxZ + 1) && x >= MinX && x <= MaxX);
+        internal bool HasEntranceAt(int x, int z) => x == EntranceX && z == EntranceZ;
     }
 
     internal sealed class BuildingPlan
@@ -84,11 +100,12 @@ namespace ColonyPrototype
         internal readonly int Width;
         internal readonly int Depth;
         internal readonly float HeightInPeople;
+        internal readonly int ExcavationCm;
 
         internal int TotalWork => FoundationWork + AssemblyWork;
 
         internal BuildingPlan(string name, int materials, int crewLimit, int foundationWork, int assemblyWork,
-            int width, int depth, float heightInPeople, ResearchKind? requires = null, int metal = 0)
+            int width, int depth, float heightInPeople, int excavationCm, ResearchKind? requires = null, int metal = 0)
         {
             Name = name;
             Materials = materials;
@@ -100,6 +117,7 @@ namespace ColonyPrototype
             Width = width;
             Depth = depth;
             HeightInPeople = heightInPeople;
+            ExcavationCm = excavationCm;
         }
     }
 
@@ -157,18 +175,18 @@ namespace ColonyPrototype
 
         private static readonly BuildingPlan[] Buildings =
         {
-            // Width and depth in cells, wall height in multiples of the resident model.
-            new BuildingPlan("Жилой модуль", 10, 2, 6, 12, 4, 3, 3.4f),
-            new BuildingPlan("Ферма", 12, 2, 4, 10, 6, 4, 0.32f),
-            new BuildingPlan("Блокпост", 16, 2, 8, 16, 2, 2, 2.45f),
-            new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f),
-            new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, ResearchKind.EnrichedFood),
-            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f),
-            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, ResearchKind.LocalMaterials),
-            new BuildingPlan("Мастерская", 3, 1, 4, 6, 3, 3, 2.4f, ResearchKind.LocalMaterials),
-            new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, ResearchKind.Metallurgy),
-            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, ResearchKind.Electrification, metal: 4),
-            new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f)
+            // Lot in cells, wall height in residents, excavation below the current surface in cm.
+            new BuildingPlan("Жилой модуль", 10, 2, 6, 12, 4, 3, 3.4f, 10),
+            new BuildingPlan("Ферма", 12, 2, 4, 10, 6, 4, 0.32f, 5),
+            new BuildingPlan("Блокпост", 16, 2, 8, 16, 2, 2, 2.45f, 35),
+            new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f, 5),
+            new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, 25, ResearchKind.EnrichedFood),
+            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f, 10),
+            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, 75, ResearchKind.LocalMaterials),
+            new BuildingPlan("Мастерская", 3, 1, 4, 6, 3, 3, 2.4f, 30, ResearchKind.LocalMaterials),
+            new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, 60, ResearchKind.Metallurgy),
+            new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, 55, ResearchKind.Electrification, metal: 4),
+            new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f, 10)
         };
 
         private static readonly ResearchPlan[] Research =
@@ -288,6 +306,19 @@ namespace ColonyPrototype
             return "Дождитесь возвращения жителей с задания.";
         }
 
+        internal static bool HasClearEntrance(ColonyState state, ColonyFootprint lot, IColonyTerrainQuery terrain)
+        {
+            int x = lot.EntranceX;
+            int z = lot.EntranceZ;
+            var approach = new ColonyFootprint(x, z);
+            if (!approach.InsidePlayable(terrain) || (terrain != null && terrain.IsCellImpassable(x, z)))
+                return false;
+            foreach (ColonyBuilding other in state.buildings)
+                if ((!other.IsComplete || other.kind != BuildingKind.Road) && other.Footprint.CoversCell(x, z))
+                    return false;
+            return true;
+        }
+
         internal static string PlacementError(ColonyState state, BuildingKind kind, ColonyFootprint footprint,
             IColonyTerrainQuery terrain = null, bool checkVisibility = true)
         {
@@ -313,8 +344,18 @@ namespace ColonyPrototype
                 return "Достигнут предел построек сценария.";
             if (footprint.Overlaps(Landing) || state.buildings.Exists(building => footprint.Overlaps(building.Footprint)))
                 return "Постройка перекрывает другое здание или место высадки.";
+            if (!HasClearEntrance(state, footprint, terrain))
+                return "Нет места перед входом. Нажмите R или сдвиньте постройку.";
+            foreach (ColonyBuilding other in state.buildings)
+            {
+                if (other.kind == BuildingKind.Road && other.IsComplete)
+                    continue;
+                ColonyFootprint lot = other.Footprint;
+                if (footprint.CoversCell(lot.EntranceX, lot.EntranceZ))
+                    return $"Постройка перекрывает вход в «{GetBuilding(other.kind).Name}».";
+            }
             if (state.raidArea.IsClosed && state.raidArea.tiles.Exists(tile =>
-                footprint.Overlaps(new ColonyFootprint(tile.x, tile.z))))
+                footprint.HasEntranceAt(tile.x, tile.z) || footprint.Overlaps(new ColonyFootprint(tile.x, tile.z))))
                 return "По перекрытому участку нельзя вести стройку.";
             if (state.materials < plan.Materials)
                 return $"Для проекта «{plan.Name}» нужно {plan.Materials} ед. материалов.";

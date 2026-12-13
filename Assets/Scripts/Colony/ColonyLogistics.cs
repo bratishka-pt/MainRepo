@@ -14,6 +14,7 @@ namespace ColonyPrototype
         public string firstName;
         public string lastName;
         public int age;
+        public float dustRecovery;
         public ColonyEducation education;
         public int DrawingSpeedPercent => education == ColonyEducation.Engineer || education == ColonyEducation.Architect ? 100 : 50;
         public string EducationName => education == ColonyEducation.Engineer ? "Инженер" :
@@ -25,6 +26,8 @@ namespace ColonyPrototype
         public int cargo;
         public ColonyCargo cargoKind;
         public bool detached;
+        public int thresholdId;
+        public int insideBuildingId;
         public bool resting;
     }
 
@@ -146,6 +149,8 @@ namespace ColonyPrototype
         {
             public ColonyPerson Person;
             public ColonyBuilding JobSite;
+            public ColonyBuilding Threshold;
+            public long ApproachNode;
             public ColonyBuilding RestSite;
             public ColonyBuilding DeliverySite;
 
@@ -167,6 +172,8 @@ namespace ColonyPrototype
             public ColonyBuilding GoalSite;
             public int RouteRevision = -1;
             public bool HasRoute;
+            public bool EscapingDust;
+            public bool WaitingForDust;
             public bool AtAssignment;
             public bool Rationed;
             public bool ReturningFromRest;
@@ -241,7 +248,9 @@ namespace ColonyPrototype
 
 
         private readonly HashSet<long> blockedCells = new HashSet<long>();
+        private readonly HashSet<long> entranceNodes = new HashSet<long>();
         private readonly HashSet<long> raidBlockedCells = new HashSet<long>();
+        private readonly HashSet<long> dustCells = new HashSet<long>();
         private readonly Dictionary<long, byte> visits = new Dictionary<long, byte>();
         private readonly HashSet<long> occupiedNodes = new HashSet<long>();
 
@@ -405,6 +414,13 @@ namespace ColonyPrototype
                     if (!peopleById.TryGetValue(ws.personId, out ColonyPerson person))
                         continue;
                     buildingsById.TryGetValue(ws.jobSiteId, out ColonyBuilding jobSite);
+                    buildingsById.TryGetValue(person.thresholdId, out ColonyBuilding threshold);
+                    if (threshold == null)
+                    {
+                        person.thresholdId = 0;
+                        person.insideBuildingId = 0;
+                        person.resting = false;
+                    }
                     buildingsById.TryGetValue(ws.restSiteId, out ColonyBuilding restSite);
                     buildingsById.TryGetValue(ws.deliverySiteId, out ColonyBuilding deliverySite);
                     buildingsById.TryGetValue(ws.rawDestinationId, out ColonyBuilding rawDestination);
@@ -415,6 +431,7 @@ namespace ColonyPrototype
                     {
                         Person = person,
                         JobSite = jobSite,
+                        Threshold = threshold,
                         RestSite = restSite,
                         DeliverySite = deliverySite,
                         RawDestination = rawDestination,
@@ -428,7 +445,7 @@ namespace ColonyPrototype
                         Delay = ws.delay,
                         DeliveryRetry = ws.deliveryRetry,
                         RestTime = ws.restTime,
-                        AtAssignment = ws.atAssignment,
+                        AtAssignment = ws.atAssignment && (jobSite == null || person.insideBuildingId == jobSite.id),
                         Rationed = ws.rationed,
                         ReturningFromRest = ws.returningFromRest,
                         LastGuardRestTick = ws.lastGuardRestTick,
@@ -554,6 +571,8 @@ namespace ColonyPrototype
                 RecoverBag(walker);
                 walker.Person.job = ColonyJob.Idle;
                 walker.Person.workplace = null;
+                walker.Person.thresholdId = 0;
+                walker.Person.insideBuildingId = 0;
                 walker.Person.resting = false;
                 returningResidents.Enqueue(walker.Person);
             }
@@ -675,14 +694,43 @@ namespace ColonyPrototype
             RebuildOccupancy();
             foreach (Walker walker in walkers)
             {
+                if (walker.Person.dustRecovery > 0f)
+                {
+                    walker.Person.dustRecovery = Math.Max(0f, walker.Person.dustRecovery - seconds);
+                    changed = true;
+                }
                 if (walker.Deployment != Deployment.None)
                     continue;
+                if (walker.Threshold == null && dustCells.Contains(walker.Cell))
+                {
+                    // Head for the nearest clear lane without dropping the current job or cargo.
+                    walker.AtAssignment = false;
+                    walker.EscapingDust = true;
+                    walker.Goal = walker.Cell;
+                    walker.GoalSite = null;
+                    walker.Steps.Clear();
+                    changed |= Move(walker, walker.Cell, seconds, out _);
+                    walker.EscapingDust = false;
+                    walker.Goal = InvalidKey;
+                    continue;
+                }
                 if (walker.Delay > 0f)
                 {
                     walker.Delay -= seconds;
                     continue;
                 }
 
+                if (walker.Threshold != null)
+                {
+                    ColonyBuilding destination = IsCourier(walker.Person.job)
+                        ? CourierDoor(walker) : walker.RestSite ?? walker.JobSite;
+                    if (destination != walker.Threshold ||
+                        (walker.Person.insideBuildingId == 0 && IsBlocked(walker.Cell)))
+                    {
+                        changed |= LeaveDoor(walker, seconds);
+                        continue;
+                    }
+                }
                 if (walker.RestSite != null)
                     changed |= AdvanceRest(walker, seconds);
                 else if (IsCourier(walker.Person.job))
@@ -818,7 +866,7 @@ namespace ColonyPrototype
         {
             ColonyBuilding room = walker.RestSite;
             long goal = Index(room);
-            if (!PrepareRoute(walker, goal, room))
+            if (walker.Person.insideBuildingId != room.id && !PrepareRoute(walker, goal, room))
             {
                 EndRest(walker);
                 return true;
@@ -874,18 +922,20 @@ namespace ColonyPrototype
             foreach (Walker walker in walkers)
                 if (walker.Person.id == office.designerId && walker.Person.job == ColonyJob.Designer &&
                     walker.JobSite == office && walker.AtAssignment && walker.RestSite == null &&
-                    walker.Deployment == Deployment.None && office.Footprint.HasEntranceAt(UnpackX(walker.Cell), UnpackZ(walker.Cell)))
+                    walker.Deployment == Deployment.None && walker.Person.insideBuildingId == office.id)
                     return walker.Person;
             return null;
         }
 
         internal int WorkersAt(ColonyBuilding site, ColonyJob job)
         {
+            if (ColonySoilState.Outdoors(site) && state.soil.DustAt(site.Footprint) > 0f)
+                return 0;
             int present = 0;
             foreach (Walker walker in walkers)
             {
                 if (walker.Person.job == job && walker.JobSite == site && walker.AtAssignment &&
-                    walker.Deployment == Deployment.None)
+                    walker.Person.insideBuildingId == site.id && walker.Deployment == Deployment.None)
                     present++;
             }
 
@@ -1031,6 +1081,7 @@ namespace ColonyPrototype
 
         private static void Detach(Walker walker, Deployment deployment)
         {
+            ClearDoor(walker);
             walker.Deployment = deployment;
             walker.Person.detached = true;
             walker.AtAssignment = false;
@@ -1099,25 +1150,18 @@ namespace ColonyPrototype
             }
 
 
-            ColonyBuilding site = null;
-            long goal = Landing;
-            switch (walker.Delivery)
-            {
-                case Delivery.CollectHarvest:
-                case Delivery.SupplyOutpost:
-                case Delivery.CollectRaw:
-                case Delivery.CollectProduct:
-                case Delivery.SupplyIndustry:
-                case Delivery.SupplyConstruction:
-                    site = walker.DeliverySite;
-                    goal = Index(site);
-                    break;
-                case Delivery.RecoverIndustryCargo:
-                    goal = walker.PickupCell;
-                    break;
-            }
+            ColonyBuilding site = CourierDoor(walker);
+            long goal = site != null ? Index(site) :
+                walker.Delivery == Delivery.RecoverIndustryCargo ? walker.PickupCell : Landing;
             if (!PrepareRoute(walker, goal, site))
             {
+                if (dustCells.Count > 0 && !state.raidArea.IsClosed)
+                {
+                    // Reuse the same destination when the dust clears or a detour opens.
+                    walker.WaitingForDust = true;
+                    SetCourierStatus(walker, "Нет обхода во время выброса пыли. Носильщик ждёт.");
+                    return false;
+                }
                 // Keep loaded cargo if a raid or new building blocks a route.
                 ResetDelivery(walker);
 
@@ -1128,12 +1172,34 @@ namespace ColonyPrototype
                 return false;
             }
 
+            if (walker.WaitingForDust)
+            {
+                walker.WaitingForDust = false;
+                SetCourierStatus(walker, "Проход свободен. Носильщик продолжает путь.");
+            }
             bool changed = Move(walker, goal, seconds, out bool arrived, site);
             return arrived ? FinishLeg(walker) || changed : changed;
         }
 
+        private static ColonyBuilding CourierDoor(Walker walker)
+        {
+            switch (walker.Delivery)
+            {
+                case Delivery.CollectHarvest:
+                case Delivery.SupplyOutpost:
+                case Delivery.CollectRaw:
+                case Delivery.CollectProduct:
+                case Delivery.SupplyIndustry:
+                case Delivery.SupplyConstruction:
+                    return walker.DeliverySite;
+                default:
+                    return null;
+            }
+        }
+
         private static void ResetDelivery(Walker walker)
         {
+            walker.WaitingForDust = false;
             walker.DeliverySite = null;
             walker.RawDestination = null;
             walker.CargoToRecover = null;
@@ -1267,7 +1333,7 @@ namespace ColonyPrototype
             foreach (CargoPile pile in industrySalvage)
             {
                 long cell = pile.Cell;
-                if (raidBlockedCells.Contains(cell))
+                if (IsClosed(cell))
                     continue;
                 if (blockedCells.Contains(cell))
                 {
@@ -1661,6 +1727,8 @@ namespace ColonyPrototype
                     pile.ConstructionOrder = null;
             foreach (Walker walker in walkers)
             {
+                if (walker.Threshold == site)
+                    ClearDoor(walker);
                 if (walker.RestSite == site)
                     EndRest(walker);
                 bool hasConstructionCargo = walker.ConstructionCargoSite == site;
@@ -1687,11 +1755,13 @@ namespace ColonyPrototype
             buildingCount = state.buildings.Count;
             routeRevision++;
             blockedCells.Clear();
+            entranceNodes.Clear();
             foreach (ColonyBuilding building in state.buildings)
             {
                 if (building.kind == BuildingKind.Road && building.IsComplete)
                     continue;
                 ColonyFootprint footprint = building.Footprint;
+                entranceNodes.Add(DoorNode(footprint));
                 for (int z = footprint.MinZ; z <= footprint.MaxZ; z++)
                 {
                     for (int x = footprint.MinX; x <= footprint.MaxX; x++)
@@ -1757,6 +1827,36 @@ namespace ColonyPrototype
             return state.raidArea.tiles.Count > 0;
         }
 
+        internal void RefreshDustObstacles()
+        {
+            dustCells.Clear();
+            foreach (SilverDust cloud in state.soil.clouds)
+            {
+                for (int z = (int)Math.Ceiling(cloud.z - cloud.radius); z <= cloud.z + cloud.radius; z++)
+                    for (int x = (int)Math.Ceiling(cloud.x - cloud.radius); x <= cloud.x + cloud.radius; x++)
+                        if (cloud.Contains(x, z))
+                            dustCells.Add(Pack(x, z));
+            }
+            routeRevision++;
+        }
+
+        internal void ExposeToDust()
+        {
+            SilverDust cloud = state.soil.clouds[state.soil.clouds.Count - 1];
+            foreach (Walker walker in walkers)
+            {
+                if (walker.Deployment != Deployment.None)
+                    continue;
+                ColonyPerson person = walker.Person;
+                bool exposed = person.insideBuildingId == 0
+                    ? cloud.Contains(person.x, person.z)
+                    : walker.Threshold != null && ColonySoilState.Outdoors(walker.Threshold) &&
+                      cloud.Covers(walker.Threshold.Footprint);
+                if (exposed)
+                    person.dustRecovery = SilverDust.Recovery;
+            }
+        }
+
         internal void RefreshRaidObstacles()
         {
             raidBlockedCells.Clear();
@@ -1808,6 +1908,15 @@ namespace ColonyPrototype
             {
                 if (walker.Deployment != Deployment.None)
                     continue;
+                if (walker.Threshold != null)
+                {
+                    // The last short segment is continuous. Keep its outdoor node reserved only in transit.
+                    walker.Node = DoorNode(walker.Threshold.Footprint);
+                    walker.Cell = NodeToCell(walker.Node);
+                    if (walker.Person.insideBuildingId == 0)
+                        occupiedNodes.Add(walker.Node);
+                    continue;
+                }
                 int x = (int)Math.Round(walker.Person.x * Lanes) + 1;
                 int z = (int)Math.Round(walker.Person.z * Lanes) + 1;
                 long node = Pack(x, z);
@@ -1842,29 +1951,121 @@ namespace ColonyPrototype
             return Pack(LandingX * Lanes + 1, LandingZ * Lanes + 1);
         }
 
-        private static bool AtGoal(Walker walker, long cell)
+        // Choose the closest lane on the street side. No path is allowed through the footprint.
+        private static long DoorNode(ColonyFootprint lot)
         {
-            int cx = UnpackX(cell);
-            int cz = UnpackZ(cell);
+            int x = lot.EntranceX * Lanes + 1;
+            int z = lot.EntranceZ * Lanes + 1;
+            int nx = lot.FrontX != 0 ? x - lot.FrontX : Math.Clamp((int)Math.Round(lot.DoorX * Lanes) + 1, x - 1, x + 1);
+            int nz = lot.FrontZ != 0 ? z - lot.FrontZ : Math.Clamp((int)Math.Round(lot.DoorZ * Lanes) + 1, z - 1, z + 1);
+            return Pack(nx, nz);
+        }
+
+        private bool AtGoal(Walker walker, long node)
+        {
+            // Callers have already checked that the candidate cell is open.
+            if (walker.EscapingDust)
+                return true;
+            if (walker.GoalSite != null)
+                return node == walker.ApproachNode;
+            long cell = NodeToCell(node);
             if (walker.Person.job == ColonyJob.Idle && walker.RestSite == null)
             {
-                int gx = UnpackX(walker.Goal);
-                int gz = UnpackZ(walker.Goal);
-                int distance = Math.Abs(cx - gx) + Math.Abs(cz - gz);
-                return distance >= 2 && distance <= 4 && cell != Landing;
+                int distance = Heuristic(UnpackX(cell), UnpackZ(cell), UnpackX(walker.Goal), UnpackZ(walker.Goal));
+                return distance >= 2 && distance <= 4 && cell != Landing && !entranceNodes.Contains(node);
             }
-            return walker.GoalSite == null ? cell == walker.Goal :
-                walker.GoalSite.Footprint.HasEntranceAt(cx, cz);
+            return cell == walker.Goal && (cell != Landing || !entranceNodes.Contains(node));
+        }
+
+        private static bool WalkToPoint(ColonyPerson person, float x, float z, float travel)
+        {
+            float dx = x - person.x;
+            float dz = z - person.z;
+            float distance = (float)Math.Sqrt(dx * dx + dz * dz);
+            if (distance <= travel)
+            {
+                person.x = x;
+                person.z = z;
+                return true;
+            }
+            person.x += dx * travel / distance;
+            person.z += dz * travel / distance;
+            return false;
+        }
+
+        private static bool ApproachDoor(Walker walker, ColonyBuilding site)
+        {
+            walker.Threshold = site;
+            walker.Person.thresholdId = site.id;
+            ColonyFootprint lot = site.Footprint;
+            bool courier = IsCourier(walker.Person.job);
+            float offset = courier ? 0.16f : -0.04f;
+            float x = lot.DoorX + lot.FrontX * offset;
+            float z = lot.DoorZ + lot.FrontZ * offset;
+            float travel = walker.DistanceCredit / Lanes;
+            walker.DistanceCredit = 0f;
+            // Keep the resident visible crossing the threshold for one movement step.
+            if (walker.Person.x != x || walker.Person.z != z)
+            {
+                bool reached = WalkToPoint(walker.Person, x, z, travel);
+                return courier && reached;
+            }
+            if (!courier)
+                walker.Person.insideBuildingId = site.id;
+            return true;
+        }
+
+        private bool LeaveDoor(Walker walker, float seconds)
+        {
+            if (walker.Person.insideBuildingId != 0)
+            {
+                if (IsBlocked(walker.Cell) || !occupiedNodes.Add(walker.Node))
+                    return false;
+                walker.Person.insideBuildingId = 0;
+                return true;
+            }
+
+            float x = (UnpackX(walker.Node) - 1) / (float)Lanes;
+            float z = (UnpackZ(walker.Node) - 1) / (float)Lanes;
+            float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
+            if (walker.Person.dustRecovery > 0f)
+                rate *= 0.5f;
+            if (WalkToPoint(walker.Person, x, z, GroundSpeed * rate * seconds))
+            {
+                ColonyFootprint lot = walker.Threshold.Footprint;
+                ClearDoor(walker);
+                // Leave the doorway clear even if two people are swapping destinations.
+                long forward = Pack(UnpackX(walker.Node) + lot.FrontX, UnpackZ(walker.Node) + lot.FrontZ);
+                if (!IsBlocked(NodeToCell(forward)) && !entranceNodes.Contains(forward) && occupiedNodes.Add(forward))
+                    SetNode(walker, forward);
+            }
+            return true;
+        }
+
+        private static void ClearDoor(Walker walker)
+        {
+            if (walker.Threshold == null)
+                return;
+            SetNode(walker, DoorNode(walker.Threshold.Footprint));
+            walker.Threshold = null;
+            walker.Person.thresholdId = 0;
+            walker.Person.insideBuildingId = 0;
+            walker.AtAssignment = false;
+            walker.Goal = InvalidKey;
+            walker.Steps.Clear();
+            walker.DistanceCredit = 0f;
         }
 
         private bool Move(Walker walker, long goal, float seconds, out bool arrived, ColonyBuilding site = null)
         {
-            arrived = false;
-            if (!PrepareRoute(walker, goal, site))
+            arrived = site != null && walker.Person.insideBuildingId == site.id;
+            if (arrived || (!walker.EscapingDust && !PrepareRoute(walker, goal, site)))
                 return false;
 
 
             float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
+            if (walker.Person.dustRecovery > 0f)
+                rate *= 0.5f;
 
             float baseSpeed = (visits.TryGetValue(walker.Cell, out byte v) && v >= TrailThreshold) ? TrailSpeed : GroundSpeed;
             // Smooth slope slowdown (0.5x on slopes > 5 deg, smoothly blended so there are no abrupt jumps).
@@ -1875,7 +2076,7 @@ namespace ColonyPrototype
             bool moved = false;
             while (true)
             {
-                arrived = !IsBlocked(walker.Cell) && AtGoal(walker, walker.Cell);
+                arrived = !IsBlocked(walker.Cell) && AtGoal(walker, walker.Node);
                 if (arrived)
                     break;
                 if (walker.DistanceCredit < 1f)
@@ -1898,6 +2099,11 @@ namespace ColonyPrototype
                 walker.DistanceCredit -= 1f;
                 moved = true;
             }
+            if (arrived && site != null)
+            {
+                arrived = ApproachDoor(walker, site);
+                return true;
+            }
             if (arrived)
                 walker.DistanceCredit = 0;
             return moved;
@@ -1911,8 +2117,11 @@ namespace ColonyPrototype
             gScore.Clear();
 
             long start = walker.Node;
-            int gx = UnpackX(walker.Goal) * Lanes + 1;
-            int gz = UnpackZ(walker.Goal) * Lanes + 1;
+            // The door is a single lane. Wait for the crossing to finish before searching again.
+            if (walker.GoalSite != null && occupiedNodes.Contains(walker.ApproachNode))
+                return false;
+            int gx = walker.GoalSite != null ? UnpackX(walker.ApproachNode) : UnpackX(walker.Goal) * Lanes + 1;
+            int gz = walker.GoalSite != null ? UnpackZ(walker.ApproachNode) : UnpackZ(walker.Goal) * Lanes + 1;
 
             cameFrom[start] = start;
             gScore[start] = 0;
@@ -1923,7 +2132,7 @@ namespace ColonyPrototype
             {
                 long node = openHeap.Pop().key;
                 long cell = NodeToCell(node);
-                if (!IsBlocked(cell) && AtGoal(walker, cell))
+                if (!IsBlocked(cell) && AtGoal(walker, node))
                 {
                     while (node != start)
                     {
@@ -1936,24 +2145,23 @@ namespace ColonyPrototype
                 int nx = UnpackX(node);
                 int nz = UnpackZ(node);
                 int nextG = gScore[node] + 1;
-                bool fromRaid = raidBlockedCells.Contains(cell);
 
-                QueueNode(Pack(nx - 1, nz), node, nextG, gx, gz, fromRaid);
-                QueueNode(Pack(nx + 1, nz), node, nextG, gx, gz, fromRaid);
-                QueueNode(Pack(nx, nz - 1), node, nextG, gx, gz, fromRaid);
-                QueueNode(Pack(nx, nz + 1), node, nextG, gx, gz, fromRaid);
+                QueueNode(Pack(nx - 1, nz), node, nextG, gx, gz);
+                QueueNode(Pack(nx + 1, nz), node, nextG, gx, gz);
+                QueueNode(Pack(nx, nz - 1), node, nextG, gx, gz);
+                QueueNode(Pack(nx, nz + 1), node, nextG, gx, gz);
             }
             return false;
         }
 
-        private void QueueNode(long next, long from, int nextG, int gx, int gz, bool fromRaid)
+        private void QueueNode(long next, long from, int nextG, int gx, int gz)
         {
             if (occupiedNodes.Contains(next))
                 return;
             if (gScore.TryGetValue(next, out int oldG) && nextG >= oldG)
                 return;
             long cell = NodeToCell(next);
-            if (IsTerrainOrBuildingBlocked(cell) || (raidBlockedCells.Contains(cell) && !fromRaid))
+            if (IsTerrainOrBuildingBlocked(cell) || EntersClosure(NodeToCell(from), cell))
                 return;
 
             gScore[next] = nextG;
@@ -1977,6 +2185,12 @@ namespace ColonyPrototype
 
         private bool PrepareRoute(Walker walker, long goal, ColonyBuilding site = null)
         {
+            if (site != null)
+            {
+                ColonyFootprint lot = site.Footprint;
+                goal = Pack(lot.EntranceX, lot.EntranceZ);
+                walker.ApproachNode = DoorNode(lot);
+            }
             if (walker.Goal == goal && walker.GoalSite == site && walker.RouteRevision == routeRevision)
                 return walker.HasRoute;
 
@@ -1986,6 +2200,8 @@ namespace ColonyPrototype
             walker.Route.Clear();
             walker.Steps.Clear();
             walker.HasRoute = false;
+            if (IsBlocked(goal))
+                return false;
 
             openHeap.Clear();
             cameFrom.Clear();
@@ -1998,14 +2214,13 @@ namespace ColonyPrototype
             gScore[start] = 0;
             openHeap.Push(start, Heuristic(UnpackX(start), UnpackZ(start), gx, gz));
 
-            ColonyFootprint footprint = site != null ? site.Footprint : default;
             int expanded = 0;
             while (openHeap.Count > 0 && expanded++ < MaxCoarseExpansions)
             {
                 long current = openHeap.Pop().key;
                 int cx = UnpackX(current);
                 int cz = UnpackZ(current);
-                if (!IsBlocked(current) && (site == null ? current == goal : footprint.HasEntranceAt(cx, cz)))
+                if (current == goal)
                 {
                     while (current != start)
                     {
@@ -2020,21 +2235,20 @@ namespace ColonyPrototype
                 }
 
                 int nextG = gScore[current] + 1;
-                bool fromRaid = raidBlockedCells.Contains(current);
-                VisitCell(Pack(cx - 1, cz), current, nextG, gx, gz, fromRaid);
-                VisitCell(Pack(cx + 1, cz), current, nextG, gx, gz, fromRaid);
-                VisitCell(Pack(cx, cz - 1), current, nextG, gx, gz, fromRaid);
-                VisitCell(Pack(cx, cz + 1), current, nextG, gx, gz, fromRaid);
+                VisitCell(Pack(cx - 1, cz), current, nextG, gx, gz);
+                VisitCell(Pack(cx + 1, cz), current, nextG, gx, gz);
+                VisitCell(Pack(cx, cz - 1), current, nextG, gx, gz);
+                VisitCell(Pack(cx, cz + 1), current, nextG, gx, gz);
             }
 
             return false;
         }
 
-        private void VisitCell(long cell, long from, int nextG, int gx, int gz, bool fromRaid)
+        private void VisitCell(long cell, long from, int nextG, int gx, int gz)
         {
             if (gScore.TryGetValue(cell, out int oldG) && nextG >= oldG)
                 return;
-            if (IsTerrainOrBuildingBlocked(cell) || (raidBlockedCells.Contains(cell) && !fromRaid))
+            if (IsTerrainOrBuildingBlocked(cell) || EntersClosure(from, cell))
                 return;
 
             gScore[cell] = nextG;
@@ -2053,7 +2267,11 @@ namespace ColonyPrototype
             return terrain != null && terrain.IsCellImpassable(x, z);
         }
 
-        private bool IsBlocked(long cell) => IsTerrainOrBuildingBlocked(cell) || raidBlockedCells.Contains(cell);
+        private bool IsClosed(long cell) => raidBlockedCells.Contains(cell) || dustCells.Contains(cell);
+        private bool IsBlocked(long cell) => IsTerrainOrBuildingBlocked(cell) || IsClosed(cell);
+        private bool EntersClosure(long from, long to) =>
+            (raidBlockedCells.Contains(to) && !raidBlockedCells.Contains(from)) ||
+            (dustCells.Contains(to) && !dustCells.Contains(from));
 
         private static int Heuristic(int ax, int az, int bx, int bz) => Math.Abs(ax - bx) + Math.Abs(az - bz);
         private static long Pack(int x, int z) => ((long)z << 32) | (uint)x;

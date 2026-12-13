@@ -69,7 +69,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 2;
+        public const int CurrentFormatVersion = 4;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -207,11 +207,17 @@ namespace ColonyPrototype
                     return false;
                 }
 
-                if (parsed.saveFormatVersion == 1)
+                if (parsed.saveFormatVersion < 4 || parsed.colonyState.soil == null)
+                    parsed.colonyState.soil = new ColonySoilState();
+                if (parsed.saveFormatVersion < 3)
                 {
-                    // Enlarging existing lots in place would cover neighbours and cut supply routes.
                     foreach (ColonyBuilding building in parsed.colonyState.buildings)
-                        building.legacyFootprint = true;
+                    {
+                        if (parsed.saveFormatVersion == 1)
+                            building.legacyFootprint = true;
+                        // Select an open side once the saved terrain has been restored.
+                        building.legacyDoorTurns = -1;
+                    }
                 }
 
                 if (parsed.colonyState.fortifications == null || parsed.colonyState.fortifications.Length < 3)

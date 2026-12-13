@@ -526,19 +526,24 @@ namespace ColonyPrototype
                 Fill(progress, Surface);
                 if (percent > 0)
                     Fill(new Rect(progress.x, progress.y, progress.width * percent / 100f, progress.height), Amber);
-                DrawConstructionStatus(project, plan);
+                DrawConstructionStatus(project, plan, state);
             }
             GUILayout.Space(5f);
         }
 
-        private void DrawConstructionStatus(ColonyBuilding site, BuildingPlan plan)
+        private void DrawConstructionStatus(ColonyBuilding site, BuildingPlan plan, ColonyState state)
         {
             if (site.IsBlueprint)
             {
+                if (site.silverRisk)
+                    GUILayout.Label($"Фундамент вскроет корку · пыль на {SilverDust.Lifetime:0} с", alert);
                 string metal = plan.Metal > 0 ? $" · металл {site.deliveredMetal}/{plan.Metal}" : "";
                 GUILayout.Label($"Доставлено · материалы {site.deliveredMaterials}/{plan.Materials}{metal}", body);
             }
-            if (!site.HasConstructionSupplies)
+            float dust = state.soil.DustAt(site.Footprint);
+            if (dust > 0f)
+                GUILayout.Label($"Стройка приостановлена · пыль ещё {Mathf.CeilToInt(dust)} с", danger);
+            else if (!site.HasConstructionSupplies)
                 GUILayout.Label("Ожидает доставку со склада.", alert);
             else if (site.buildersPresent == 0)
                 GUILayout.Label(site.builders == 0 ? "Ожидает свободных строителей." : "Строители в пути.", alert);
@@ -552,6 +557,20 @@ namespace ColonyPrototype
             GUILayout.BeginArea(Inset(RightRect, 7f));
             rightScroll = GUILayout.BeginScrollView(rightScroll);
             GUILayout.Label("Обстановка", heading);
+            if (state.soil.clouds.Count > 0)
+            {
+                float remaining = 0f;
+                foreach (SilverDust cloud in state.soil.clouds)
+                    remaining = Mathf.Max(remaining, cloud.secondsLeft);
+                GUILayout.Label($"Серебряная пыль · облаков {state.soil.clouds.Count} · до рассеивания {Mathf.CeilToInt(remaining)} с", danger);
+                GUILayout.Label("Жители обходят опасную зону. Открытые работы в ней приостановлены.", quiet);
+            }
+            int affected = 0;
+            foreach (ColonyPerson person in state.logistics.people)
+                if (person.dustRecovery > 0f)
+                    affected++;
+            if (affected > 0)
+                GUILayout.Label($"Замедлены пылью · {affected} чел.", alert);
             if (state.ended)
                 GUILayout.Label(state.won ? "Колония выстояла" : "Плацдарм потерян", state.won ? heading : danger);
             else if (state.battle.active)
@@ -653,7 +672,8 @@ namespace ColonyPrototype
             }
             else if (game.IsTerraforming)
             {
-                string op = game.ActiveTerraform == TerraformMode.Raise ? "Поднять рельеф (+0,5 м)" : "Опустить рельеф (−0,5 м)";
+                string op = game.ActiveTerraform == TerraformMode.Raise ? "Поднять рельеф" : "Опустить рельеф";
+                op += $" на {game.WorldSettings.terraformStepHeight:0.##} м";
                 if (!string.IsNullOrWhiteSpace(game.ToolHoverHint))
                 {
                     hint = $"{op} · {game.ToolHoverHint}";
@@ -661,16 +681,19 @@ namespace ColonyPrototype
                 }
                 else
                 {
-                    hint = $"{op} · квадрат 5×5 м. ЛКМ — изменить землю, ПКМ — отмена.";
+                    float size = game.WorldSettings.terraformBrushSize;
+                    hint = $"{op} · квадрат {size:0.#}×{size:0.#} м. ЛКМ — изменить землю, ПКМ — отмена.";
                     style = alert;
                 }
             }
             else if (game.IsPlacing)
             {
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(game.SelectedBuilding);
+                ColonyFootprint lot = ColonyFootprint.At(plan, 0f, 0f, false, game.PlacementTurns);
+                string orientation = $"{lot.Width}×{lot.Depth} · {game.PlacementTurns * 90}° · R — повернуть";
                 if (!string.IsNullOrWhiteSpace(game.ToolHoverHint))
                 {
-                    hint = $"«{plan.Name}» · Нельзя построить: {game.ToolHoverHint}";
+                    hint = $"«{plan.Name}» · {orientation} · {game.ToolHoverHint}";
                     style = danger;
                 }
                 else
@@ -678,7 +701,7 @@ namespace ColonyPrototype
                     string mode = game.SnapToGrid ? "по сетке" : "свободно";
                     string people = game.SelectedBuilding == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
                     string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
-                    hint = $"«{plan.Name}» · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{people} · {mode}. ЛКМ — заложить стройку, ПКМ — отменить.";
+                    hint = $"«{plan.Name}» · {orientation} · {plan.Materials} мат.{metal}{people} · {mode}. Жёлтый квадрат — вход. ЛКМ — строить, ПКМ — отменить.";
                     style = alert;
                 }
             }
@@ -690,8 +713,11 @@ namespace ColonyPrototype
 
 
             GUI.Label(new Rect(area.x + 8f, area.y + 3f, area.width - 16f, 34f), hint, style);
-            GUI.Label(new Rect(area.x + 8f, area.y + 36f, area.width - 16f, 20f),
-                "WASD  движение   ·   Shift / Ctrl  высота   ·   Пробел  пауза   ·   ПКМ  отмена / вращение   ·   Esc  отмена / сохранение", quiet);
+            Rect help = new Rect(area.x + 8f, area.y + 36f, area.width - 16f, 20f);
+            if ((game.IsPlacing || game.IsTerraforming) && !string.IsNullOrEmpty(game.SoilHint))
+                GUI.Label(help, game.SoilHint, game.SoilHazard ? alert : positive);
+            else
+                GUI.Label(help, "WASD  движение   ·   Shift / Ctrl  высота   ·   Пробел  пауза   ·   ПКМ  отмена / вращение   ·   Esc  отмена / сохранение", quiet);
         }
 
         private void DrawDetail(ColonyRuntime game, ColonyPerson person, ColonyBuilding building)
@@ -731,11 +757,19 @@ namespace ColonyPrototype
             {
                 GUILayout.Label($"{person.firstName} {person.lastName}", heading);
                 GUILayout.Label($"Возраст (лет) · {person.age}", body);
+                if (person.dustRecovery > 0f)
+                    GUILayout.Label($"Серебряная пыль · скорость ходьбы 50% ещё {Mathf.CeilToInt(person.dustRecovery)} с", danger);
                 GUILayout.Label($"Образование · {person.EducationName}", body);
                 GUILayout.Label($"Подготовка чертежей · {person.DrawingSpeedPercent}%",
                     person.DrawingSpeedPercent == 100 ? positive : body);
                 string wp = string.IsNullOrEmpty(person.workplace) ? "нет" : person.workplace;
                 GUILayout.Label($"Место работы · {wp}", body);
+                if (person.insideBuildingId > 0)
+                {
+                    ColonyBuilding location = game.State.buildings.Find(b => b.id == person.insideBuildingId);
+                    if (location != null)
+                        GUILayout.Label($"Внутри · {ColonyDevelopment.GetBuilding(location.kind).Name}", positive);
+                }
                 if (person.cargo > 0)
                     GUILayout.Label($"Груз · {ColonyLogistics.CargoName(person.cargoKind)} ({person.cargo} ед.)", body);
                 DrawPersonAssignment(game, person);
@@ -770,9 +804,23 @@ namespace ColonyPrototype
             BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
             GUILayout.Label(plan.Name, heading);
             ColonyFootprint lot = building.Footprint;
-            GUILayout.Label($"Размер в клетках · {lot.Width}×{lot.Depth}", quiet);
+            GUILayout.Label($"Размер в клетках · {lot.Width}×{lot.Depth}   Поворот · {lot.Turns * 90}°", quiet);
+            GUILayout.Label($"Глубина выемки · {plan.ExcavationCm} см", quiet);
+            if (building.IsComplete && ColonySoilState.Outdoors(building))
+            {
+                float dust = game.State.soil.DustAt(lot);
+                if (dust > 0f)
+                    GUILayout.Label($"Работа приостановлена · пыль ещё {Mathf.CeilToInt(dust)} с", danger);
+            }
+            if (game.State.soil.DustAt(lot.EntranceX, lot.EntranceZ))
+                GUILayout.Label("Серебряная пыль перекрыла вход.", alert);
+            else if (game.State.raidArea.IsClosed && game.State.raidArea.Contains(lot.EntranceX, lot.EntranceZ))
+                GUILayout.Label("Вход временно перекрыт налётом.", alert);
+            else if (!ColonyDevelopment.HasClearEntrance(game.State, lot, game.TerrainSystem))
+                GUILayout.Label("Вход перекрыт. Освободите подход к порогу.", alert);
+            DrawOccupants(game, building);
             if (!building.IsComplete)
-                DrawConstructionStatus(building, plan);
+                DrawConstructionStatus(building, plan, game.State);
             if (building.kind == BuildingKind.DesignOffice)
             {
                 DrawOffice(game, building);
@@ -828,6 +876,23 @@ namespace ColonyPrototype
                 GUILayout.Label($"Назначено работников · {building.assignedWorkers}", body);
             GUILayout.Label($"Расход · {input}", body);
             GUILayout.Label($"Выпуск · {output}", positive);
+        }
+
+        private void DrawOccupants(ColonyRuntime game, ColonyBuilding building)
+        {
+            bool first = true;
+            foreach (ColonyPerson resident in game.State.logistics.people)
+            {
+                if (resident.insideBuildingId != building.id)
+                    continue;
+                if (first)
+                {
+                    GUILayout.Label("Сейчас внутри · нажмите, чтобы открыть паспорт", quiet);
+                    first = false;
+                }
+                if (GUILayout.Button($"{resident.firstName} {resident.lastName}", splitButton))
+                    pendingAction = () => game.InspectOccupant(building.id, resident.id);
+            }
         }
 
         private void AssignButton(ColonyRuntime game, int officeId, int personId, string caption)
@@ -949,6 +1014,8 @@ namespace ColonyPrototype
                     ? ColonyDevelopment.WorkshopRawCost : ColonyDevelopment.FoundryRawCost))
                     GUILayout.Label("Ожидает доставку сырья.", alert);
             }
+            if (ColonySoilState.Outdoors(building) && state.soil.DustAt(building.Footprint) > 0f)
+                return;
             GUILayout.Label($"Рабочие на месте · {building.industryWorkersPresent}/{building.assignedWorkers}", body);
             if (building.industryWorkersPresent == 0)
                 GUILayout.Label(building.assignedWorkers == 0 ? "Не хватает свободных работников." : "Ожидает работника.", alert);

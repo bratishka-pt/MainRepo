@@ -62,6 +62,7 @@ namespace ColonyPrototype
 
         private GeneratedTerrainData generated;
         private float[] currentMeters;
+        private float[,] brushPatch;
         private float[] cachedSlopeDeg;
         private readonly Dictionary<long, float> heightDeltas = new Dictionary<long, float>();
 
@@ -459,6 +460,31 @@ namespace ColonyPrototype
             return SampleSlopeWorld(wx, wz) >= Settings.impassableSlopeDegrees;
         }
 
+        public bool TryGetSilverCover(int cellX, int cellZ, out float meters)
+        {
+            meters = 0f;
+            if (generated == null || !IsCellInsidePlayable(cellX, cellZ))
+                return false;
+            float wx = cellOriginX + cellX * cellSize;
+            float wz = cellOriginZ + cellZ * cellSize;
+            const TerrainFeatureFlags excluded = TerrainFeatureFlags.BorderMountain | TerrainFeatureFlags.Rock |
+                TerrainFeatureFlags.CanyonWall | TerrainFeatureFlags.Riverbed | TerrainFeatureFlags.Water |
+                TerrainFeatureFlags.MoistGround;
+            if ((SampleFeaturesWorld(wx, wz) & excluded) != 0)
+                return false;
+
+            // Geology follows the original relief. Raising or lowering the surface cannot turn basalt into silver.
+            int res = generated.Resolution;
+            float step = generated.MapSize / (res - 1);
+            float natural = ColonyTerrainGenerator.SampleHeightBilinear(generated.BaseMeters, res,
+                generated.TerrainOrigin, step, wx, wz);
+            float plateau = Settings.baseInteriorElevation + Settings.interiorReliefRange * Settings.plateauThreshold;
+            if (natural >= plateau)
+                return false;
+            meters = ColonySoilState.CrustMeters + (SampleHeightWorld(wx, wz) - natural);
+            return true;
+        }
+
         public float GetSlopeSpeedMultiplier(float cellX, float cellZ)
         {
             if (generated == null) return 1f;
@@ -587,7 +613,7 @@ namespace ColonyPrototype
             }
 
             float halfBrush = Settings.terraformBrushSize * 0.5f;
-            float outerHalf = halfBrush + Settings.terraformBlendMargin;
+            float outerHalf = halfBrush + Mathf.Max(generated.MapSize / (generated.Resolution - 1), Settings.terraformBlendMargin);
             if (!IsInsidePlayableWorld(worldX - outerHalf, worldZ - outerHalf) ||
                 !IsInsidePlayableWorld(worldX + outerHalf, worldZ + outerHalf))
             {
@@ -615,6 +641,12 @@ namespace ColonyPrototype
                     if (Mathf.Abs(worldX - bx) < padX && Mathf.Abs(worldZ - bz) < padZ)
                     {
                         reason = "Нельзя изменять землю под зданием или стройкой.";
+                        return false;
+                    }
+                    if (Mathf.Abs(worldX - (cellOriginX + fp.EntranceX * cellSize)) < buildingPad &&
+                        Mathf.Abs(worldZ - (cellOriginZ + fp.EntranceZ * cellSize)) < buildingPad)
+                    {
+                        reason = "Нельзя изменять землю у входа.";
                         return false;
                     }
                 }
@@ -676,8 +708,11 @@ namespace ColonyPrototype
             return true;
         }
 
-        public bool ApplyTerraform(float worldX, float worldZ, int direction)
+        // Preview and commit evaluate the same clamped, feathered patch, including the outer slope.
+        internal bool Terraform(float worldX, float worldZ, int direction, ColonySoilState soil,
+            SoilSurvey survey, bool commit)
         {
+            survey.Clear();
             if (generated == null || currentMeters == null) return false;
 
             int res = generated.Resolution;
@@ -697,7 +732,9 @@ namespace ColonyPrototype
 
             int w = ix1 - ix0 + 1;
             int h = iz1 - iz0 + 1;
-            float[,] patch = new float[h, w];
+            if (brushPatch == null || brushPatch.GetLength(0) != h || brushPatch.GetLength(1) != w)
+                brushPatch = new float[h, w];
+            float[,] patch = brushPatch;
             bool changed = false;
 
             for (int iz = iz0; iz <= iz1; iz++)
@@ -720,26 +757,40 @@ namespace ColonyPrototype
                         float nextH = Mathf.Clamp(baseH + nextDelta, 1f, generated.MaxHeight - 1f);
                         if (Mathf.Abs(nextH - currentH) > 0.0001f)
                         {
-                            currentMeters[idx] = nextH;
                             currentH = nextH;
                             changed = true;
-
-                            long key = PackKey(ix, iz);
-                            float storedDelta = nextH - baseH;
-                            if (Mathf.Abs(storedDelta) > 0.0005f)
-                                heightDeltas[key] = storedDelta;
-                            else
-                                heightDeltas.Remove(key);
                         }
                     }
-
-                    float norm = Mathf.Clamp01(currentH * invMax);
-                    generated.NormalizedHeights[iz, ix] = norm;
-                    patch[iz - iz0, ix - ix0] = norm;
+                    patch[iz - iz0, ix - ix0] = currentH;
                 }
             }
 
             if (!changed) return false;
+            if (direction < 0)
+                SurveyCuts(soil, survey, patch, ix0, iz0, ix1, iz1, step);
+            if (!commit)
+                return true;
+
+            for (int iz = iz0; iz <= iz1; iz++)
+            {
+                for (int ix = ix0; ix <= ix1; ix++)
+                {
+                    int idx = iz * res + ix;
+                    float nextH = patch[iz - iz0, ix - ix0];
+                    float norm = Mathf.Clamp01(nextH * invMax);
+                    generated.NormalizedHeights[iz, ix] = norm;
+                    patch[iz - iz0, ix - ix0] = norm;
+                    if (nextH == currentMeters[idx])
+                        continue;
+                    currentMeters[idx] = nextH;
+                    long key = PackKey(ix, iz);
+                    float storedDelta = nextH - generated.BaseMeters[idx];
+                    if (Mathf.Abs(storedDelta) > 0.0005f)
+                        heightDeltas[key] = storedDelta;
+                    else
+                        heightDeltas.Remove(key);
+                }
+            }
 
             if (runtimeTerrainData != null)
                 runtimeTerrainData.SetHeights(ix0, iz0, patch);
@@ -752,6 +803,34 @@ namespace ColonyPrototype
                 Mathf.Max(0, iz0 - 2), Mathf.Min(res - 1, iz1 + 2));
 
             return true;
+        }
+
+        private void SurveyCuts(ColonySoilState soil, SoilSurvey survey, float[,] patch,
+            int ix0, int iz0, int ix1, int iz1, float step)
+        {
+            // The terrain vertices are coarser than path cells. Interpolate the proposed heights
+            // at exactly the same cell centres used by foundations and the dust exclusion map.
+            Vector3 origin = generated.TerrainOrigin;
+            int x0 = Mathf.CeilToInt((origin.x + ix0 * step - cellOriginX) / cellSize);
+            int x1 = Mathf.FloorToInt((origin.x + ix1 * step - cellOriginX) / cellSize);
+            int z0 = Mathf.CeilToInt((origin.z + iz0 * step - cellOriginZ) / cellSize);
+            int z1 = Mathf.FloorToInt((origin.z + iz1 * step - cellOriginZ) / cellSize);
+            for (int z = z0; z <= z1; z++)
+            {
+                float wz = cellOriginZ + z * cellSize;
+                float fz = (wz - origin.z) / step - iz0;
+                int j = Mathf.Clamp(Mathf.FloorToInt(fz), 0, iz1 - iz0 - 1);
+                for (int x = x0; x <= x1; x++)
+                {
+                    float wx = cellOriginX + x * cellSize;
+                    float fx = (wx - origin.x) / step - ix0;
+                    int i = Mathf.Clamp(Mathf.FloorToInt(fx), 0, ix1 - ix0 - 1);
+                    float south = Mathf.Lerp(patch[j, i], patch[j, i + 1], fx - i);
+                    float north = Mathf.Lerp(patch[j + 1, i], patch[j + 1, i + 1], fx - i);
+                    float after = Mathf.Lerp(south, north, fz - j);
+                    survey.Sample(soil, this, x, z, SampleHeightWorld(wx, wz) - after);
+                }
+            }
         }
 
         public List<TerrainDeltaEntry> ExportTerrainDeltas()

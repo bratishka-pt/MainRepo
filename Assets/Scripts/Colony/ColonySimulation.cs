@@ -39,6 +39,7 @@ namespace ColonyPrototype
         public float positionX;
         public float positionZ;
         public int value;
+        public int quarterTurns;
         public int quotedCost;
         public int buildingId;
     }
@@ -61,6 +62,7 @@ namespace ColonyPrototype
         public float workLeft;
         public int builders;
         public int buildersPresent;
+        public bool silverRisk;
         // Reserved stock stays at the ship until a carrier loads it.
         public int reservedMaterials;
         public int reservedMetal;
@@ -70,6 +72,9 @@ namespace ColonyPrototype
         public int designerId;
         public bool designerPresent;
         public bool legacyFootprint;
+        public int quarterTurns;
+        // Pre-door saves keep the occupied rectangle even when a side entrance is needed.
+        public int legacyDoorTurns;
 
         public bool IsBlueprint => workLeft >= ColonyDevelopment.GetBuilding(kind).TotalWork;
         public int DemolitionCost => IsBlueprint ? 0 : ColonyDevelopment.GetBuilding(kind).Materials / 2;
@@ -90,9 +95,10 @@ namespace ColonyPrototype
             {
                 float cx = freePlacement ? positionX : x;
                 float cz = freePlacement ? positionZ : z;
-                if (legacyFootprint)
-                    return new ColonyFootprint(cx, cz);
-                return ColonyFootprint.At(ColonyDevelopment.GetBuilding(kind), cx, cz, !freePlacement);
+                ColonyFootprint lot = legacyFootprint ? new ColonyFootprint(cx, cz)
+                    : ColonyFootprint.At(ColonyDevelopment.GetBuilding(kind), cx, cz, !freePlacement, quarterTurns);
+                return legacyDoorTurns > 0
+                    ? new ColonyFootprint(lot.X, lot.Z, lot.Width, lot.Depth, legacyDoorTurns) : lot;
             }
         }
     }
@@ -215,6 +221,7 @@ namespace ColonyPrototype
         public List<ColonyBuilding> buildings = new List<ColonyBuilding>();
         public ColonyLogisticsState logistics = new ColonyLogisticsState();
         public ColonyRaidArea raidArea = new ColonyRaidArea();
+        public ColonySoilState soil = new ColonySoilState();
         public ColonyBattleState battle = new ColonyBattleState();
 
         public int WorkPercent => satisfaction < 30 ? 50 : satisfaction < 60 ? 75 : 100;
@@ -258,6 +265,8 @@ namespace ColonyPrototype
         private readonly IColonyTerrainQuery terrain;
         private readonly ColonyLogistics logistics;
         private readonly ColonyCombat combat;
+        private readonly SoilSurvey foundation = new SoilSurvey();
+        private const string DustWarning = "Вскрыта серебряная корка. Жители обходят опасное облако пыли.";
         private int nextBuildingId;
         private int growthProgress;
         private int hungryDays;
@@ -280,9 +289,32 @@ namespace ColonyPrototype
             UpdateStatus();
         }
 
-        internal void NotifyTerrainChanged()
+        internal void NotifyTerrainChanged(SoilSurvey survey)
         {
+            State.soil.terrainRevision++;
             logistics.NotifyTerrainChanged();
+            ReleaseDust(survey);
+            RefreshPlannedCuts();
+            UpdateStatus();
+        }
+
+        private void RefreshPlannedCuts()
+        {
+            foreach (ColonyBuilding site in State.buildings)
+            {
+                if (!site.IsBlueprint) continue;
+                foundation.Foundation(State.soil, terrain, site.Footprint, ColonyDevelopment.GetBuilding(site.kind));
+                site.silverRisk = foundation.Hazard;
+            }
+        }
+
+        private void ReleaseDust(SoilSurvey survey)
+        {
+            if (!State.soil.Fracture(survey))
+                return;
+            logistics.RefreshDustObstacles();
+            logistics.ExposeToDust();
+            State.eventText = DustWarning;
         }
 
         internal ColonySimulationSnapshot CaptureRuntimeSnapshot() => new ColonySimulationSnapshot
@@ -316,6 +348,18 @@ namespace ColonyPrototype
         {
             this.terrain = terrain;
             State = restoredState;
+            if (State.soil == null)
+                State.soil = new ColonySoilState();
+            foreach (ColonyBuilding building in State.buildings)
+            {
+                if (building.legacyDoorTurns >= 0)
+                    continue;
+                building.legacyDoorTurns = 0;
+                for (int turn = 1; turn < 4 && !ColonyDevelopment.HasClearEntrance(State, building.Footprint, terrain); turn++)
+                    building.legacyDoorTurns = turn;
+                if (!ColonyDevelopment.HasClearEntrance(State, building.Footprint, terrain))
+                    building.legacyDoorTurns = 0;
+            }
             logistics = new ColonyLogistics(State, firstNames, lastNames, terrain);
             combat = new ColonyCombat(State, logistics);
             if (snapshot != null)
@@ -336,6 +380,8 @@ namespace ColonyPrototype
                 nextBuildingId = maxId;
                 logistics.RestoreSnapshot(null);
             }
+            logistics.RefreshDustObstacles();
+            RefreshPlannedCuts();
             UpdateStatus();
         }
 
@@ -402,6 +448,13 @@ namespace ColonyPrototype
             if (State.paused || State.ended || seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds))
                 return false;
 
+            bool dusty = State.soil.clouds.Count > 0;
+            if (dusty && State.soil.Advance(seconds))
+            {
+                logistics.RefreshDustObstacles();
+                if (State.soil.clouds.Count == 0 && State.eventText == DustWarning)
+                    State.eventText = "Серебряная пыль рассеялась. Открытые работы можно продолжать.";
+            }
             // Credit only staff already at their desks at the start of this movement step.
             bool drafted = AdvanceDrawing(seconds);
             bool moved = logistics.Advance(seconds);
@@ -411,9 +464,9 @@ namespace ColonyPrototype
             bool fighting = State.battle.active;
             if (fighting)
                 AdvanceBattle(seconds);
-            if (moved || built || drafted || fighting)
+            if (moved || built || drafted || fighting || dusty)
                 UpdateStatus();
-            return moved || built || drafted || fighting;
+            return moved || built || drafted || fighting || dusty;
         }
 
         public bool Advance()
@@ -490,9 +543,11 @@ namespace ColonyPrototype
             BuildingPlan plan = ColonyDevelopment.GetBuilding(command.building);
             if (plan == null)
                 return Reject("Неизвестный тип постройки.", out error);
+            if (command.quarterTurns < 0 || command.quarterTurns > 3)
+                return Reject("Неверный угол поворота постройки.", out error);
             ColonyFootprint footprint = ColonyFootprint.At(plan,
                 command.freePlacement ? command.positionX : command.x,
-                command.freePlacement ? command.positionZ : command.z, !command.freePlacement);
+                command.freePlacement ? command.positionZ : command.z, !command.freePlacement, command.quarterTurns);
             error = ColonyDevelopment.PlacementError(State, command.building, footprint, terrain);
             if (error != null)
                 return false;
@@ -506,6 +561,7 @@ namespace ColonyPrototype
                 State.population -= HousingResidents;
                 State.today.residentsOut += HousingResidents;
             }
+            foundation.Foundation(State.soil, terrain, footprint, plan);
             State.buildings.Add(new ColonyBuilding
             {
                 id = ++nextBuildingId,
@@ -513,10 +569,12 @@ namespace ColonyPrototype
                 x = (int)Math.Floor(footprint.X + (command.freePlacement ? 0.5f : 0f)),
                 z = (int)Math.Floor(footprint.Z + (command.freePlacement ? 0.5f : 0f)),
                 freePlacement = command.freePlacement,
+                quarterTurns = command.quarterTurns,
                 positionX = footprint.X,
                 positionZ = footprint.Z,
                 reservedMaterials = plan.Materials,
                 reservedMetal = plan.Metal,
+                silverRisk = foundation.Hazard,
                 workLeft = plan.TotalWork
             });
             ReassignWorkers();
@@ -591,8 +649,21 @@ namespace ColonyPrototype
                 if (present == 0 || !building.HasConstructionSupplies)
                     continue;
 
+                // The first foundation step excavates the lot. An unstaffed plan never disturbs soil.
+                bool firstCut = building.IsBlueprint;
                 building.workLeft = Math.Max(0f, building.workLeft - present * seconds * workRate);
                 changed = true;
+                if (firstCut)
+                {
+                    foundation.Foundation(State.soil, terrain, building.Footprint, ColonyDevelopment.GetBuilding(building.kind));
+                    building.silverRisk = false;
+                    if (foundation.Hazard)
+                    {
+                        ReleaseDust(foundation);
+                        building.buildersPresent = 0;
+                        RefreshPlannedCuts();
+                    }
+                }
                 if (!building.IsComplete)
                     continue;
 
@@ -1281,7 +1352,10 @@ namespace ColonyPrototype
             }
             State.garrisonReserveDays = reserveDays == int.MaxValue ? 0 : reserveDays;
 
-            if (State.farmCapacity == 0)
+            if (State.farmWorkersPresent == 0 && State.buildings.Exists(b => b.kind == BuildingKind.Farm &&
+                b.IsComplete && State.soil.DustAt(b.Footprint) > 0f))
+                State.farmStatus = "Работа на ферме приостановлена из-за серебряной пыли.";
+            else if (State.farmCapacity == 0)
                 State.farmStatus = "Ферму ещё предстоит построить.";
             else if (State.farmWorkers == 0)
                 State.farmStatus = "Ферма простаивает. Не хватает свободных колонистов.";
