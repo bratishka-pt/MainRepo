@@ -39,7 +39,8 @@ namespace ColonyPrototype
         private static readonly BuildingKind[] Buildable =
         {
             BuildingKind.Housing, BuildingKind.Farm, BuildingKind.Recreation, BuildingKind.BrickPress,
-            BuildingKind.DesignOffice, BuildingKind.Quarry, BuildingKind.Workshop, BuildingKind.Foundry, BuildingKind.WindGenerator
+            BuildingKind.ClayPit, BuildingKind.BrickFactory,
+            BuildingKind.DesignOffice, BuildingKind.Quarry, BuildingKind.Foundry, BuildingKind.WindGenerator
         };
 
         private Vector2 leftScroll;
@@ -163,7 +164,7 @@ namespace ColonyPrototype
             showingGame = game.IsInGame && state != null;
             escapeMenuOpen = showingGame && game.IsEscapeMenuOpen;
             ColonyPerson person = game.SelectedPerson;
-            expandedDetail = game.InspectedBuilding?.kind == BuildingKind.DesignOffice;
+            expandedDetail = game.InspectedBuilding?.kind is BuildingKind.DesignOffice or BuildingKind.ClayPit or BuildingKind.BrickFactory;
             int personId = person?.id ?? 0;
             int buildingId = game.InspectedBuilding?.id ?? 0;
             if (lastPersonId != personId || lastBuildingId != buildingId)
@@ -456,12 +457,16 @@ namespace ColonyPrototype
             GUILayout.Label(complete ? "За последние полные сутки" : "С начала первых суток", quiet);
             Row("Ресурс", "Запас", "Приход / расход", true);
             Row("Жители", state.population.ToString(), $"{totals.residentsIn} / {totals.residentsOut}");
-            Row("Свободные материалы", state.materials.ToString(), $"{totals.materialsIn} / {totals.materialsOut}");
-            if (state.HasResearch(ResearchKind.LocalMaterials))
+            Row("Свободная глина", state.clay.ToString(), $"{totals.clayIn} / {totals.clayOut}");
+            int processing = 0;
+            foreach (ColonyBuilding kiln in state.buildings) processing += kiln.clayBatch;
+            if (processing > 0) GUILayout.Label($"Глина в обжиге · {processing}", quiet);
+            Row("Кирпичи", state.bricks.ToString(), $"{totals.bricksIn} / {totals.bricksOut}");
+            if (state.HasResearch(ResearchKind.LocalMining))
             {
-                int totalRaw = state.rawMaterials + state.localRawStock + state.rawInTransit;
-                Row("Сырьё всего", totalRaw.ToString(), $"{totals.rawMaterialsIn} / {totals.rawMaterialsOut}");
-                GUILayout.Label($"Сырьё на складе · {state.rawMaterials}, в пути · {state.rawInTransit}", quiet);
+                int totalRaw = state.rawOre + state.localRawStock + state.rawInTransit;
+                Row("Сырьё всего", totalRaw.ToString(), $"{totals.rawOreIn} / {totals.rawOreOut}");
+                GUILayout.Label($"Сырьё на складе · {state.rawOre}, в пути · {state.rawInTransit}", quiet);
                 Row("Свободный металл", state.metal.ToString(), $"{totals.metalIn} / {totals.metalOut}");
                 int storedWater = 0, carriedWater = 0;
                 foreach (ColonyBuilding site in state.buildings)
@@ -567,15 +572,14 @@ namespace ColonyPrototype
         {
             BuildingPlan plan = ColonyDevelopment.GetBuilding(kind);
             bool wasEnabled = GUI.enabled;
-            GUI.enabled = wasEnabled && state.materials >= plan.Materials && state.metal >= plan.Metal &&
-                (kind != BuildingKind.Housing || ColonyDevelopment.HousingError(state) == null);
+            int price = ColonyDevelopment.BrickPrice(state, kind);
+            GUI.enabled = wasEnabled && state.bricks >= price && state.metal >= plan.Metal;
             bool selected = game.IsPlacing && game.SelectedBuilding == kind;
-            string residents = kind == BuildingKind.Housing ? $" + {ColonySimulation.HousingResidents} жителей" : "";
+            string cost = price == 0 ? "бесплатно" : $"{price} кирп.";
             string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
-            string label = $"{(selected ? "• " : "")}{plan.Name} · {plan.Width}×{plan.Depth} · {plan.Materials} мат.{metal}{residents}";
-            string hint = state.materials < plan.Materials ? $"Не хватает материалов · {plan.Materials - state.materials}" :
+            string label = $"{(selected ? "• " : "")}{plan.Name} · {plan.Width}×{plan.Depth} · {cost}{metal}";
+            string hint = state.bricks < price ? $"Не хватает кирпичей · {price - state.bricks}" :
                 state.metal < plan.Metal ? $"Не хватает металла · {plan.Metal - state.metal}" :
-                kind == BuildingKind.Housing && !GUI.enabled ? ColonyDevelopment.HousingError(state) :
                 $"Разместить на карте · {plan.Name}. R — повернуть, ПКМ — отменить.";
             if (GUILayout.Button(new GUIContent(label, hint), button))
                 pendingAction = () => game.SelectBuilding(kind);
@@ -584,6 +588,10 @@ namespace ColonyPrototype
             {
                 if (kind == BuildingKind.Quarry)
                     GUILayout.Label("Рабочий добывает сырьё, носильщик пополняет бак из реки. Без воды даже на платформе поднимется пыль.", quiet);
+                else if (kind == BuildingKind.ClayPit)
+                    GUILayout.Label("До 3 человек. Каждый добудет 80–100 глины за 10 с работы и погибнет.", alert);
+                else if (kind == BuildingKind.BrickFactory)
+                    GUILayout.Label("Для работы нужны 4 свободных жителя. Обжиг 1 кирпича занимает 0,5 с.", quiet);
                 DrawFoundationChoice(game, state, plan);
             }
         }
@@ -646,7 +654,8 @@ namespace ColonyPrototype
                 if (site.silverRisk)
                     GUILayout.Label($"Фундамент вскроет корку · пыль на {SilverDust.Lifetime:0} с", alert);
                 string metal = plan.Metal > 0 ? $" · металл {site.deliveredMetal}/{plan.Metal}" : "";
-                GUILayout.Label($"Доставлено · материалы {site.deliveredMaterials}/{plan.Materials}{metal}", body);
+                if (site.brickCost > 0 || plan.Metal > 0)
+                    GUILayout.Label($"Доставлено · кирпичи {site.deliveredBricks}/{site.brickCost}{metal}", body);
             }
             float dust = state.soil.DustAt(site.Footprint);
             if (dust > 0f)
@@ -754,7 +763,7 @@ namespace ColonyPrototype
                 Send(game, CommandKind.Counterattack);
             if (GUILayout.Button("Разведка · укрепления", button))
                 Send(game, CommandKind.Recon, 0);
-            if (GUILayout.Button("Разведка · брикеты и материалы", button))
+            if (GUILayout.Button("Разведка · брикеты и кирпичи", button))
                 Send(game, CommandKind.Recon, 1);
             GUI.enabled = wasEnabled;
         }
@@ -801,12 +810,13 @@ namespace ColonyPrototype
                 else
                 {
                     string mode = game.SnapToGrid ? "по сетке" : "свободно";
-                    string people = game.SelectedBuilding == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
+                    int price = ColonyDevelopment.BrickPrice(state, game.SelectedBuilding);
+                    string cost = price == 0 ? "бесплатно" : $"{price} кирп.";
                     string metal = plan.Metal > 0 ? $" · {plan.Metal} металла" : "";
                     string controls = game.SelectedBuilding == BuildingKind.Quarry
                         ? (string.IsNullOrEmpty(game.WaterHint) ? "Для мокрой добычи нужна речная вода."
                             : $"{game.WaterHint} · без воды будет пыль.") : "Жёлтый квадрат — вход. ЛКМ — строить, ПКМ — отменить.";
-                    hint = $"«{plan.Name}» · {orientation} · {plan.Materials} мат.{metal}{people} · {mode}. {controls}";
+                    hint = $"«{plan.Name}» · {orientation} · {cost}{metal} · {mode}. {controls}";
                     style = alert;
                 }
             }
@@ -845,18 +855,20 @@ namespace ColonyPrototype
                 if (building.IsBlueprint)
                 {
                     GUILayout.Label("Резерв на складе освободится сразу. Груз со стройки и из пути носильщик вернёт на склад.", body);
-                    if (building.kind == BuildingKind.Housing)
-                        GUILayout.Label("Жители вернутся в пределах свободных мест.", quiet);
                 }
                 else
-                    GUILayout.Label($"За снос будет списано материалов · {price}.", alert);
+                    GUILayout.Label($"За снос будет списано кирпичей · {price}.", alert);
                 bool enabled = GUI.enabled;
-                GUI.enabled = enabled && !game.State.ended && game.State.materials >= price;
-                if (DemolitionButton(building.IsBlueprint ? "Отменить стройку" : $"Подтвердить снос · {price} мат."))
+                bool busy = building.kind == BuildingKind.ClayPit && building.assignedWorkers > 0;
+                if (busy) GUILayout.Label("Снос доступен после завершения всех смен в карьере.", alert);
+                if (building.clayBatch > 0)
+                    GUILayout.Label($"На склад вернётся глина · {building.clayBatch}. Прогресс обжига потеряется.", alert);
+                GUI.enabled = enabled && !busy && !game.State.ended && game.State.bricks >= price;
+                if (DemolitionButton(building.IsBlueprint ? "Отменить стройку" : $"Подтвердить снос · {price} кирп."))
                     pendingAction = () => game.ConfirmDemolition(building.id, price);
                 GUI.enabled = enabled;
-                if (game.State.materials < price)
-                    GUILayout.Label("Недостаточно материалов для сноса.", danger);
+                if (game.State.bricks < price)
+                    GUILayout.Label("Недостаточно кирпичей для сноса.", danger);
             }
             else if (person != null)
             {
@@ -890,7 +902,7 @@ namespace ColonyPrototype
                 GUILayout.Label($"Выпуск · {ColonySimulation.WasteName} · {residents / 5f:0.00} за такт", positive);
                 GUILayout.Label($"Продовольственные носильщики · {game.State.courierWorkers}", body);
                 GUILayout.Label(game.State.logistics.courierStatus, quiet);
-                if (game.State.industryCourierWorkers > 0 || game.State.HasResearch(ResearchKind.LocalMaterials) ||
+                if (game.State.industryCourierWorkers > 0 || game.State.HasResearch(ResearchKind.LocalMining) ||
                     game.State.buildings.Exists(building => !building.HasConstructionSupplies))
                 {
                     GUILayout.Label($"Носильщики стройки и производства · {game.State.industryCourierWorkers}", body);
@@ -933,6 +945,16 @@ namespace ColonyPrototype
                 GUILayout.Label("Вход временно перекрыт налётом.", alert);
             else if (!ColonyDevelopment.HasClearEntrance(game.State, lot, game.TerrainSystem))
                 GUILayout.Label("Вход перекрыт. Освободите подход к порогу.", alert);
+            if (building.kind is BuildingKind.ClayPit or BuildingKind.BrickFactory)
+            {
+                GUILayout.Label(building.brickCost == 0 ? "Постройка бесплатна" : $"Стоимость · {building.brickCost} кирп.", quiet);
+                if (!building.IsComplete)
+                    DrawConstructionStatus(building, plan, game.State);
+                else
+                    DrawClaySite(game, building);
+                DrawOccupants(game, building);
+                return;
+            }
             DrawOccupants(game, building);
             if (!building.IsComplete)
                 DrawConstructionStatus(building, plan, game.State);
@@ -985,8 +1007,7 @@ namespace ColonyPrototype
                     break;
             }
             GUILayout.Label(purpose, body);
-            string price = building.kind == BuildingKind.Housing ? $" и {ColonySimulation.HousingResidents} жителей" : "";
-            GUILayout.Label($"Строительство · {plan.Materials} ед. материалов{price}", quiet);
+            GUILayout.Label($"Строительство · {plan.Bricks} ед. кирпичей", quiet);
             if (!building.IsComplete)
                 GUILayout.Label("Нормы ниже действуют после завершения стройки.", quiet);
             else if (staffed)
@@ -1022,8 +1043,56 @@ namespace ColonyPrototype
                 };
         }
 
+        private void WorkBar(float fraction)
+        {
+            Rect bar = GUILayoutUtility.GetRect(0f, 6f, GUILayout.ExpandWidth(true));
+            Fill(bar, Surface);
+            Fill(new Rect(bar.x, bar.y, bar.width * Mathf.Clamp01(fraction), bar.height), Amber);
+        }
+
+        private void DrawMiner(ColonyPerson person)
+        {
+            string status = person.insideBuildingId == person.pitId
+                ? $"{person.miningSeconds:0.0} / {ColonySimulation.MiningDuration:0} с" : "в пути";
+            GUILayout.Label($"{person.lastName} {person.firstName} · {person.clayYield} глины · {status}", body);
+            WorkBar(person.miningSeconds / ColonySimulation.MiningDuration);
+        }
+
+        private void DrawClaySite(ColonyRuntime game, ColonyBuilding site)
+        {
+            if (site.kind == BuildingKind.ClayPit)
+            {
+                GUILayout.Label($"Карьер №{site.id} · занято {site.assignedWorkers}/{ColonySimulation.PitCapacity}", body);
+                GUILayout.Label("За 10 с каждый добудет 80–100 глины и погибнет. Отозвать нельзя.", danger);
+                if (game.Role != ColonyRole.Military && site.assignedWorkers < ColonySimulation.PitCapacity &&
+                    CanSend(game, game.State) && GUILayout.Button("Выбрать жителей", button))
+                    pendingAction = () => OpenRoster(game, CommandKind.SendToPit, site.id);
+                foreach (ColonyPerson person in game.State.logistics.people)
+                    if (person.pitId == site.id) DrawMiner(person);
+                return;
+            }
+            GUILayout.Label($"На месте · {site.industryWorkersPresent}/{ColonySimulation.FactoryCrew}    Свободная глина · {game.State.clay}", body);
+            if (site.assignedWorkers == 0)
+                GUILayout.Label("Для запуска нужны 4 свободных жителя. Назначаются автоматически.", alert);
+            else if (site.industryWorkersPresent < ColonySimulation.FactoryCrew)
+                GUILayout.Label("Ожидание рабочих. Переработка приостановлена.", alert);
+            if (site.clayBatch == 0)
+                GUILayout.Label("Партии нет · из 1 глины получается 1 кирпич за 0,5 с.", quiet);
+            else
+            {
+                float duration = site.clayBatch * ColonySimulation.SecondsPerBrick;
+                GUILayout.Label($"{site.clayBatch} глины → {site.clayBatch} кирп. · осталось {duration - site.kilnSeconds:0.0} с", body);
+                WorkBar(site.kilnSeconds / duration);
+            }
+        }
+
         private void DrawPersonAssignment(ColonyRuntime game, ColonyPerson person)
         {
+            if (person.pitId > 0)
+            {
+                DrawMiner(person);
+                return;
+            }
             if (person.Serving || game.Role == ColonyRole.Military || !CanSend(game, game.State))
                 return;
             ColonyBuilding free = null;
@@ -1047,7 +1116,7 @@ namespace ColonyPrototype
         {
             ColonyState state = game.State;
             GUILayout.Label("Одно рабочее место. Инженер или архитектор готовит чертежи вдвое быстрее остальных.", body);
-            GUILayout.Label($"Строительство · {ColonyDevelopment.GetBuilding(office.kind).Materials} ед. материалов", quiet);
+            GUILayout.Label($"Строительство · {ColonyDevelopment.GetBuilding(office.kind).Bricks} ед. кирпичей", quiet);
             if (!office.IsComplete)
                 return;
 
@@ -1088,7 +1157,7 @@ namespace ColonyPrototype
             {
                 foreach (ColonyPerson p in state.logistics.people)
                 {
-                    if ((p.DrawingSpeedPercent == 100) != (pass == 0) || p.Serving || p.job == ColonyJob.Designer)
+                    if ((p.DrawingSpeedPercent == 100) != (pass == 0) || p.Serving || p.pitId != 0 || p.job == ColonyJob.Designer)
                         continue;
                     string work = p.detached ? "На задании" : p.cargo > 0 ? "Переносит груз" : p.workplace ?? "Свободен";
                     bool enabled = GUI.enabled;
@@ -1109,7 +1178,7 @@ namespace ColonyPrototype
         private void DrawIndustryDetails(ColonyState state, ColonyBuilding building, BuildingPlan plan)
         {
             string metal = plan.Metal > 0 ? $" и {plan.Metal} ед. металла" : "";
-            GUILayout.Label($"Строительство · {plan.Materials} ед. материалов{metal}", quiet);
+            GUILayout.Label($"Строительство · {plan.Bricks} ед. кирпичей{metal}", quiet);
             if (!building.IsComplete)
                 return;
 
@@ -1118,9 +1187,6 @@ namespace ColonyPrototype
             {
                 case BuildingKind.Quarry:
                     process = $"Сырьё · {ColonyDevelopment.QuarryOutput(state)} ед. за такт";
-                    break;
-                case BuildingKind.Workshop:
-                    process = $"{ColonyDevelopment.WorkshopRawCost} ед. сырья → {ColonyDevelopment.WorkshopOutput(state)} ед. материалов за такт.";
                     break;
                 case BuildingKind.Foundry:
                     process = $"{ColonyDevelopment.FoundryRawCost} ед. сырья → 1 ед. металла за такт.";
@@ -1149,12 +1215,11 @@ namespace ColonyPrototype
                 else if (building.assignedWorkers > 0)
                     GUILayout.Label("Для доставки воды нужен ещё один свободный житель.", alert);
             }
-            else if (ColonyLogistics.IsFactory(building.kind))
+            else if (building.kind == BuildingKind.Foundry)
             {
                 GUILayout.Label($"Привезено сырья · {building.rawStock}", body);
-                GUILayout.Label($"Ждёт вывоза · {ColonyLogistics.CargoName(ColonyLogistics.ProductKind(building.kind))} ({building.productStock} ед.)", body);
-                if (building.rawStock < (building.kind == BuildingKind.Workshop
-                    ? ColonyDevelopment.WorkshopRawCost : ColonyDevelopment.FoundryRawCost))
+                GUILayout.Label($"Ждёт вывоза · {ColonyLogistics.CargoName(ColonyCargo.Metal)} ({building.productStock} ед.)", body);
+                if (building.rawStock < ColonyDevelopment.FoundryRawCost)
                     GUILayout.Label("Ожидает доставку сырья.", alert);
             }
             if (ColonySoilState.Outdoors(building) && state.soil.DustAt(building.Footprint) > 0f)
@@ -1163,10 +1228,9 @@ namespace ColonyPrototype
             if (building.industryWorkersPresent == 0)
                 GUILayout.Label(building.assignedWorkers == 0 ? "Не хватает свободных работников." : "Ожидает работника.", alert);
             if (state.HasResearch(ResearchKind.Automation) &&
-                (building.kind == BuildingKind.Workshop || building.kind == BuildingKind.Foundry))
+                building.kind == BuildingKind.Foundry)
             {
-                int bonus = building.kind == BuildingKind.Workshop
-                    ? ColonyDevelopment.AutomationWorkshopBonus : ColonyDevelopment.AutomationFoundryBonus;
+                int bonus = ColonyDevelopment.AutomationFoundryBonus;
                 GUILayout.Label($"При выделенной мощности выпуск выше на {bonus} ед. за такт.", quiet);
             }
         }
@@ -1327,7 +1391,7 @@ namespace ColonyPrototype
                 else if (slot.IsValid)
                     label = $"{prefix}Ячейка {slot.SlotNumber}  ·  {slot.TimestampText}  ·  {slot.GameTimeText}\n{slot.DetailsText}";
                 else
-                    label = $"{prefix}Ячейка {slot.SlotNumber}  ·  Повреждена / другая версия ({slot.ErrorText})";
+                    label = $"{prefix}Ячейка {slot.SlotNumber}  ·  {slot.ErrorText}";
 
                 if (isSelected)
                     GUI.backgroundColor = new Color(0.42f, 0.86f, 0.62f);
@@ -1456,7 +1520,7 @@ namespace ColonyPrototype
             GUILayout.EndHorizontal();
             GUILayout.Label("Земные технологии есть в архиве корабля. Назначьте жителя в бюро, чтобы подготовить чертежи под местное сырьё и оборудование.", body);
             GUILayout.Label($"Промышленность · {ColonyDevelopment.IndustryStage(state)}", positive);
-            GUILayout.Label($"Свободно на складе · материалы {state.materials}, сырьё {state.rawMaterials}, металл {state.metal}   Мощность {state.industryPower}", quiet);
+            GUILayout.Label($"Свободно на складе · кирпичи {state.bricks}, сырьё {state.rawOre}, металл {state.metal}   Мощность {state.industryPower}", quiet);
             if (state.DrawingInProgress)
                 DrawDrawingStatus(state);
             else if (state.activeResearch >= 0)
@@ -1478,7 +1542,7 @@ namespace ColonyPrototype
         {
             GUILayout.Label(title, heading);
             if (foundations)
-                GUILayout.Label("Выберите «Без выемки» или нажмите F при размещении. Корка останется целой. Дополнительные материалы не требуются.", quiet);
+                GUILayout.Label("Выберите «Без выемки» или нажмите F при размещении. Корка останется целой. Дополнительные кирпичи не требуются.", quiet);
             else if (drawings)
                 GUILayout.Label("Сырьё и металл расходуются на образцы.", quiet);
             for (int i = 0; i < ColonyDevelopment.ResearchCount; i++)

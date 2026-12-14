@@ -264,7 +264,7 @@ public static class ColonyTerrainVerification
                     float preSaveYaw = cam.Yaw;
                     float preSavePitch = cam.Pitch;
                     int preSaveSeed = ts.Seed;
-                    int preSaveMat = game.State.materials;
+                    int preSaveMat = game.State.bricks;
                     int preSavePop = game.State.population;
                     Color sampleBiome = ts.SampleBiomeWeightsWorld(140f, 180f);
 
@@ -282,7 +282,7 @@ public static class ColonyTerrainVerification
                     Assert(game.LoadFromSlot(1, out string loadMsg, tempSaveDir), "Cold load from Main Menu succeeded: " + loadMsg);
                     Assert(game.IsInGame && game.State != null, "In-game state active after cold load");
                     Assert(game.State.buildings.Count == 1, "Restored building count = 1");
-                    Assert(game.State.materials == preSaveMat && game.State.population == preSavePop, "Restored resources & population");
+                    Assert(game.State.bricks == preSaveMat && game.State.population == preSavePop, "Restored resources & population");
                     Assert(game.TerrainSystem.Seed == preSaveSeed, "Restored terrain seed");
                     Assert(Mathf.Abs(game.TerrainSystem.SampleHeightWorld(tx, tz) - editedH) < 0.02f, "Restored terraformed height");
                     Assert(game.TerrainSystem.SampleBiomeWeightsWorld(140f, 180f) == sampleBiome, "Restored exact biome distribution");

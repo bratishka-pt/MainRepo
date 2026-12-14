@@ -732,7 +732,7 @@ namespace ColonyPrototype
             position = default;
             bool field = site.Stage == 2 && site.Kind == BuildingKind.Farm;
             bool turbine = site.Stage == 2 && site.Kind == BuildingKind.WindGenerator;
-            bool quarry = site.Stage == 2 && site.Kind == BuildingKind.Quarry;
+            bool quarry = site.Stage == 2 && (site.Kind == BuildingKind.Quarry || site.Kind == BuildingKind.ClayPit);
             if (site.Stage != 3 && site.Stage != 0 && !field && !quarry && !turbine)
                 return false;
 
@@ -1070,7 +1070,7 @@ namespace ColonyPrototype
 
             float front = -footprint.FacadeDepth * cellSize * ColonyFootprint.WallCoverage * 0.5f;
             float door = footprint.DoorOffset * cellSize;
-            if (kind == BuildingKind.Farm || kind == BuildingKind.Quarry || kind == BuildingKind.WindGenerator)
+            if (kind == BuildingKind.Farm || kind == BuildingKind.ClayPit || kind == BuildingKind.Quarry || kind == BuildingKind.WindGenerator)
             {
                 Part("Left gatepost", door - 0.24f, 0f, front, 0.07f, h * 1.28f, 0.09f, dark);
                 Part("Right gatepost", door + 0.24f, 0f, front, 0.07f, h * 1.28f, 0.09f, dark);
@@ -1087,14 +1087,18 @@ namespace ColonyPrototype
                             Color.Lerp(tint, light, i % 2 == 0 ? 0.7f : 0.3f));
                     }
                     return;
+                case BuildingKind.ClayPit:
                 case BuildingKind.Quarry:
-                    Vector3 tank = new Vector3(size.x * 0.34f, size.y, -size.z * 0.3f);
-                    Part("Water tank", tank.x, tank.y, tank.z, 0.68f, 0.3f, 0.68f, dark);
-                    view.TankGauge = Box("Water level", view.Root.transform);
-                    view.TankGauge.transform.rotation = facing;
-                    view.TankGauge.transform.position = view.Ground + facing * tank + Vector3.up * 0.3f;
-                    view.Parts.Add(new Bounds(view.TankGauge.transform.position, new Vector3(0.52f, 0.43f, 0.52f)));
-                    view.Bounds.Encapsulate(view.Parts[view.Parts.Count - 1]);
+                    if (kind == BuildingKind.Quarry)
+                    {
+                        Vector3 tank = new Vector3(size.x * 0.34f, size.y, -size.z * 0.3f);
+                        Part("Water tank", tank.x, tank.y, tank.z, 0.68f, 0.3f, 0.68f, dark);
+                        view.TankGauge = Box("Water level", view.Root.transform);
+                        view.TankGauge.transform.rotation = facing;
+                        view.TankGauge.transform.position = view.Ground + facing * tank + Vector3.up * 0.3f;
+                        view.Parts.Add(new Bounds(view.TankGauge.transform.position, new Vector3(0.52f, 0.43f, 0.52f)));
+                        view.Bounds.Encapsulate(view.Parts[view.Parts.Count - 1]);
+                    }
                     for (int i = 0; i < 3; i++)
                     {
                         float depth = size.z * (0.50f - i * 0.14f);
@@ -1112,8 +1116,15 @@ namespace ColonyPrototype
 
             Part("Door", door, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
             Part("Roof", 0f, size.y, 0f, size.x * 1.04f, h * 0.14f, size.z * 1.04f, light);
-            if (kind == BuildingKind.Foundry)
+            if (kind == BuildingKind.Foundry || kind == BuildingKind.BrickFactory)
                 Part("Chimney", size.x * 0.28f, size.y, size.z * 0.21f, h * 0.8f, h * 2.4f, h * 0.8f, dark);
+            if (kind == BuildingKind.BrickFactory)
+            {
+                Part("Kiln stack", -size.x * 0.28f, size.y, size.z * 0.21f, h * 0.6f, h * 1.8f, h * 0.6f, dark);
+                for (int i = 0; i < 3; i++)
+                    Part("Firing chamber", size.x * (0.25f - i * 0.25f), h * 1.55f, front,
+                        h * 0.65f, h * 0.38f, 0.055f, new Color(0.98f, 0.47f, 0.19f));
+            }
             if (kind == BuildingKind.Housing || kind == BuildingKind.DesignOffice || kind == BuildingKind.Recreation)
                 Part("Window", size.x * 0.21f, h * 0.73f, front, size.x * 0.36f, h * 0.5f, 0.04f, light);
             if (kind == BuildingKind.Housing)
@@ -1190,7 +1201,8 @@ namespace ColonyPrototype
                 case BuildingKind.BrickPress: return new Color(0.68f, 0.49f, 0.72f);
                 case BuildingKind.Recreation: return new Color(0.26f, 0.62f, 0.54f);
                 case BuildingKind.Quarry: return new Color(0.56f, 0.49f, 0.39f);
-                case BuildingKind.Workshop: return new Color(0.67f, 0.45f, 0.31f);
+                case BuildingKind.ClayPit: return new Color(0.73f, 0.38f, 0.21f);
+                case BuildingKind.BrickFactory: return new Color(0.67f, 0.45f, 0.31f);
                 case BuildingKind.Foundry: return new Color(0.57f, 0.35f, 0.31f);
                 case BuildingKind.WindGenerator: return new Color(0.55f, 0.73f, 0.76f);
                 default: return new Color(0.34f, 0.37f, 0.38f);

@@ -30,7 +30,7 @@ public static class ColonySectorVerification
         Check(Order(civil, CommandKind.EnlistReserve, ids), "Batch enlistment");
         Check(!Order(military, CommandKind.Mobilize, ids), "Construction must finish first");
         state.paused = false;
-        for (int i = 0; i < 1600 && !unit.IsComplete; i++) sim.AdvanceLogistics(0.125f);
+        for (int i = 0; i < 6400 && !unit.IsComplete; i++) sim.AdvanceLogistics(0.125f);
         Check(unit.IsComplete && unit.assignedWorkers == 0, "No automatic recruits");
         Check(!Order(civil, CommandKind.Mobilize, ids), "Mobilization requires military permission");
         int courier = people.First(p => p.job == ColonyJob.Courier).id;

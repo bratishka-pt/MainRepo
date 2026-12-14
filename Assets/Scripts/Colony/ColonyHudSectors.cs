@@ -56,8 +56,12 @@ namespace ColonyPrototype
                     complete ? state.dailyBalance.ToString("+0;−0;0") : "—",
                     !complete || state.dailyBalance == 0 ? Ink : state.dailyBalance > 0 ? Green : Red,
                     complete ? "Баланс еды за последние полные сутки." : "Баланс еды появится по итогам первых суток.");
-                Metric(second, "Брикеты на складе", (state.food + state.enrichedFood).ToString(), Ink,
+                Metric(new Rect(0, second.y, width * 0.54f, second.height), "Брикеты", (state.food + state.enrichedFood).ToString(), Ink,
                     $"Обычные брикеты · {state.food}\nОбогащённые · {state.enrichedFood}\nБез запасов в зданиях и в пути.");
+                var deaths = new Rect(width * 0.54f, second.y, width * 0.46f, second.height);
+                Fill(new Rect(deaths.x, deaths.y + 6f, 1f, deaths.height - 12f), panel);
+                GUI.Label(deaths, new GUIContent($"Умерло · {state.deaths}",
+                    "За всю игру, включая карьер, голод и потери при налётах."), actionText);
             }
 
             bool building = military ? militaryBuildOpen : civilBuildOpen;
@@ -129,7 +133,7 @@ namespace ColonyPrototype
                 {
                     GUI.Label(info, caption, actionText);
                     var census = new Rect(info.x, y + 41f, info.width, 35f);
-                    if (Action(census, "Посмотреть жителей и перевести выбранных людей в резерв."))
+                    if (Action(census, "Выбрать жителей для резерва или отправки в глиняный карьер."))
                         pendingAction = () => OpenRoster(game, CommandKind.EnlistReserve, 0);
                     GUI.Label(census, "Сводка населения", actionText);
                 }
@@ -162,8 +166,8 @@ namespace ColonyPrototype
                 {
                     centered.alignment = TextAnchor.MiddleLeft;
                     number.alignment = TextAnchor.MiddleRight;
-                    GUI.Label(new Rect(box.x + 12f, box.y, box.width - 96f, box.height), label, centered);
-                    GUI.Label(new Rect(box.xMax - 94f, box.y, 82f, box.height), value, number);
+                    GUI.Label(new Rect(box.x + 12f, box.y, box.width - (military ? 96f : 68f), box.height), label, centered);
+                    GUI.Label(new Rect(box.xMax - (military ? 94f : 66f), box.y, military ? 82f : 60f, box.height), value, number);
                     centered.alignment = number.alignment = TextAnchor.MiddleCenter;
                 }
                 centered.normal.textColor = Muted;

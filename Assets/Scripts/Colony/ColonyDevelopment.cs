@@ -6,7 +6,7 @@ namespace ColonyPrototype
     public enum ResearchKind
     {
         FortifiedPositions, FieldPacks, ModularAssembly, EnrichedFood,
-        LocalMaterials, Metallurgy, MachineTools, Mechanization, Electrification, Automation,
+        LocalMining, Metallurgy, MachineTools, Mechanization, Electrification, Automation,
         // Existing save files store the enum positions as bits in researchMask.
         SupportSlabs, ReinforcedPlatforms
     }
@@ -94,7 +94,7 @@ namespace ColonyPrototype
     internal sealed class BuildingPlan
     {
         internal readonly string Name;
-        internal readonly int Materials;
+        internal readonly int Bricks;
         internal readonly int Metal;
         internal readonly ResearchKind? Requires;
         internal readonly int CrewLimit;
@@ -112,12 +112,12 @@ namespace ColonyPrototype
         internal int WorkRequired(bool surface) => FoundationWork + AssemblyWork + (surface ? ExtraWork : 0);
         internal int CutDepthCm(bool surface) => surface ? 0 : ExcavationCm;
 
-        internal BuildingPlan(string name, int materials, int crewLimit, int foundationWork, int assemblyWork,
+        internal BuildingPlan(string name, int bricks, int crewLimit, int foundationWork, int assemblyWork,
             int width, int depth, float heightInPeople, int excavationCm, ResearchKind? requires = null, int metal = 0,
             ResearchKind surfaceDrawing = ResearchKind.SupportSlabs)
         {
             Name = name;
-            Materials = materials;
+            Bricks = bricks;
             Metal = metal;
             Requires = requires;
             CrewLimit = crewLimit;
@@ -141,8 +141,8 @@ namespace ColonyPrototype
 
         internal readonly ColonyRole Role;
         internal readonly BuildingKind? Site;
-        internal readonly int Materials;
-        internal readonly int RawMaterials;
+        internal readonly int Bricks;
+        internal readonly int RawOre;
         internal readonly int Metal;
         internal readonly bool RequiresPower;
         internal readonly bool IsDrawing;
@@ -150,8 +150,8 @@ namespace ColonyPrototype
         internal readonly string CostText;
 
         internal ResearchPlan(string name, string effect, ResearchKind? requires, int duration,
-            ColonyRole role = ColonyRole.Civilian, BuildingKind? site = null, int materials = 0,
-            int rawMaterials = 0, int metal = 0, int blueprintCost = 0, bool requiresPower = false, bool isDrawing = false)
+            ColonyRole role = ColonyRole.Civilian, BuildingKind? site = null, int bricks = 0,
+            int rawOre = 0, int metal = 0, int blueprintCost = 0, bool requiresPower = false, bool isDrawing = false)
         {
             Name = name;
             Effect = effect;
@@ -159,16 +159,16 @@ namespace ColonyPrototype
             Duration = duration;
             Role = role;
             Site = site;
-            Materials = materials;
-            RawMaterials = rawMaterials;
+            Bricks = bricks;
+            RawOre = rawOre;
             Metal = metal;
             BlueprintCost = blueprintCost;
             RequiresPower = requiresPower;
             IsDrawing = isDrawing;
 
             var costs = new System.Collections.Generic.List<string>();
-            if (materials > 0) costs.Add($"{materials} мат.");
-            if (rawMaterials > 0) costs.Add($"{rawMaterials} сырья");
+            if (bricks > 0) costs.Add($"{bricks} кирп.");
+            if (rawOre > 0) costs.Add($"{rawOre} сырья");
             if (metal > 0) costs.Add($"{metal} металла");
             if (blueprintCost > 0) costs.Add($"{blueprintCost} разведданных");
             CostText = costs.Count == 0 ? "Без расхода запасов" : string.Join(" · ", costs);
@@ -188,20 +188,21 @@ namespace ColonyPrototype
         private static readonly BuildingPlan[] Buildings =
         {
             // Lot in cells, wall height in residents, excavation below the current surface in cm.
-            new BuildingPlan("Жилой модуль", 10, 2, 6, 12, 4, 3, 3.4f, 10),
-            new BuildingPlan("Ферма", 12, 2, 4, 10, 6, 4, 0.32f, 5),
-            new BuildingPlan("Воинская часть", 16, 2, 8, 16, 2, 2, 2.45f, 35),
+            new BuildingPlan("Жилой модуль", 200, 2, 6, 12, 4, 3, 3.4f, 10),
+            new BuildingPlan("Ферма", 120, 2, 4, 10, 6, 4, 0.32f, 5),
+            new BuildingPlan("Воинская часть", 500, 2, 8, 16, 2, 2, 2.45f, 35),
             new BuildingPlan("Дорога", 2, 1, 2, 3, 1, 1, 0.13f, 5),
             new BuildingPlan("Пищевой пресс", 10, 2, 5, 11, 2, 2, 2.2f, 25, ResearchKind.EnrichedFood),
-            new BuildingPlan("Модуль отдыха", 8, 2, 4, 8, 3, 2, 1.65f, 10),
-            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, 75, ResearchKind.LocalMaterials,
+            new BuildingPlan("Модуль отдыха", 300, 2, 4, 8, 3, 2, 1.65f, 10),
+            new BuildingPlan("Участок добычи", 3, 1, 3, 5, 5, 4, 0.4f, 75, ResearchKind.LocalMining,
                 surfaceDrawing: ResearchKind.ReinforcedPlatforms),
-            new BuildingPlan("Мастерская", 3, 1, 4, 6, 3, 3, 2.4f, 30, ResearchKind.LocalMaterials),
+            new BuildingPlan("Глиняный карьер", 150, 2, 4, 8, 4, 3, 0.4f, 35),
             new BuildingPlan("Литейная", 6, 2, 5, 9, 4, 3, 3.8f, 60, ResearchKind.Metallurgy,
                 surfaceDrawing: ResearchKind.ReinforcedPlatforms),
             new BuildingPlan("Ветроустановка", 8, 2, 6, 10, 3, 2, 6.5f, 55, ResearchKind.Electrification, metal: 4,
                 surfaceDrawing: ResearchKind.ReinforcedPlatforms),
-            new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f, 10)
+            new BuildingPlan("Проектное бюро", 2, 1, 3, 5, 2, 2, 1.8f, 10),
+            new BuildingPlan("Кирпичный завод", 400, 2, 6, 12, 4, 4, 2.6f, 30)
         };
 
         private static readonly ResearchPlan[] Research =
@@ -209,27 +210,27 @@ namespace ColonyPrototype
             new ResearchPlan("Усиленные позиции", "+1 к стойкости защитников. Нужны данные о местных укреплениях.",
                 null, 1, ColonyRole.Military, blueprintCost: 1),
             new ResearchPlan("Полевые ранцы", "+6 ед. к вместимости носильщика.",
-                ResearchKind.LocalMaterials, 2, ColonyRole.Military, BuildingKind.Workshop, materials: 2),
+                ResearchKind.LocalMining, 2, ColonyRole.Military, BuildingKind.BrickFactory, bricks: 2),
             new ResearchPlan("Сборные конструкции", "+50% к скорости работы строителей.",
-                ResearchKind.LocalMaterials, 2, ColonyRole.Military, BuildingKind.Workshop, materials: 4),
+                ResearchKind.LocalMining, 2, ColonyRole.Military, BuildingKind.BrickFactory, bricks: 4),
             new ResearchPlan("Обогащение пищи", "Открывает пищевой пресс. Улучшает питание и довольство.",
-                ResearchKind.LocalMaterials, 2, ColonyRole.Military, BuildingKind.Workshop, materials: 3),
+                ResearchKind.LocalMining, 2, ColonyRole.Military, BuildingKind.BrickFactory, bricks: 3),
 
-            new ResearchPlan("Ремесленные мастерские", "Открывает добычу местного сырья и производство стройматериалов.",
+            new ResearchPlan("Добыча сырья", "Открывает участок добычи местного сырья для литейной.",
                 null, 1, isDrawing: true),
             new ResearchPlan("Литейное дело", "Открывает литейную. Она выплавляет металл из местного сырья.",
-                ResearchKind.LocalMaterials, 2, rawMaterials: 4, isDrawing: true),
-            new ResearchPlan("Станки и стандарты", "Мастерская выпускает на 1 материал больше за такт. Строители работают на 25% быстрее.",
+                ResearchKind.LocalMining, 2, rawOre: 4, isDrawing: true),
+            new ResearchPlan("Станки и стандарты", "Строители работают на 25% быстрее.",
                 ResearchKind.Metallurgy, 3, metal: 3, isDrawing: true),
             new ResearchPlan("Механизация добычи", "Участок добычи выпускает 6 ед. сырья за такт вместо 4.",
-                ResearchKind.MachineTools, 3, site: BuildingKind.Workshop, materials: 5, metal: 4),
+                ResearchKind.MachineTools, 3, site: BuildingKind.BrickFactory, bricks: 5, metal: 4),
             new ResearchPlan("Электрификация", "Открывает ветроустановку. С техником она даёт 2 ед. мощности.",
-                ResearchKind.Mechanization, 4, site: BuildingKind.Workshop, materials: 6, metal: 5),
-            new ResearchPlan("Автоматизация", "Мощность ускоряет оснащённые мастерские и литейные. При отключении они работают вручную.",
-                ResearchKind.Electrification, 5, site: BuildingKind.Workshop, materials: 8, metal: 6, requiresPower: true),
+                ResearchKind.Mechanization, 4, site: BuildingKind.BrickFactory, bricks: 6, metal: 5),
+            new ResearchPlan("Автоматизация", "Мощность ускоряет литейные. При отключении они работают вручную.",
+                ResearchKind.Electrification, 5, site: BuildingKind.BrickFactory, bricks: 8, metal: 6, requiresPower: true),
 
             new ResearchPlan("Опорные плиты",
-                $"Плиты подходят для воинской части, мастерской, пищевого пресса, жилья, фермы, бюро и модуля отдыха. Один строитель при 100% скорости тратит на монтаж ещё {SlabWork} с.",
+                $"Плиты подходят для воинской части, глиняного карьера, кирпичного завода, пищевого пресса, жилья, фермы, бюро и модуля отдыха. Один строитель при 100% скорости тратит на монтаж ещё {SlabWork} с.",
                 null, 1, isDrawing: true),
             new ResearchPlan("Усиленные платформы",
                 $"Платформы подходят для участка добычи, литейной и ветроустановки. Один строитель при 100% скорости тратит на монтаж ещё {PlatformWork} с.",
@@ -238,19 +239,16 @@ namespace ColonyPrototype
 
         internal const int WaterCapacity = 8;
         internal const int WaterReorder = 4;
-        internal const int WorkshopRawCost = 2;
         internal const int FoundryRawCost = 2;
         internal const int PowerPerGenerator = 2;
-        internal const int AutomationWorkshopBonus = 2;
         internal const int AutomationFoundryBonus = 1;
         internal static int ResearchCount => Research.Length;
 
         internal static bool IsIndustry(BuildingKind kind) =>
-            kind == BuildingKind.Quarry || kind == BuildingKind.Workshop ||
+            kind == BuildingKind.Quarry ||
             kind == BuildingKind.Foundry || kind == BuildingKind.WindGenerator;
 
         internal static int QuarryOutput(ColonyState state) => state.HasResearch(ResearchKind.Mechanization) ? 6 : 4;
-        internal static int WorkshopOutput(ColonyState state) => state.HasResearch(ResearchKind.MachineTools) ? 4 : 3;
 
         internal static BuildingPlan GetBuilding(BuildingKind kind)
         {
@@ -267,7 +265,7 @@ namespace ColonyPrototype
         internal static string IndustryStage(ColonyState state)
         {
             // The foundation drawings form a separate branch, independent of industry.
-            for (int i = (int)ResearchKind.Automation; i >= (int)ResearchKind.LocalMaterials; i--)
+            for (int i = (int)ResearchKind.Automation; i >= (int)ResearchKind.LocalMining; i--)
                 if (state.HasResearch((ResearchKind)i))
                     return Research[i].Name;
             return "Высадка";
@@ -289,10 +287,10 @@ namespace ColonyPrototype
             string blocker = plan.IsDrawing ? DrawingRequirement(state) : ResearchWorkBlocker(state, plan);
             if (blocker != null)
                 return blocker;
-            if (state.materials < plan.Materials)
-                return $"Нужно материалов: {plan.Materials}";
-            if (state.rawMaterials < plan.RawMaterials)
-                return $"Нужно местного сырья: {plan.RawMaterials}";
+            if (state.bricks < plan.Bricks)
+                return $"Нужно кирпичей: {plan.Bricks}";
+            if (state.rawOre < plan.RawOre)
+                return $"Нужно местного сырья: {plan.RawOre}";
             if (state.metal < plan.Metal)
                 return $"Нужно металла: {plan.Metal}";
             if (state.blueprints < plan.BlueprintCost)
@@ -320,23 +318,21 @@ namespace ColonyPrototype
                 return DrawingRequirement(state) ?? (state.drawingRatePercent > 0
                     ? null : "Ждём прибытия проектировщика в бюро");
             if (plan.Site.HasValue && !state.buildings.Exists(building =>
-                building.kind == plan.Site.Value && building.IsComplete && building.industryWorkersPresent > 0))
-                return "Нужна готовая мастерская с рабочим на месте";
+                building.kind == plan.Site.Value && building.IsComplete && building.industryWorkersPresent == ColonySimulation.FactoryCrew))
+                return "Нужен кирпичный завод с четырьмя рабочими на месте";
             return plan.RequiresPower && state.industryPower == 0 ? "Нужна работающая ветроустановка" : null;
         }
 
         internal static bool BuildingUnlocked(ColonyState state, BuildingPlan plan) =>
             !plan.Requires.HasValue || state.HasResearch(plan.Requires.Value);
 
-        internal static string HousingError(ColonyState state)
+
+        internal static int BrickPrice(ColonyState state, BuildingKind kind)
         {
-            if (state.population <= ColonySimulation.HousingResidents)
-                return "После оплаты жилого модуля в колонии должен остаться хотя бы один житель.";
-            int available = 0;
-            foreach (ColonyPerson person in state.logistics.people)
-                if (!person.detached && ++available >= ColonySimulation.HousingResidents)
-                    return null;
-            return "Дождитесь возвращения жителей с задания.";
+            bool first = (kind == BuildingKind.ClayPit && !state.pitBuilt) ||
+                         (kind == BuildingKind.BrickFactory && !state.factoryBuilt);
+            return first && !state.buildings.Exists(b => b.kind == kind)
+                ? 0 : GetBuilding(kind).Bricks;
         }
 
         internal static bool HasClearEntrance(ColonyState state, ColonyFootprint lot, IColonyTerrainQuery terrain)
@@ -392,11 +388,12 @@ namespace ColonyPrototype
             if (state.raidArea.IsClosed && state.raidArea.tiles.Exists(tile =>
                 footprint.HasEntranceAt(tile.x, tile.z) || footprint.Overlaps(new ColonyFootprint(tile.x, tile.z))))
                 return "По перекрытому участку нельзя вести стройку.";
-            if (state.materials < plan.Materials)
-                return $"Для проекта «{plan.Name}» нужно {plan.Materials} ед. материалов.";
+            int price = BrickPrice(state, kind);
+            if (state.bricks < price)
+                return $"Для проекта «{plan.Name}» нужно {price} ед. кирпичей.";
             if (state.metal < plan.Metal)
                 return $"Для проекта «{plan.Name}» нужно {plan.Metal} ед. металла.";
-            return kind == BuildingKind.Housing ? HousingError(state) : null;
+            return null;
         }
     }
 }

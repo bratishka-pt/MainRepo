@@ -70,7 +70,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 6;
+        public const int CurrentFormatVersion = 7;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -189,6 +189,12 @@ namespace ColonyPrototype
                     return false;
                 }
 
+                if (parsed.saveFormatVersion < CurrentFormatVersion)
+                {
+                    error = "Мир создан до обновления экономики. Начните новую игру.";
+                    return false;
+                }
+
                 if (parsed.saveFormatVersion > CurrentFormatVersion)
                 {
                     error = $"Несовместимая версия сохранения (файл v{parsed.saveFormatVersion}, требуется v{CurrentFormatVersion}).";
@@ -206,23 +212,6 @@ namespace ColonyPrototype
                 {
                     error = $"Данные колонии в слоте {slotNumber} повреждены.";
                     return false;
-                }
-
-                // Earlier sites have the original work budget and always use a conventional foundation.
-                if (parsed.saveFormatVersion < 5)
-                    foreach (ColonyBuilding site in parsed.colonyState.buildings)
-                        site.surfaceFoundation = false;
-                if (parsed.saveFormatVersion < 4 || parsed.colonyState.soil == null)
-                    parsed.colonyState.soil = new ColonySoilState();
-                if (parsed.saveFormatVersion < 3)
-                {
-                    foreach (ColonyBuilding building in parsed.colonyState.buildings)
-                    {
-                        if (parsed.saveFormatVersion == 1)
-                            building.legacyFootprint = true;
-                        // Select an open side once the saved terrain has been restored.
-                        building.legacyDoorTurns = -1;
-                    }
                 }
 
                 if (parsed.colonyState.fortifications == null || parsed.colonyState.fortifications.Length < 3)
