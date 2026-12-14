@@ -47,8 +47,12 @@ namespace ColonyPrototype
                 bool complete = state.tick >= ColonySimulation.TicksPerDay;
                 for (int i = 1; i < 3; i++)
                     Fill(new Rect(Mathf.Round(i * third), 8f, 1f, 40f), panel);
+                string growth = state.population < 2 ? "Для прироста нужны хотя бы два жителя."
+                    : state.population >= state.housingCapacity ? "Для прироста нужно свободное жильё."
+                    : !state.CanGrow ? "Нужен суточный запас еды на всех, включая нового жителя."
+                    : $"При текущих условиях новый житель появляется в среднем раз в {state.MeanGrowthSeconds:0.#} сек.";
                 Metric(new Rect(0, 0, third, first.height), "Жители", state.population.ToString(), Ink,
-                    "Все жители колонии, включая резервистов и военнослужащих.");
+                    "Все жители колонии, включая резервистов и военнослужащих.\n" + growth);
                 Metric(new Rect(third, 0, third, first.height), "Своб. мест",
                     Mathf.Max(0, state.housingCapacity - state.population).ToString(), Ink,
                     $"Свободные жилые места. Всего мест в колонии · {state.housingCapacity}.");

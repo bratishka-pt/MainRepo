@@ -21,7 +21,8 @@ namespace ColonyPrototype
     public sealed class ColonySimulationSnapshot
     {
         public int nextBuildingId;
-        public int growthProgress;
+        public float growthProgress;
+        public int growthTarget;
         public int hungryDays;
         public int disruptedHarvests;
         public int nextFortificationTick;
@@ -244,6 +245,9 @@ namespace ColonyPrototype
         public ColonyBattleState battle = new ColonyBattleState();
 
         public int WorkPercent => satisfaction < 30 ? 50 : satisfaction < 60 ? 75 : 100;
+        internal bool CanGrow => population >= 2 && population < housingCapacity && TotalFood > population;
+        internal float MeanGrowthSeconds => ColonySimulation.SecondsPerDay * ColonySimulation.InitialResidents
+            / (ColonySimulation.GrowthPerDay * Math.Max(1, population) * (WorkPercent / 100f));
         public bool GarrisonOnAlert => !ended && (battle.active ||
             (nextRaidTick > 0 && nextRaidTick - tick <= ColonySimulation.RaidWarningTicks));
 
@@ -266,7 +270,10 @@ namespace ColonyPrototype
         internal const float TickDuration = 15f;
         internal const int RestPlacesPerModule = 3;
 
-        private const int GrowthProgressRequired = 300;
+        internal const float SecondsPerDay = TickDuration * TicksPerDay;
+        internal const float GrowthPerDay = 5f; // At the initial population and full work rate.
+        private const int MeanGrowthTarget = 300; // Keep the progress scale of existing saves.
+        private const int GrowthVariation = MeanGrowthTarget / 5;
         private const int RestRecoveryPerVisit = 12;
         private const int WorkersPerSite = 4;
         private const int RaidInterval = 8;
@@ -287,7 +294,9 @@ namespace ColonyPrototype
         private const string DryMiningWarning = "Сухая добыча подняла серебряную пыль. Доставьте воду с реки.";
         private const string DustWarning = "Вскрыта серебряная корка. Жители обходят опасное облако пыли.";
         private int nextBuildingId;
-        private int growthProgress;
+        private readonly Random growthRandom = new Random();
+        private float growthProgress;
+        private int growthTarget;
         private int hungryDays;
         private int disruptedHarvests;
         private int nextFortificationTick;
@@ -345,6 +354,7 @@ namespace ColonyPrototype
         {
             nextBuildingId = nextBuildingId,
             growthProgress = growthProgress,
+            growthTarget = growthTarget,
             hungryDays = hungryDays,
             disruptedHarvests = disruptedHarvests,
             nextFortificationTick = nextFortificationTick,
@@ -390,6 +400,7 @@ namespace ColonyPrototype
             {
                 nextBuildingId = snapshot.nextBuildingId;
                 growthProgress = snapshot.growthProgress;
+                growthTarget = snapshot.growthTarget;
                 hungryDays = snapshot.hungryDays;
                 disruptedHarvests = snapshot.disruptedHarvests;
                 nextFortificationTick = snapshot.nextFortificationTick;
@@ -484,6 +495,7 @@ namespace ColonyPrototype
             if (State.paused || State.ended || seconds <= 0f || float.IsNaN(seconds) || float.IsInfinity(seconds))
                 return false;
 
+            bool grew = AdvanceGrowth(seconds);
             bool dusty = State.soil.clouds.Count > 0;
             if (dusty && State.soil.Advance(seconds))
             {
@@ -506,9 +518,9 @@ namespace ColonyPrototype
             bool fighting = State.battle.active;
             if (fighting)
                 AdvanceBattle(seconds);
-            if (moved || built || drafted || fighting || dusty || production)
-                UpdateStatus();
-            return moved || built || drafted || fighting || dusty || production;
+            bool changed = moved || built || drafted || fighting || dusty || production || grew;
+            if (changed) UpdateStatus();
+            return changed;
         }
 
         public bool Advance()
@@ -523,7 +535,7 @@ namespace ColonyPrototype
             RefreshIndustryPresence();
             ProduceIndustry();
             if (State.tick % TicksPerDay == 0)
-                UpdatePopulation();
+                UpdateHunger();
             if (State.population == 0)
             {
                 End(false, "Колония потеряла всех жителей.");
@@ -1290,21 +1302,40 @@ namespace ColonyPrototype
             State.satisfaction = Math.Min(100, Math.Max(0, State.satisfaction + change));
         }
 
-        private void UpdatePopulation()
+        private bool AdvanceGrowth(float seconds)
         {
-            if (State.cityFed >= State.population)
+            int before = State.population;
+            while (State.CanGrow)
             {
-                hungryDays = 0;
-                growthProgress = Math.Min(GrowthProgressRequired, growthProgress + TicksPerDay * State.WorkPercent);
-                if (growthProgress >= GrowthProgressRequired && State.population < State.housingCapacity)
+                // Roll once per resident, independent of the number of simulation steps.
+                if (growthTarget == 0)
+                    growthTarget = growthRandom.Next(MeanGrowthTarget - GrowthVariation, MeanGrowthTarget + GrowthVariation + 1);
+                float rate = MeanGrowthTarget / State.MeanGrowthSeconds;
+                float remaining = Math.Max(0f, growthTarget - growthProgress) / rate;
+                if (seconds < remaining)
                 {
-                    State.population++;
-                    State.today.residentsIn++;
-                    growthProgress = 0;
-                    ReassignWorkers();
-                    State.eventText = "Жильё и стабильное питание позволили колонии вырасти.";
+                    growthProgress += seconds * rate;
+                    break;
                 }
 
+                seconds -= remaining;
+                growthProgress = 0f;
+                growthTarget = 0;
+                State.population++;
+                State.today.residentsIn++;
+            }
+
+            if (State.population == before) return false;
+            ReassignWorkers();
+            State.eventText = "Жильё и стабильное питание позволили колонии вырасти.";
+            return true;
+        }
+
+        private void UpdateHunger()
+        {
+            if (State.cityShortage == 0)
+            {
+                hungryDays = 0;
                 return;
             }
 

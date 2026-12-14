@@ -38,6 +38,8 @@ public static class ColonyClayVerification
             Check(Cancel(site) && state.bricks == 500 && state.population == 20, "refund");
         }
 
+        // Keep births from replacing miners during the long kiln runs.
+        state.food = 0;
         var pit = Place(BuildingKind.ClayPit, 55, 51);
         var kiln = Place(BuildingKind.BrickFactory, 45, 51);
         Check(state.bricks == 500 && pit.HasConstructionSupplies && kiln.HasConstructionSupplies, "first pair");
@@ -87,6 +89,7 @@ public static class ColonyClayVerification
 
         sim = new ColonySimulation();
         state = sim.State;
+        state.food = 0;
         state.population = 3;
         state.paused = false;
         state.clay = 500;
