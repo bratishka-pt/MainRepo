@@ -1091,6 +1091,16 @@ namespace ColonyPrototype
                 case BuildingKind.Quarry:
                     if (kind == BuildingKind.Quarry)
                     {
+                        // A hoist above the shaft distinguishes the mine from a clay pit.
+                        float shaftX = -size.x * 0.26f;
+                        float shaftZ = -size.z * 0.2f;
+                        Part("Shaft", shaftX, size.y, shaftZ, h * 2f, h * 0.08f, h * 1.65f, dark);
+                        for (int side = -1; side <= 1; side += 2)
+                            Part("Hoist support", shaftX + side * h * 0.85f, size.y, shaftZ,
+                                h * 0.2f, h * 2.6f, h * 0.55f, dark);
+                        Part("Hoist beam", shaftX, size.y + h * 2.6f, shaftZ,
+                            h * 2.4f, h * 0.3f, h * 0.7f, new Color(0.94f, 0.64f, 0.21f));
+                        Part("Hoist cable", shaftX, size.y, shaftZ, h * 0.07f, h * 2.6f, h * 0.07f, light);
                         Vector3 tank = new Vector3(size.x * 0.34f, size.y, -size.z * 0.3f);
                         Part("Water tank", tank.x, tank.y, tank.z, 0.68f, 0.3f, 0.68f, dark);
                         view.TankGauge = Box("Water level", view.Root.transform);
@@ -1116,6 +1126,13 @@ namespace ColonyPrototype
 
             Part("Door", door, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
             Part("Roof", 0f, size.y, 0f, size.x * 1.04f, h * 0.14f, size.z * 1.04f, light);
+            if (kind == BuildingKind.Workshop)
+            {
+                for (int i = -1; i <= 1; i++)
+                    Part("Skylight", 0f, size.y + h * 0.14f, i * size.z * 0.28f,
+                        size.x * 0.78f, h * 0.22f, size.z * 0.13f, light);
+                Part("Workshop windows", 0f, h * 1.52f, front, size.x * 0.82f, h * 0.42f, 0.05f, light);
+            }
             if (kind == BuildingKind.Foundry || kind == BuildingKind.BrickFactory)
                 Part("Chimney", size.x * 0.28f, size.y, size.z * 0.21f, h * 0.8f, h * 2.4f, h * 0.8f, dark);
             if (kind == BuildingKind.BrickFactory)
@@ -1201,6 +1218,7 @@ namespace ColonyPrototype
                 case BuildingKind.BrickPress: return new Color(0.68f, 0.49f, 0.72f);
                 case BuildingKind.Recreation: return new Color(0.26f, 0.62f, 0.54f);
                 case BuildingKind.Quarry: return new Color(0.56f, 0.49f, 0.39f);
+                case BuildingKind.Workshop: return new Color(0.32f, 0.52f, 0.57f);
                 case BuildingKind.ClayPit: return new Color(0.73f, 0.38f, 0.21f);
                 case BuildingKind.BrickFactory: return new Color(0.67f, 0.45f, 0.31f);
                 case BuildingKind.Foundry: return new Color(0.57f, 0.35f, 0.31f);

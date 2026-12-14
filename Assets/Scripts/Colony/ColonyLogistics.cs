@@ -6,7 +6,7 @@ namespace ColonyPrototype
     public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer, WaterCourier, ClayMiner, KilnWorker }
     public enum ServiceStatus { Civilian, Reserve, Active }
     public enum ColonyEducation { Unspecified, General, Engineer, Architect }
-    public enum ColonyCargo { Food, Raw, Bricks, Metal, Water }
+    public enum ColonyCargo { Food, Raw, Bricks, Metal, Water, Materials }
 
     [Serializable]
     public sealed class ColonyPerson
@@ -550,6 +550,7 @@ namespace ColonyPrototype
                     case BuildingKind.ClayPit: job = ColonyJob.ClayMiner; break;
                     case BuildingKind.BrickFactory: job = ColonyJob.KilnWorker; break;
                     case BuildingKind.Quarry:
+                    case BuildingKind.Workshop:
                     case BuildingKind.Foundry:
                     case BuildingKind.WindGenerator: job = ColonyJob.Industry; break;
                     default: continue;
@@ -737,7 +738,7 @@ namespace ColonyPrototype
             if (job == ColonyJob.IndustryCourier)
                 return "Строительные и промышленные перевозки";
             if (job == ColonyJob.WaterCourier)
-                return "Носильщик воды · участок добычи";
+                return "Носильщик воды · шахта";
             if (job == ColonyJob.Idle || site == null)
                 return null;
 
@@ -1189,7 +1190,10 @@ namespace ColonyPrototype
             job == ColonyJob.Courier || job == ColonyJob.IndustryCourier || job == ColonyJob.WaterCourier;
 
         internal static bool HandlesIndustryCargo(BuildingKind kind) =>
-            kind == BuildingKind.Quarry || kind == BuildingKind.Foundry;
+            kind == BuildingKind.Quarry || ColonyDevelopment.IsFactory(kind);
+
+        internal static ColonyCargo ProductKind(BuildingKind kind) =>
+            kind == BuildingKind.Workshop ? ColonyCargo.Materials : ColonyCargo.Metal;
 
         internal static string CargoName(ColonyCargo kind)
         {
@@ -1197,6 +1201,7 @@ namespace ColonyPrototype
             {
                 case ColonyCargo.Raw: return "Сырьё";
                 case ColonyCargo.Bricks: return "Кирпичи";
+                case ColonyCargo.Materials: return "Стройматериалы";
                 case ColonyCargo.Metal: return "Металл";
                 case ColonyCargo.Water: return "Речная вода";
                 default: return "Брикеты";
@@ -1416,7 +1421,7 @@ namespace ColonyPrototype
             var survey = new Walker { Cell = Landing };
             foreach (ColonyBuilding site in state.buildings)
             {
-                if (!site.IsBlueprint || (site.reservedBricks == 0 && site.reservedMetal == 0) ||
+                if (!site.IsBlueprint || (site.reservedBricks == 0 && site.reservedMaterials == 0 && site.reservedMetal == 0) ||
                     !PrepareRoute(survey, Index(site), site) || !PrepareRoute(walker, Landing))
                     continue;
 
@@ -1452,7 +1457,7 @@ namespace ColonyPrototype
                 walker.DeliverySite = quarry;
                 walker.RawDestination = factory;
                 walker.Delivery = Delivery.CollectRaw;
-                SetCourierStatus(walker, needsSamples ? "На добычу за пробами для склада." : "На добычу за сырьём.");
+                SetCourierStatus(walker, needsSamples ? "В шахту за пробами для склада." : "В шахту за сырьём.");
                 return true;
             }
 
@@ -1473,7 +1478,7 @@ namespace ColonyPrototype
             ColonyBuilding best = null;
             foreach (ColonyBuilding building in state.buildings)
             {
-                if (!building.IsComplete || building.kind != BuildingKind.Foundry ||
+                if (!building.IsComplete || !ColonyDevelopment.IsFactory(building.kind) ||
                     building.rawStock >= FactoryRawBuffer || building.assignedWorkers == 0)
                     continue;
                 if (best != null && (building.rawStock > best.rawStock ||
@@ -1490,7 +1495,7 @@ namespace ColonyPrototype
             ColonyBuilding source = null;
             foreach (ColonyBuilding building in state.buildings)
             {
-                if (!building.IsComplete || building.kind != BuildingKind.Foundry || building.productStock == 0 ||
+                if (!building.IsComplete || !ColonyDevelopment.IsFactory(building.kind) || building.productStock == 0 ||
                     !EarlierInRotation(building, source, walker.LastProductSource) ||
                     !PrepareRoute(walker, Index(building), building))
                     continue;
@@ -1502,7 +1507,7 @@ namespace ColonyPrototype
                 return false;
             walker.DeliverySite = source;
             walker.Delivery = Delivery.CollectProduct;
-            SetCourierStatus(walker, $"За продукцией · {CargoName(ColonyCargo.Metal)}.");
+            SetCourierStatus(walker, $"За продукцией · {CargoName(ProductKind(source.kind))}.");
             return true;
         }
 
@@ -1660,7 +1665,7 @@ namespace ColonyPrototype
                     amount = Math.Min(capacity, walker.DeliverySite.productStock);
                     walker.DeliverySite.productStock -= amount;
                     walker.LastProductSource = walker.DeliverySite.id;
-                    return LoadForWarehouse(walker, ColonyCargo.Metal, amount);
+                    return LoadForWarehouse(walker, ProductKind(walker.DeliverySite.kind), amount);
                 case Delivery.CollectConstruction:
                     return LoadConstructionCargo(walker, capacity);
                 case Delivery.SupplyConstruction:
@@ -1681,20 +1686,24 @@ namespace ColonyPrototype
         private bool LoadConstructionCargo(Walker walker, int capacity)
         {
             ColonyBuilding site = walker.DeliverySite;
-            bool bricks = site.reservedBricks > 0;
-            int amount = Math.Min(capacity, bricks ? site.reservedBricks : site.reservedMetal);
+            ColonyCargo kind = site.reservedBricks > 0 ? ColonyCargo.Bricks :
+                site.reservedMaterials > 0 ? ColonyCargo.Materials : ColonyCargo.Metal;
+            int amount = Math.Min(capacity, kind == ColonyCargo.Bricks ? site.reservedBricks :
+                kind == ColonyCargo.Materials ? site.reservedMaterials : site.reservedMetal);
             if (amount == 0)
             {
                 ResetDelivery(walker);
                 return false;
             }
 
-            if (bricks)
+            if (kind == ColonyCargo.Bricks)
                 site.reservedBricks -= amount;
+            else if (kind == ColonyCargo.Materials)
+                site.reservedMaterials -= amount;
             else
                 site.reservedMetal -= amount;
 
-            walker.Person.cargoKind = bricks ? ColonyCargo.Bricks : ColonyCargo.Metal;
+            walker.Person.cargoKind = kind;
             walker.Person.cargo = amount;
             walker.ConstructionCargoSite = site;
             walker.Delivery = Delivery.SupplyConstruction;
@@ -1707,6 +1716,8 @@ namespace ColonyPrototype
             ColonyBuilding site = walker.DeliverySite;
             if (walker.Person.cargoKind == ColonyCargo.Bricks)
                 site.deliveredBricks += walker.Person.cargo;
+            else if (walker.Person.cargoKind == ColonyCargo.Materials)
+                site.deliveredMaterials += walker.Person.cargo;
             else
                 site.deliveredMetal += walker.Person.cargo;
 
@@ -1756,6 +1767,8 @@ namespace ColonyPrototype
             {
                 if (kind == ColonyCargo.Bricks)
                     order.reservedBricks += amount;
+                else if (kind == ColonyCargo.Materials)
+                    order.reservedMaterials += amount;
                 else
                     order.reservedMetal += amount;
 
@@ -1775,6 +1788,11 @@ namespace ColonyPrototype
                 case ColonyCargo.Bricks:
                     state.bricks += amount;
                     state.today.bricksIn += amount;
+                    walker.PreferProducts = false;
+                    break;
+                case ColonyCargo.Materials:
+                    state.materials += amount;
+                    state.today.materialsIn += amount;
                     walker.PreferProducts = false;
                     break;
                 case ColonyCargo.Metal:
@@ -1908,11 +1926,12 @@ namespace ColonyPrototype
         internal void ReleaseSite(ColonyBuilding site)
         {
             DropIndustryCargo(Index(site), ColonyCargo.Raw, site.rawStock);
-            if (site.kind == BuildingKind.Foundry)
-                DropIndustryCargo(Index(site), ColonyCargo.Metal, site.productStock);
+            if (ColonyDevelopment.IsFactory(site.kind))
+                DropIndustryCargo(Index(site), ProductKind(site.kind), site.productStock);
             if (site.IsBlueprint)
             {
                 DropIndustryCargo(Index(site), ColonyCargo.Bricks, site.deliveredBricks);
+                DropIndustryCargo(Index(site), ColonyCargo.Materials, site.deliveredMaterials);
                 DropIndustryCargo(Index(site), ColonyCargo.Metal, site.deliveredMetal);
             }
             foreach (CargoPile pile in industrySalvage)

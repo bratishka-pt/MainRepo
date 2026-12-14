@@ -70,7 +70,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 7;
+        public const int CurrentFormatVersion = 8;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -189,7 +189,7 @@ namespace ColonyPrototype
                     return false;
                 }
 
-                if (parsed.saveFormatVersion < CurrentFormatVersion)
+                if (parsed.saveFormatVersion < 7)
                 {
                     error = "Мир создан до обновления экономики. Начните новую игру.";
                     return false;
@@ -212,6 +212,13 @@ namespace ColonyPrototype
                 {
                     error = $"Данные колонии в слоте {slotNumber} повреждены.";
                     return false;
+                }
+
+                // Version 7 had only brick orders. Keep those intact and grant the missing industrial stock once.
+                if (parsed.saveFormatVersion == 7)
+                {
+                    parsed.colonyState.materials = ColonyState.StartingMaterials;
+                    parsed.saveFormatVersion = CurrentFormatVersion;
                 }
 
                 if (parsed.colonyState.fortifications == null || parsed.colonyState.fortifications.Length < 3)

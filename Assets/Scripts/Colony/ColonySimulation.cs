@@ -7,7 +7,7 @@ namespace ColonyPrototype
     public enum BuildingKind
     {
         Housing, Farm, Outpost, Road, BrickPress, Recreation,
-        Quarry, ClayPit, Foundry, WindGenerator, DesignOffice, BrickFactory
+        Quarry, ClayPit, Foundry, WindGenerator, DesignOffice, BrickFactory, Workshop
     }
 
     public enum CommandKind
@@ -74,11 +74,14 @@ namespace ColonyPrototype
         public bool silverRisk;
         // Reserved stock stays at the ship until a carrier loads it.
         public int brickCost;
+        public int materialCost;
         public int clayBatch;
         public float kilnSeconds;
         public int reservedBricks;
+        public int reservedMaterials;
         public int reservedMetal;
         public int deliveredBricks;
+        public int deliveredMaterials;
         public int deliveredMetal;
         public int industryWorkersPresent;
         public int designerId;
@@ -91,7 +94,11 @@ namespace ColonyPrototype
         internal int TotalWork => ColonyDevelopment.GetBuilding(kind).WorkRequired(surfaceFoundation);
         internal int ExcavationCm => ColonyDevelopment.GetBuilding(kind).CutDepthCm(surfaceFoundation);
         public bool IsBlueprint => workLeft >= TotalWork;
-        public int DemolitionCost => IsBlueprint ? 0 : brickCost / 2;
+        // Use the original payment even for sites built with bricks in version 7.
+        public int DemolitionCost => IsBlueprint ? 0 : (materialCost + brickCost) / 2;
+        internal string DemolitionUnit => materialCost > 0 ? "строймат." : "кирп.";
+        internal bool CanAffordDemolition(ColonyState state) =>
+            (materialCost > 0 ? state.materials : state.bricks) >= DemolitionCost;
         public bool IsComplete => workLeft <= 0f;
         public bool HasConstructionSupplies
         {
@@ -99,7 +106,7 @@ namespace ColonyPrototype
             {
                 BuildingPlan plan = ColonyDevelopment.GetBuilding(kind);
                 return !IsBlueprint ||
-                    (deliveredBricks >= brickCost && deliveredMetal >= plan.Metal);
+                    (deliveredBricks >= brickCost && deliveredMaterials >= materialCost && deliveredMetal >= plan.Metal);
             }
         }
 
@@ -141,6 +148,7 @@ namespace ColonyPrototype
     public sealed class DailyResources
     {
         public int bricksIn, bricksOut;
+        public int materialsIn, materialsOut;
         public int clayIn, clayOut;
         public int rawOreIn, rawOreOut;
         public int waterIn, waterOut;
@@ -178,6 +186,8 @@ namespace ColonyPrototype
         public int restingColonists;
         public int completedRestVisits;
         public int bricks = 500;
+        internal const int StartingMaterials = 48;
+        public int materials = StartingMaterials;
         public int clay;
         public int deaths;
         public bool pitBuilt, factoryBuilt;
@@ -234,7 +244,7 @@ namespace ColonyPrototype
         public int raidBreaches;
         public bool ended;
         public bool won;
-        public string eventText = "Обеспечьте колонию едой и защитой. Первый глиняный карьер и первый кирпичный завод бесплатны.";
+        public string eventText = "Обеспечьте колонию едой и защитой. Первый глиняный карьер и первый кирпичный завод бесплатны. Оставьте 8 стройматериалов на бюро, шахту и мастерскую.";
         public string farmStatus;
         public string cityStatus;
         public string garrisonStatus;
@@ -617,6 +627,8 @@ namespace ColonyPrototype
             int price = ColonyDevelopment.BrickPrice(State, command.building);
             State.bricks -= price;
             State.today.bricksOut += price;
+            State.materials -= plan.Materials;
+            State.today.materialsOut += plan.Materials;
             State.metal -= plan.Metal;
             State.today.metalOut += plan.Metal;
             foundation.Foundation(State.soil, terrain, footprint, plan.CutDepthCm(command.surfaceFoundation));
@@ -632,6 +644,8 @@ namespace ColonyPrototype
                 positionZ = footprint.Z,
                 brickCost = price,
                 reservedBricks = price,
+                materialCost = plan.Materials,
+                reservedMaterials = plan.Materials,
                 reservedMetal = plan.Metal,
                 surfaceFoundation = command.surfaceFoundation,
                 silverRisk = foundation.Hazard,
@@ -653,8 +667,8 @@ namespace ColonyPrototype
             int cost = site.DemolitionCost;
             if (cost != command.quotedCost)
                 return Reject("Стадия строительства изменилась. Проверьте стоимость сноса.", out error);
-            if (State.bricks < cost)
-                return Reject($"Для сноса нужно {cost} ед. кирпичей.", out error);
+            if (!site.CanAffordDemolition(State))
+                return Reject($"Для сноса нужно {cost} {site.DemolitionUnit}", out error);
             if (site.IsComplete && site.kind == BuildingKind.Housing &&
                 State.population > State.housingCapacity - HousingPlaces)
                 return Reject("После сноса не хватит жилых мест. Сначала постройте ещё один модуль.", out error);
@@ -666,15 +680,25 @@ namespace ColonyPrototype
             {
                 State.bricks += site.reservedBricks;
                 State.today.bricksIn += site.reservedBricks;
+                State.materials += site.reservedMaterials;
+                State.today.materialsIn += site.reservedMaterials;
                 State.metal += site.reservedMetal;
                 State.today.metalIn += site.reservedMetal;
                 State.eventText = $"Стройка «{plan.Name}» отменена. Резерв на складе освобождён.";
             }
             else
             {
-                State.bricks -= cost;
-                State.today.bricksOut += cost;
-                State.eventText = $"Снесено «{plan.Name}». Расход кирпичей · {cost}.";
+                if (site.materialCost > 0)
+                {
+                    State.materials -= cost;
+                    State.today.materialsOut += cost;
+                }
+                else
+                {
+                    State.bricks -= cost;
+                    State.today.bricksOut += cost;
+                }
+                State.eventText = $"Снесено «{plan.Name}». Расход · {cost} {site.DemolitionUnit}";
             }
 
             if (site.IsComplete)
@@ -1070,7 +1094,9 @@ namespace ColonyPrototype
                     State.bricks += 12;
                     State.today.basicIn += 12;
                     State.today.bricksIn += 12;
-                    State.eventText = "Разведчики доставили на склад корабля 12 ед. пищевых брикетов и 12 ед. кирпичей.";
+                    State.materials += 12;
+                    State.today.materialsIn += 12;
+                    State.eventText = "Разведчики доставили на склад 12 пищевых брикетов, 12 кирпичей и 12 стройматериалов.";
                     break;
             }
 
@@ -1093,8 +1119,8 @@ namespace ColonyPrototype
             if (requirement != null)
                 return Reject(requirement + ".", out error);
 
-            State.bricks -= plan.Bricks;
-            State.today.bricksOut += plan.Bricks;
+            State.materials -= plan.Materials;
+            State.today.materialsOut += plan.Materials;
             State.rawOre -= plan.RawOre;
             State.today.rawOreOut += plan.RawOre;
             State.metal -= plan.Metal;
@@ -1205,16 +1231,18 @@ namespace ColonyPrototype
             int power = State.HasResearch(ResearchKind.Automation) ? State.industryPower : 0;
             foreach (ColonyBuilding building in State.buildings)
             {
-                if (building.kind != BuildingKind.Foundry || building.industryWorkersPresent == 0 ||
-                    building.rawStock < ColonyDevelopment.FoundryRawCost)
+                if (!ColonyDevelopment.IsFactory(building.kind) || building.industryWorkersPresent == 0 ||
+                    building.rawStock < ColonyDevelopment.FactoryRawCost)
                     continue;
-                building.rawStock -= ColonyDevelopment.FoundryRawCost;
-                State.today.rawOreOut += ColonyDevelopment.FoundryRawCost;
-                building.productStock++;
+                building.rawStock -= ColonyDevelopment.FactoryRawCost;
+                State.today.rawOreOut += ColonyDevelopment.FactoryRawCost;
+                bool workshop = building.kind == BuildingKind.Workshop;
+                building.productStock += workshop ? ColonyDevelopment.WorkshopOutput(State) : 1;
                 if (power > 0)
                 {
                     power--;
-                    building.productStock += ColonyDevelopment.AutomationFoundryBonus;
+                    building.productStock += workshop ? ColonyDevelopment.AutomationWorkshopBonus
+                        : ColonyDevelopment.AutomationFoundryBonus;
                 }
             }
         }
