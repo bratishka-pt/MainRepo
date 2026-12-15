@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace ColonyPrototype
 {
     public enum ServiceKind { Power, Water, Sewer, Heat, Air, Comms, Refuse, Freight, Passenger }
-    public enum LineFault { None, Installing, Disabled, Worn, Terrain, Dust, Closure, Depot }
+    public enum LineFault { None, Installing, Disabled, Worn, Terrain, Dust, Closure, Depot, Flood }
 
     [Serializable]
     public sealed class CityLine
@@ -36,6 +36,7 @@ namespace ColonyPrototype
             LineFault.Worn => "Нужен ремонт",
             LineFault.Terrain => "Путь прерван рельефом",
             LineFault.Dust => "На дороге пыль",
+            LineFault.Flood => "Затоплено до конца разлива",
             LineFault.Closure => "Проезд перекрыт",
             LineFault.Depot => "Нет свободной машины в сети депо",
             _ => Vehicle ? $"В салоне {riders}/{Capacity} · рейсов {journeys}" :
@@ -84,7 +85,7 @@ namespace ColonyPrototype
             "Фильтровентиляция → помещения. Защищает от пыли внутри и ускоряет восстановление.",
             "Узел связи → бюро, жильё и воинские части. Бюро работают быстрее, жители легче переносят кризисы.",
             "Дома и предприятия → сортировка. Из 8 ед. мусора получается 1 стройматериал. Органика для ферм хранится отдельно.",
-            "Начните от депо. Грузовик перевозит двух носильщиков вместе с грузом. Свяжите склад и места доставки.",
+            "Начните от депо. Местные машины расширяют парк депо. Грузовик перевозит двух носильщиков вместе с грузом. Свяжите склад и места доставки.",
             "Начните от депо. Автобус берёт до 6 жителей по пути на работу, домой или на отдых. Остановка у каждого входа."
         };
         internal static readonly BuildingKind[] Sources = { BuildingKind.WindGenerator, BuildingKind.Pump, BuildingKind.Treatment,

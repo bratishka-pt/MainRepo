@@ -54,7 +54,8 @@ namespace ColonyPrototype
                     logistics.WorkersAt(kiln, ColonyJob.KilnWorker) != FactoryCrew)
                     continue;
                 float remaining = seconds * State.society.WorkRate / 100f;
-                while (remaining > 0f && (kiln.clayBatch > 0 || State.clay > 0))
+                while (remaining > 0f && (kiln.clayBatch > 0 || kiln.bins[(int)ColonyCargo.Clay] > 0) &&
+                    kiln.bins[(int)ColonyCargo.Bricks] < 100)
                 {
                     if (kiln.clayBatch == 0) StartBatch(kiln);
                     changed = true;
@@ -63,7 +64,7 @@ namespace ColonyPrototype
                     kiln.kilnSeconds += step;
                     remaining -= step;
                     if (kiln.kilnSeconds < duration) break;
-                    State.bricks += kiln.clayBatch;
+                    kiln.bins[(int)ColonyCargo.Bricks] += kiln.clayBatch;
                     State.today.bricksIn += kiln.clayBatch;
                     kiln.clayBatch = 0;
                     kiln.kilnSeconds = 0f;
@@ -79,7 +80,13 @@ namespace ColonyPrototype
                 changed = true;
                 person.miningSeconds += seconds;
                 if (person.miningSeconds < MiningDuration || !logistics.RemovePerson(person.id)) continue;
-                State.clay += person.clayYield;
+                ColonyBuilding pit = State.buildings.Find(b => b.id == person.pitId);
+                if (pit != null)
+                {
+                    int stored = Math.Min(person.clayYield, Math.Max(0, 100 - pit.bins[(int)ColonyCargo.Clay]));
+                    pit.bins[(int)ColonyCargo.Clay] += stored;
+                    logistics.LeaveClay(pit, person.clayYield - stored);
+                }
                 State.today.clayIn += person.clayYield;
                 State.population--;
                 State.today.residentsOut++;
@@ -92,23 +99,14 @@ namespace ColonyPrototype
                 ReassignWorkers();
                 if (State.population == 0) End(false, "Колония потеряла всех жителей.");
             }
-            // A newly delivered batch starts at zero, even when several miners finish together.
-            if (State.clay > 0)
-                foreach (ColonyBuilding kiln in State.buildings)
-                    if (kiln.kind == BuildingKind.BrickFactory && kiln.IsComplete && kiln.clayBatch == 0 &&
-                        logistics.WorkersAt(kiln, ColonyJob.KilnWorker) == FactoryCrew)
-                    {
-                        StartBatch(kiln);
-                        return true;
-                    }
             return changed;
         }
 
         private void StartBatch(ColonyBuilding kiln)
         {
-            kiln.clayBatch = State.clay;
-            State.today.clayOut += State.clay;
-            State.clay = 0;
+            kiln.clayBatch = Math.Min(kiln.bins[(int)ColonyCargo.Clay], 100 - kiln.bins[(int)ColonyCargo.Bricks]);
+            State.today.clayOut += kiln.clayBatch;
+            kiln.bins[(int)ColonyCargo.Clay] -= kiln.clayBatch;
         }
     }
 }

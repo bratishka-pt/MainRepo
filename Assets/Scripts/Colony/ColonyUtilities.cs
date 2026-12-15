@@ -65,7 +65,7 @@ namespace ColonyPrototype
             logistics.UnloadLine(line);
             if (!line.started)
             {
-                State.materials += line.cost;
+                logistics.ReceiveShipment(ColonyCargo.Materials, line.cost);
                 State.today.materialsIn += line.cost;
             }
             State.city.lines.Remove(line);
@@ -125,6 +125,7 @@ namespace ColonyPrototype
             {
                 int x = l.cells[i], z = l.cells[i + 1];
                 if (!CityGrid.Passable(terrain, x, z)) return LineFault.Terrain;
+                if (road && logistics.Flooded(x, z)) return LineFault.Flood;
                 if ((l.work > 0 || road) && State.raidArea.IsClosed && State.raidArea.Contains(x, z))
                     return LineFault.Closure;
                 if ((road || l.work > 0) && State.soil.DustAt(x, z)) return LineFault.Dust;
@@ -206,15 +207,16 @@ namespace ColonyPrototype
             bool quarters = home || clinic || kind == BuildingKind.Outpost || kind == BuildingKind.Recreation;
             switch (k)
             {
-                case ServiceKind.Power: return CityGrid.Plant(kind) || ColonyDevelopment.IsFactory(kind) ||
+                case ServiceKind.Power: return CityGrid.Plant(kind) || CargoStock.Factory(kind) || ColonyDevelopment.IsFactory(kind) ||
                         home || clinic || kind == BuildingKind.DesignOffice || kind == BuildingKind.BrickFactory;
-                case ServiceKind.Water: return home || clinic || kind == BuildingKind.Farm ||
+                case ServiceKind.Water: return home || clinic || kind == BuildingKind.Preserve || kind == BuildingKind.Farm ||
                         kind == BuildingKind.HeatingPlant || kind == BuildingKind.Quarry;
-                case ServiceKind.Sewer: return home || clinic || b.effluent > 0;
+                case ServiceKind.Sewer: return home || clinic || b.effluent > 0 || kind == BuildingKind.Quarry ||
+                        CargoStock.Factory(kind) || ColonyDevelopment.IsFactory(kind);
                 case ServiceKind.Heat: return quarters;
                 case ServiceKind.Air: return quarters || kind == BuildingKind.DesignOffice || ColonyDevelopment.IsFactory(kind);
                 case ServiceKind.Comms: return home || kind == BuildingKind.DesignOffice || kind == BuildingKind.Outpost;
-                case ServiceKind.Refuse: return home || clinic || ColonyDevelopment.IsFactory(kind) ||
+                case ServiceKind.Refuse: return home || clinic || CargoStock.Factory(kind) || ColonyDevelopment.IsFactory(kind) ||
                         kind == BuildingKind.BrickFactory || b.refuse > 0;
                 default: return false;
             }
@@ -225,7 +227,7 @@ namespace ColonyPrototype
             if (b.kind != CityGrid.Sources[(int)k] || b.industryWorkersPresent == 0) return 0;
             if (k == ServiceKind.Power) return ColonyDevelopment.PowerPerGenerator;
             if (!b.Served(ServiceKind.Power) || (k == ServiceKind.Heat && !b.Served(ServiceKind.Water))) return 0;
-            return CityGrid.Vehicle(k) ? 3 : k == ServiceKind.Comms ? 12 : 7;
+            return CityGrid.Vehicle(k) ? 3 + b.wearCycles : k == ServiceKind.Comms ? 12 : 7;
         }
 
         private void Allocate(ServiceKind kind)
@@ -328,7 +330,7 @@ namespace ColonyPrototype
             bool day = State.tick % TicksPerDay == 0;
             if (day)
             {
-                city.coldDays = (State.tick / TicksPerDay) % 8 >= 6 ? 1 : 0;
+                city.coldDays = FrontierState.Season(State.tick) == 3 ? 1 : 0;
                 city.recycled = 0;
             }
             city.deliveredWater = city.treated = city.sorted = city.effluent = city.refuse = 0;
@@ -379,11 +381,15 @@ namespace ColonyPrototype
                 if (b.refuse >= 12 || b.effluent >= 6) unsafeResidents += b.residents;
             }
             city.sanitation = 100 - 100 * unsafeResidents / Math.Max(1, State.population);
-            int recovered = city.secondary / 8;
-            city.secondary %= 8;
-            city.recycled += recovered;
-            State.materials += recovered;
-            State.today.materialsIn += recovered;
+            foreach (ColonyBuilding plant in networkSites)
+            {
+                if (plant.kind != BuildingKind.Recycling || !plant.Served(ServiceKind.Power) || plant.industryWorkersPresent == 0) continue;
+                int recovered = Math.Min(city.secondary / 8, Math.Max(0, 12 - plant.bins[(int)ColonyCargo.Materials]));
+                plant.bins[(int)ColonyCargo.Materials] += recovered;
+                city.secondary -= recovered * 8;
+                city.recycled += recovered;
+                State.today.materialsIn += recovered;
+            }
         }
     }
 }

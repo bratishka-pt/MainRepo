@@ -163,6 +163,7 @@ namespace ColonyPrototype
                 if (State.cityShortage > 0) opinion -= 15;
                 if (s.hours == 2) opinion -= 6;
                 if (s.meals == 0) opinion -= 5;
+                opinion += ColonyPaths.Reaction(State.frontier.path, group);
                 switch (group)
                 {
                     case 0: opinion += (home.Served(ServiceKind.Comms) ? 6 : 0) + (s.hours == 0 ? 8 : 0); break;
@@ -196,6 +197,7 @@ namespace ColonyPrototype
             foreach (int coverage in s.coverage) housed += coverage;
             int change = (s.hours == 0 ? 3 : s.hours == 2 ? -5 : 0) + (s.meals == 0 ? -5 :
                 s.meals == 2 && s.extraServed ? 3 : 0);
+            if (State.tick <= State.frontier.reliefUntil && State.frontier.reliefUntil > 0) change += 2;
             change += housed / population;
             if (State.city.coldDays > 0) change -= 4 * (population - s.coverage[(int)ServiceKind.Heat]) / population;
             if (State.border.storm) change -= 4 * (population - s.coverage[(int)ServiceKind.Air]) / population;

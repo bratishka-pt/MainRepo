@@ -31,7 +31,7 @@ namespace ColonyPrototype
             {
                 if (p.detached || !p.Serving) continue;
                 p.fatigue = Math.Max(0, p.fatigue - (p.resting ? 35 : 12));
-                p.morale = Math.Min(100, p.morale + (p.resting ? 20 : 6) + (state.society.charter == 3 ? 5 : 0) + (logistics.PostFor(p)?.Served(ServiceKind.Comms) == true ? 3 : 0));
+                p.morale = Math.Min(100, p.morale + (p.resting ? 20 : 6) + (state.frontier.guardUntil > state.tick ? 4 : 0) + (state.society.charter == 3 ? 5 : 0) + (logistics.PostFor(p)?.Served(ServiceKind.Comms) == true ? 3 : 0));
             }
             if (World.settlements.Count == 0) SeedSettlements();
             int newBreaks = Math.Max(0, state.soil.brokenCells.Count - World.lastBreaks);
@@ -39,7 +39,7 @@ namespace ColonyPrototype
             World.contamination = Math.Clamp(World.contamination + Math.Min(12, newBreaks) +
                 state.soil.clouds.Count * 2 - 1, 0, 60);
             World.riverPollution = Math.Max(0, World.riverPollution - (state.society.charter == 1 ? 3 : 1));
-            World.storm = state.tick > 1 && state.tick % 37 < 2;
+            World.storm = FrontierState.Weather(state.tick) == PlanetEvent.SilverStorm;
             int industry = 0;
             foreach (ColonyBuilding b in state.buildings)
                 if (b.IsComplete && (ColonyDevelopment.IsIndustry(b.kind) || b.kind == BuildingKind.ClayPit)) industry++;
@@ -59,7 +59,7 @@ namespace ColonyPrototype
                 if (s.ore >= 22 && s.industry < 6) { s.ore -= 18; s.industry++; }
                 if (s.food >= 15 && s.population < 55) { s.food -= 2; s.population++; }
                 else if (s.food == 0) s.population = Math.Max(8, s.population - 1);
-                int target = 10 + World.unrest + pollution + encroachment + s.industry * 2 + World.occupation
+                int target = 10 + World.unrest + pollution + encroachment + s.industry * 2 + World.occupation - (state.frontier.path == 4 ? 25 : 0)
                     - (state.society.charter == 2 && state.society.missionUntil >= state.tick ? 12 : 0);
                 s.tension = Math.Clamp(s.tension + Math.Clamp(target - s.tension, -3, 5), 0, 100);
             }
@@ -92,7 +92,7 @@ namespace ColonyPrototype
             if (!World.trading || World.storm) return false;
             Settlement town = World.settlements[World.tradeTo];
             Vector2 at = new Vector2(World.tradeX, World.tradeZ);
-            bool arrived = Travel(int.MinValue, ref at, new Vector2(town.x, town.z), seconds * 1.4f, out bool blocked);
+            bool arrived = Travel(int.MinValue, ref at, new Vector2(town.x, town.z), seconds * (state.frontier.path == 4 ? 2f : 1.4f), out bool blocked);
             World.tradeX = at.X;
             World.tradeZ = at.Y;
             World.tradeBlocked = blocked ? World.tradeBlocked + seconds : 0;
@@ -305,7 +305,7 @@ namespace ColonyPrototype
             }
             if (World.incident == Incident.Convoy && won)
             {
-                state.materials += 6;
+                logistics.ReceiveShipment(ColonyCargo.Materials, 6);
                 state.today.materialsIn += 6;
                 World.suppliesDelivered++;
             }

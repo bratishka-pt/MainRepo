@@ -237,7 +237,7 @@ namespace ColonyPrototype
         {
             BorderState w = state.border;
             if (w.planned) GUILayout.Label(w.Title + " · " + w.Goal, alert);
-            GUILayout.Label($"Госпитали · врачей {state.doctors} · комплектов {state.medicine}", quiet);
+            GUILayout.Label($"Госпитали · врачей {state.doctors} · на корабле {state.medicine} комплектов", quiet);
             if (w.request == 0) return;
             GUILayout.Label($"Запрос · {RequestName(w.request)} +{w.requested}", heading);
             if (w.request == 1)
@@ -265,7 +265,7 @@ namespace ColonyPrototype
             ColonyState state = game.State;
             int beds = state.battle.fighters.FindAll(f => f.hospital == clinic.id).Count;
             bool doctor = state.logistics.people.Exists(p => p.job == ColonyJob.Doctor && p.insideBuildingId == clinic.id);
-            GUILayout.Label($"Койки {beds}/3 · медкомплекты {state.medicine}", body);
+            GUILayout.Label($"Койки {beds}/3 · на месте {clinic.bins[(int)ColonyCargo.Medicine]}/3 · на корабле {state.medicine}", body);
             GUILayout.Label(doctor ? "Врач на месте" : "Нужен врач на месте", doctor ? positive : alert);
             if (GUILayout.Button("Подготовить комплект · 1 строймат.", button)) Send(game, CommandKind.PackMedicine);
             foreach (ColonyFighter f in state.battle.fighters)

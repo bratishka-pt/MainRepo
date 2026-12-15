@@ -8,7 +8,8 @@ namespace ColonyPrototype
     {
         Housing, Farm, Outpost, Road, BrickPress, Recreation,
         Quarry, ClayPit, Foundry, WindGenerator, DesignOffice, BrickFactory, Workshop, Hospital, Stronghold,
-        Pump, Treatment, HeatingPlant, AirPlant, Exchange, Recycling, Depot, Junction
+        Pump, Treatment, HeatingPlant, AirPlant, Exchange, Recycling, Depot, Junction,
+        Warehouse, Preserve, PrecisionShop, ElectronicsPlant, AssemblyHall
     }
 
     public enum CommandKind
@@ -17,7 +18,8 @@ namespace ColonyPrototype
         Guard, Fortify, Counterattack, Recon, TogglePause, GarrisonRations, Research, Demolish, Terraform, AssignDesigner,
         EnlistReserve, Mobilize, Discharge, SendToPit,
         FieldOrder, SetSquad, AutoDefense, RequestSupport, AnswerSupport, PackMedicine,
-        LayLine, RemoveLine, MaintainLine, SwitchLine, ChangeLaw, Negotiate, SetPriority
+        LayLine, RemoveLine, MaintainLine, SwitchLine, ChangeLaw, Negotiate, SetPriority,
+        ManageHabitat, SetProduction, SetDepotPolicy, CouncilProposal, CouncilResponse, DepartmentFund
     }
 
     [Serializable]
@@ -74,6 +76,11 @@ namespace ColonyPrototype
         public bool waterCourierAssigned;
         public string waterStatus;
         public int productStock;
+        public int[] bins = new int[CargoStock.Count];
+        public int species, captive, husbandry, trained, lostFeedDays, productionMode, warehouseMode;
+        public int subsidedUntil, wearCycles, lastAnimalYield;
+        public bool retrofitted;
+        public string supplyNote;
         public float fractionalOutput;
         public int assignedWorkers;
         public int residents;
@@ -174,6 +181,7 @@ namespace ColonyPrototype
     [Serializable]
     public sealed class ColonyState
     {
+        public FrontierState frontier = new FrontierState();
         public CityState city = new CityState();
         public SocietyState society = new SocietyState();
         public int tick;
@@ -281,7 +289,7 @@ namespace ColonyPrototype
 
         public int WorkPercent => (satisfaction < 30 ? 50 : satisfaction < 60 ? 75 : 100)
             * (society?.WorkRate ?? 100) / 100;
-        internal bool CanGrow => population >= 2 && population < housingCapacity && TotalFood > population &&
+        internal bool CanGrow => population >= 2 && population < housingCapacity && food + enrichedFood > population &&
             society.crisisUntil <= tick;
         private float GrowthFactor => (satisfaction < 30 ? 0.50f : satisfaction < 60 ? 0.75f : 1f) *
             (society.meals == 0 ? 0.6f : 1f);
@@ -418,6 +426,8 @@ namespace ColonyPrototype
         {
             this.terrain = terrain;
             State = restoredState;
+            State.frontier ??= new FrontierState();
+            State.frontier.Restore(State);
             State.city ??= new CityState();
             State.society ??= new SocietyState();
             State.city.Recover();
@@ -458,8 +468,9 @@ namespace ColonyPrototype
             combat.Initialize();
             logistics.RefreshDustObstacles();
             // Saves from before wet mining have no carrier slots yet.
-            if (State.waterCouriers == 0 && State.freeColonists > 0 && State.buildings.Exists(b =>
-                b.kind == BuildingKind.Quarry && b.IsComplete && b.assignedWorkers > 0))
+            if (State.freeColonists > 0 && State.buildings.Exists(b => b.IsComplete &&
+                ((State.waterCouriers == 0 && b.kind == BuildingKind.Quarry && b.assignedWorkers > 0) ||
+                 (State.frontier.suppliers == 0 && ColonyLogistics.UsesSupplies(b.kind)))))
                 ReassignWorkers();
             AssignHomes();
             RefreshPlannedCuts();
@@ -477,6 +488,14 @@ namespace ColonyPrototype
             bool applied;
             switch (command.kind)
             {
+                case CommandKind.ManageHabitat:
+                case CommandKind.SetProduction:
+                case CommandKind.SetDepotPolicy:
+                case CommandKind.CouncilProposal:
+                case CommandKind.CouncilResponse:
+                case CommandKind.DepartmentFund:
+                    applied = FrontierCommand(role, command, out error);
+                    break;
                 case CommandKind.Place:
                     applied = Place(command, out error);
                     break;
@@ -543,7 +562,7 @@ namespace ColonyPrototype
 
             bool grew = AdvanceGrowth(seconds);
             bool dusty = State.soil.clouds.Count > 0;
-            if (dusty && State.soil.Advance(seconds))
+            if (dusty && State.soil.Advance(seconds * (1f + 0.25f * State.frontier.dustBonus)))
             {
                 logistics.RefreshDustObstacles();
                 if (State.soil.clouds.Count == 0 && (State.eventText == DustWarning || State.eventText == DryMiningWarning))
@@ -574,6 +593,8 @@ namespace ColonyPrototype
                 return false;
 
             State.tick++;
+            if (State.frontier.proposal != 0 && State.tick >= State.frontier.expires) ExpireDecision();
+            AdvanceWeather();
             combat.EconomyTick();
             if (State.GarrisonOnAlert)
                 logistics.RecallGarrisonRest();
@@ -582,10 +603,15 @@ namespace ColonyPrototype
             HarvestAndFeed();
             RefreshIndustryPresence();
             ProduceIndustry();
+            AdvanceFrontier();
             if (State.tick % TicksPerDay == 0)
             {
                 UpdateHunger();
-                if (State.population > 0) CivicDay();
+                if (State.population > 0)
+                {
+                    CivicDay();
+                    CouncilDay();
+                }
             }
             if (State.population == 0)
             {
@@ -626,6 +652,14 @@ namespace ColonyPrototype
         {
             switch (command.kind)
             {
+                case CommandKind.ManageHabitat:
+                case CommandKind.SetProduction:
+                case CommandKind.SetDepotPolicy:
+                    return role == ColonyRole.Solo || role == ColonyRole.Civilian;
+                case CommandKind.CouncilProposal:
+                case CommandKind.CouncilResponse:
+                case CommandKind.DepartmentFund:
+                    return role == ColonyRole.Solo || role == ColonyRole.Civilian || role == ColonyRole.Military;
                 case CommandKind.Place:
                     return CanBuild(role, command.building);
                 case CommandKind.LayLine:
@@ -731,11 +765,11 @@ namespace ColonyPrototype
             BuildingPlan plan = ColonyDevelopment.GetBuilding(site.kind);
             if (site.IsBlueprint)
             {
-                State.bricks += site.reservedBricks;
+                logistics.ReceiveShipment(ColonyCargo.Bricks, site.reservedBricks);
                 State.today.bricksIn += site.reservedBricks;
-                State.materials += site.reservedMaterials;
+                logistics.ReceiveShipment(ColonyCargo.Materials, site.reservedMaterials);
                 State.today.materialsIn += site.reservedMaterials;
-                State.metal += site.reservedMetal;
+                logistics.ReceiveShipment(ColonyCargo.Metal, site.reservedMetal);
                 State.today.metalIn += site.reservedMetal;
                 State.eventText = $"Стройка «{plan.Name}» отменена. Резерв на складе освобождён.";
             }
@@ -756,9 +790,7 @@ namespace ColonyPrototype
 
             if (site.IsComplete)
                 ChangeCapacity(site.kind, -1);
-            State.clay += site.clayBatch;
-            State.today.clayIn += site.clayBatch;
-            State.food += site.foodStock;
+            if (site.kind == BuildingKind.Preserve) ReleaseHerd(site);
             RemoveConnections(site.id);
             logistics.ReleaseSite(site);
             State.buildings.Remove(site);
@@ -937,7 +969,9 @@ namespace ColonyPrototype
             }
             int designers = ReserveDesigners(State.population - serving - miners);
             int available = State.population - serving - designers - miners;
-            State.courierWorkers = available > 0 && needsCourier ? 1 : 0;
+            int routes = State.farmCapacity / WorkersPerSite;
+            State.courierWorkers = needsCourier ? Math.Min(Math.Max(0, available),
+                Math.Min(4, 1 + Math.Min(routes / 3, State.population / 20))) : 0;
             available -= State.courierWorkers;
             int postCrew = Math.Min(State.garrisonCapacity, serving) - deployed;
             // Reserve one worker per productive site before assigning extra hands.
@@ -956,6 +990,9 @@ namespace ColonyPrototype
             available -= State.industryCourierWorkers;
             State.constructionWorkers = AssignBuilders(available);
             available -= State.constructionWorkers;
+            int vitalCarrier = available > 1 && (State.farmCapacity > 0 ||
+                State.buildings.Exists(b => b.IsComplete && b.kind == BuildingKind.Hospital)) ? 1 : 0;
+            available -= vitalCarrier;
             State.doctors = 0;
             foreach (ColonyBuilding clinic in State.buildings)
             {
@@ -983,6 +1020,13 @@ namespace ColonyPrototype
                 State.industryCourierWorkers = 1;
                 available--;
             }
+            // Dedicated runs keep the new plants and district stores independent of construction.
+            int requests = State.buildings.FindAll(b => b.IsComplete && ColonyLogistics.UsesSupplies(b.kind) &&
+                (!ColonyDevelopment.IsFactory(b.kind) || State.HasResearch(ResearchKind.Husbandry) ||
+                 State.HasResearch(ResearchKind.LocalMachinery))).Count;
+            State.frontier.suppliers = vitalCarrier + Math.Min(Math.Max(0, available),
+                Math.Max(0, Math.Min(6, (requests + 1) / 2) - vitalCarrier));
+            available -= State.frontier.suppliers - vitalCarrier;
             // Water runs use spare residents and cannot take the regular industrial carrier.
             State.waterCouriers = 0;
             foreach (ColonyBuilding site in State.buildings)
@@ -1001,7 +1045,7 @@ namespace ColonyPrototype
 
             State.farmWorkers = farmCrew;
             State.garrisonWorkers = postCrew + deployed;
-            State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers - State.waterCouriers
+            State.freeColonists = State.population - State.courierWorkers - State.industryCourierWorkers - State.waterCouriers - State.frontier.suppliers
                 - State.farmWorkers - serving - State.constructionWorkers
                 - State.processorWorkers - State.industryWorkers - designers - miners - State.doctors;
 
@@ -1152,6 +1196,8 @@ namespace ColonyPrototype
         private void FinishProject(ResearchPlan plan)
         {
             State.researchMask |= 1 << State.activeResearch;
+            if (State.activeResearch == (int)ResearchKind.Husbandry || State.activeResearch == (int)ResearchKind.LocalMachinery)
+                ReassignWorkers();
             State.activeResearch = -1;
             State.researchEndsAtTick = 0;
             State.drawingProgress = 0f;
@@ -1191,12 +1237,15 @@ namespace ColonyPrototype
             foreach (ColonyBuilding building in State.buildings)
             {
                 if (building.kind != BuildingKind.Quarry || building.industryWorkersPresent == 0 ||
+                    building.rawStock >= CargoStock.OreLimit || building.subsidedUntil > State.tick ||
                     State.soil.DustAt(building.Footprint) > 0f)
                     continue;
 
                 int output = ShiftYield(building, ColonyDevelopment.QuarryOutput(State),
                     State.society.charter == 1 ? 0.9f : 1f);
+                output = Math.Min(output, CargoStock.OreLimit - building.rawStock);
                 building.rawStock += output;
+                State.frontier.emissions += building.waterStock == 0 ? 3 : 1;
                 State.today.rawOreIn += output;
                 if (building.waterStock > 0)
                 {
@@ -1216,26 +1265,40 @@ namespace ColonyPrototype
                 if (!ColonyDevelopment.IsFactory(building.kind) || building.industryWorkersPresent == 0 ||
                     building.rawStock < ColonyDevelopment.FactoryRawCost)
                     continue;
+                bool workshop = building.kind == BuildingKind.Workshop;
+                bool powered = building.Served(ServiceKind.Power);
+                int extra = powered && building.retrofitted ? 1 : 0;
+                if (automation && powered)
+                    extra += workshop ? ColonyDevelopment.AutomationWorkshopBonus : ColonyDevelopment.AutomationFoundryBonus;
+                int units = workshop ? ColonyDevelopment.WorkshopOutput(State) : 1;
+                float scale = State.frontier.path == 5 ? 1.25f : 1f;
+                int expected = (int)Math.Floor(building.fractionalOutput + units * State.society.WorkRate * scale / 100f + 0.00001f);
+                if (building.productStock + expected + extra > CargoStock.ProductLimit) continue;
                 building.rawStock -= ColonyDevelopment.FactoryRawCost;
                 State.today.rawOreOut += ColonyDevelopment.FactoryRawCost;
-                bool workshop = building.kind == BuildingKind.Workshop;
-                building.productStock += ShiftYield(building, workshop ? ColonyDevelopment.WorkshopOutput(State) : 1);
-                if (automation && building.Served(ServiceKind.Power))
-                {
-                    building.productStock += workshop ? ColonyDevelopment.AutomationWorkshopBonus
-                        : ColonyDevelopment.AutomationFoundryBonus;
-                }
+                int before = building.productStock;
+                building.productStock += ShiftYield(building, units, scale) + extra;
+                State.frontier.emissions += workshop ? 1 : 2;
+                if (workshop) State.today.materialsIn += building.productStock - before;
+                else State.today.metalIn += building.productStock - before;
             }
         }
 
         private void HarvestAndFeed()
         {
-            int generated = State.landingResidents;
+            int organic = (int)ColonyCargo.Organics;
+            int shipWaste = Math.Min(State.landingResidents, CargoStock.Room(State, ColonyCargo.Organics));
+            State.wasteFifths += shipWaste;
+            State.today.wasteInFifths += shipWaste;
+            if (shipWaste < State.landingResidents) State.city.ship.refuse = Math.Min(40, State.city.ship.refuse + 1);
             foreach (ColonyBuilding home in State.buildings)
-                if (home.kind == BuildingKind.Housing && home.IsComplete)
-                    generated += home.residents;
-            State.wasteFifths += generated;
-            State.today.wasteInFifths += generated;
+            {
+                if (home.kind != BuildingKind.Housing || !home.IsComplete) continue;
+                int generated = Math.Min(home.residents, Math.Max(0, 100 - home.bins[organic]));
+                home.bins[organic] += generated;
+                State.today.wasteInFifths += generated;
+                if (generated < home.residents) home.refuse = Math.Min(40, home.refuse + 1);
+            }
             State.garrisonFed = 0;
             State.fieldMeals = 0;
             int presentGarrison = 0;
@@ -1245,13 +1308,16 @@ namespace ColonyPrototype
             {
                 if (!building.IsComplete)
                     continue;
-                if (building.kind == BuildingKind.Farm && State.wasteFifths >= WastePerFarm &&
+                if (building.kind == BuildingKind.Farm && building.foodStock < CargoStock.FarmLimit &&
+                    building.bins[organic] >= WastePerFarm &&
                     logistics.WorkersAt(building, ColonyJob.Farm) > 0)
                 {
-                    State.wasteFifths -= WastePerFarm;
+                    building.bins[organic] -= WastePerFarm;
                     State.today.wasteOutFifths += WastePerFarm;
                     int harvest = disruptedHarvests > 0 ? FarmYield / 2 : FarmYield;
-                    harvest = ShiftYield(building, harvest + (building.Served(ServiceKind.Water) ? 1 : 0));
+                    harvest = ShiftYield(building, harvest + (building.Served(ServiceKind.Water) ? 1 : 0),
+                        State.frontier.HarvestFactor(State, building));
+                    harvest = Math.Min(harvest, CargoStock.FarmLimit - building.foodStock);
                     building.foodStock += harvest;
                     State.productionToday += harvest;
                     State.today.basicIn += harvest;
@@ -1284,9 +1350,10 @@ namespace ColonyPrototype
                 {
                     if (press.kind != BuildingKind.BrickPress || !press.IsComplete)
                         continue;
-                    int amount = Math.Min(State.food, PressBatch * logistics.WorkersAt(press, ColonyJob.Processor));
-                    State.food -= amount;
-                    State.enrichedFood += amount;
+                    int amount = Math.Min(press.bins[(int)ColonyCargo.Food], PressBatch * logistics.WorkersAt(press, ColonyJob.Processor));
+                    amount = Math.Min(amount, Math.Max(0, 24 - press.bins[(int)ColonyCargo.Enriched]));
+                    press.bins[(int)ColonyCargo.Food] -= amount;
+                    press.bins[(int)ColonyCargo.Enriched] += amount;
                     State.enrichedMade += amount;
                     State.today.basicOut += amount;
                     State.today.enrichedIn += amount;
@@ -1410,9 +1477,10 @@ namespace ColonyPrototype
             State.garrisonOnBreak = logistics.GarrisonOnBreak;
             State.garrisonReturning = logistics.GarrisonReturning;
             State.inTransit = logistics.FoodInTransit;
+            logistics.ReportSalvage();
             State.rawInTransit = logistics.RawBeingCarried;
             State.localRawStock = logistics.RawAwaitingPickup;
-            int activeFarms = 0;
+            int activeFarms = 0, suppliedFarms = 0;
             int outpostRations = 0;
             int remainingRations = State.garrisonRationLimit;
             int reserveDays = int.MaxValue;
@@ -1426,7 +1494,10 @@ namespace ColonyPrototype
                     State.farmStock += building.foodStock;
                     int present = logistics.WorkersAt(building, ColonyJob.Farm);
                     if (present > 0)
+                    {
                         activeFarms++;
+                        if (building.bins[(int)ColonyCargo.Organics] >= WastePerFarm) suppliedFarms++;
+                    }
                     State.farmWorkersPresent += present;
                 }
                 else if (building.kind == BuildingKind.Outpost)
@@ -1457,8 +1528,10 @@ namespace ColonyPrototype
                 State.farmStatus = "Ферма ждёт прибытия рабочих.";
             else
             {
-                int supplied = Math.Min(activeFarms, (State.wasteFifths + State.population) / WastePerFarm);
-                State.farmStatus = $"Следующий такт · {supplied} из {activeFarms} ферм обеспечены отходами.";
+                State.farmStatus = State.buildings.Exists(b => b.kind == BuildingKind.Farm && b.foodStock >= CargoStock.FarmLimit)
+                    ? "Заполнен склад фермы. Нужен вывоз брикетов." : suppliedFarms == 0 ?
+                    "Фермам нужна доставка органики. Проверьте снабженцев и путь от корабля." :
+                    $"Следующий такт · {suppliedFarms} из {activeFarms} ферм обеспечены органикой.";
             }
             if (disruptedHarvests > 0 && State.farmWorkersPresent > 0)
                 State.farmStatus += " После налёта урожай снижен вдвое.";

@@ -56,6 +56,7 @@ namespace ColonyPrototype
                     continue;
                 }
                 float speed = l.kind == ServiceKind.Passenger ? 7f : 5.7f;
+                if (state.frontier.logisticsUntil > state.tick) speed *= 1.25f;
                 float shift = speed * GetSpeedMultiplier(l.X, l.Z) * seconds;
                 l.progress = Math.Clamp(l.progress + (l.reverse ? -shift : shift), 0, l.Length);
                 bool arrived = l.reverse ? l.progress <= 0 : l.progress >= l.Length;

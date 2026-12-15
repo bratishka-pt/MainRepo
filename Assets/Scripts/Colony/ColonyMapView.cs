@@ -170,6 +170,7 @@ namespace ColonyPrototype
             public readonly Renderer Body;
             public readonly Renderer Cargo;
             public bool WaterLoad;
+            public Transform packAnimal;
             public Vector3 Target;
             public ServiceStatus Service;
 
@@ -578,10 +579,11 @@ namespace ColonyPrototype
 
             RenderTrails(state.logistics.trails);
             RenderRaidArea(state.raidArea);
-            RenderPeople(state.logistics.people, state.paused || state.ended);
+            RenderPeople(state.logistics.people, state.paused || state.ended, state.frontier.packBonus > 0);
             RenderBattle(state.battle);
             RenderFront(state);
             RenderNetwork(state);
+            UpdateWildlife(state);
         }
 
         private void MarkBuildingCells(ColonyFootprint footprint, CellType type)
@@ -666,7 +668,7 @@ namespace ColonyPrototype
             }
         }
 
-        private void RenderPeople(List<ColonyPerson> personState, bool snap)
+        private void RenderPeople(List<ColonyPerson> personState, bool snap, bool packAnimals)
         {
             visiblePeople.Clear();
             foreach (ColonyPerson person in personState)
@@ -715,7 +717,10 @@ namespace ColonyPrototype
                     view.WaterLoad = water;
                     Tint(view.Cargo, water ? new Color(0.1f, 0.85f, 1f) : new Color(0.91f, 0.53f, 0.19f));
                 }
-                view.Cargo.gameObject.SetActive(person.cargo > 0);
+                bool withAnimal = packAnimals && person.cargo > 0 && !water && person.insideBuildingId == 0;
+                if (withAnimal && view.packAnimal == null) view.packAnimal = CreatePackAnimal(view.Body.transform);
+                if (view.packAnimal != null) view.packAnimal.gameObject.SetActive(withAnimal);
+                view.Cargo.gameObject.SetActive(person.cargo > 0 && !withAnimal);
             }
 
             removedPeople.Clear();
@@ -772,6 +777,7 @@ namespace ColonyPrototype
 
         internal void AnimatePeople(float dt)
         {
+            AnimateWildlife(dt);
             float blend = 1f - Mathf.Exp(-20f * dt);
             foreach (PersonView view in people.Values)
             {
@@ -956,6 +962,7 @@ namespace ColonyPrototype
         internal void Reset()
         {
             ResetNetwork();
+            ClearWildlife();
             foreach (Renderer marker in rescueMarkers) marker.gameObject.SetActive(false);
             foreach (DustPatch patch in dustPatches)
                 patch.Hide();
@@ -1152,6 +1159,17 @@ namespace ColonyPrototype
                     return;
             }
 
+            if (kind == BuildingKind.Warehouse || CargoStock.Factory(kind))
+            {
+                for (int i = -1; i <= 1; i++)
+                    Part("Skylight", i * size.x * 0.3f, size.y, 0, size.x * 0.18f, h * 0.18f, size.z * 0.83f, light);
+                return;
+            }
+            if (kind == BuildingKind.Preserve)
+            {
+                Part("Nursery roof", 0, size.y, 0, size.x * 0.74f, h * 0.3f, size.z * 0.65f, light);
+                return;
+            }
             if (kind == BuildingKind.Junction)
             {
                 Part("Manifold", 0, size.y, 0, size.x * 0.7f, 0.15f, size.z * 0.7f, GarrisonColor);
@@ -1267,6 +1285,11 @@ namespace ColonyPrototype
                 case BuildingKind.Exchange: return ServiceColor(5);
                 case BuildingKind.Recycling: return ServiceColor(6);
                 case BuildingKind.Depot: return ServiceColor(7);
+                case BuildingKind.Warehouse: return new Color(0.72f, 0.51f, 0.30f);
+                case BuildingKind.Preserve: return new Color(0.31f, 0.69f, 0.54f);
+                case BuildingKind.PrecisionShop: return new Color(0.53f, 0.63f, 0.77f);
+                case BuildingKind.ElectronicsPlant: return new Color(0.29f, 0.45f, 0.77f);
+                case BuildingKind.AssemblyHall: return new Color(0.78f, 0.52f, 0.23f);
                 case BuildingKind.Junction: return new Color(0.52f, 0.59f, 0.65f);
                 case BuildingKind.Hospital: return new Color(0.52f, 0.91f, 0.82f);
                 case BuildingKind.Stronghold: return new Color(0.45f, 0.49f, 0.27f);

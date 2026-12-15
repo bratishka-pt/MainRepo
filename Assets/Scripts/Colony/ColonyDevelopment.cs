@@ -9,7 +9,8 @@ namespace ColonyPrototype
         LocalMining, Metallurgy, MachineTools, Mechanization, Electrification, Automation,
         // Existing save files store the enum positions as bits in researchMask.
         SupportSlabs, ReinforcedPlatforms,
-        Distribution, Waterworks, Sanitation, DistrictHeating, CleanAir, Communications, Recovery, Freight, Transit
+        Distribution, Waterworks, Sanitation, DistrictHeating, CleanAir, Communications, Recovery, Freight, Transit,
+        Storage, FieldBiology, Husbandry, Precision, Circuits, LocalMachinery, MotorWorks
     }
 
     public interface IColonyTerrainQuery
@@ -216,7 +217,12 @@ namespace ColonyPrototype
             new BuildingPlan("Узел связи", 0, 1, 3, 6, 2, 2, 2.3f, 10, ResearchKind.Communications, materials: 3, metal: 1),
             new BuildingPlan("Сортировочная станция", 0, 2, 5, 9, 4, 3, 2.2f, 20, ResearchKind.Recovery, materials: 5, metal: 2),
             new BuildingPlan("Транспортное депо", 0, 2, 6, 10, 4, 3, 2.1f, 15, ResearchKind.Freight, materials: 6, metal: 3),
-            new BuildingPlan("Распределительный узел", 0, 1, 1, 2, 1, 1, 1.1f, 5, ResearchKind.Distribution, materials: 1)
+            new BuildingPlan("Распределительный узел", 0, 1, 1, 2, 1, 1, 1.1f, 5, ResearchKind.Distribution, materials: 1),
+            new BuildingPlan("Районный склад", 15, 2, 4, 6, 4, 3, 1.8f, 10, ResearchKind.Storage, materials: 2),
+            new BuildingPlan("Питомник", 12, 2, 4, 6, 4, 4, 1.4f, 5, ResearchKind.Husbandry, materials: 3),
+            new BuildingPlan("Цех точных деталей", 0, 2, 5, 9, 4, 3, 1.8f, 20, ResearchKind.Precision, metal: 2, materials: 6),
+            new BuildingPlan("Завод электроники", 0, 3, 6, 10, 4, 4, 2f, 25, ResearchKind.Circuits, metal: 3, materials: 6),
+            new BuildingPlan("Сборочный завод", 0, 3, 8, 12, 5, 4, 2.4f, 30, ResearchKind.LocalMachinery, metal: 4, materials: 8)
         };
 
         private static readonly ResearchPlan[] Research =
@@ -266,7 +272,21 @@ namespace ColonyPrototype
             new ResearchPlan("Грузовые маршруты", "Депо выпускает грузовики. Они перевозят носильщиков вместе с их грузами по проложенным дорогам.",
                 ResearchKind.Mechanization, 3, site: BuildingKind.Workshop, materials: 4, metal: 2),
             new ResearchPlan("Пассажирские линии", "Открывает автобусы для поездок жителей между остановками.",
-                ResearchKind.Freight, 2, site: BuildingKind.Workshop, materials: 3, metal: 2)
+                ResearchKind.Freight, 2, site: BuildingKind.Workshop, materials: 3, metal: 2),
+            new ResearchPlan("Складское дело", "Районные склады и автоматический вывоз избытков с корабля.",
+                ResearchKind.LocalMining, 1, isDrawing: true),
+            new ResearchPlan("Полевая биология", "Учёт стад по районам и восстановление мест обитания через бюджет администрации.",
+                null, 2, isDrawing: true),
+            new ResearchPlan("Приручение", "Питомники для четырёх местных видов. Стаду нужны корм и смотритель.",
+                ResearchKind.FieldBiology, 2, isDrawing: true),
+            new ResearchPlan("Точные детали", "Электрический цех выпускает компоненты из металла и стройматериалов.",
+                ResearchKind.Electrification, 3, site: BuildingKind.Workshop, materials: 4, metal: 2, requiresPower: true),
+            new ResearchPlan("Микроэлектроника", "Завод электроники собирает управляющие платы из деталей и металла.",
+                ResearchKind.Precision, 3, site: BuildingKind.Workshop, materials: 4, metal: 2, requiresPower: true),
+            new ResearchPlan("Свои станки", "Сборочный завод выпускает станки. Они заменяют земную оснастку мастерских и литейных.",
+                ResearchKind.Circuits, 4, site: BuildingKind.Workshop, materials: 4, metal: 2, requiresPower: true),
+            new ResearchPlan("Транспортное машиностроение", "Второй режим сборочного завода. Местные машины расширяют парк депо.",
+                ResearchKind.LocalMachinery, 4, site: BuildingKind.Workshop, materials: 4, metal: 2, requiresPower: true)
         };
 
         internal const int WaterCapacity = 8;
@@ -279,7 +299,7 @@ namespace ColonyPrototype
 
         internal static bool IsIndustry(BuildingKind kind) =>
             kind == BuildingKind.Quarry || IsFactory(kind) || kind == BuildingKind.WindGenerator ||
-            CityGrid.Plant(kind);
+            CityGrid.Plant(kind) || CargoStock.Factory(kind) || kind == BuildingKind.Preserve;
 
         internal static bool IsFactory(BuildingKind kind) =>
             kind == BuildingKind.Workshop || kind == BuildingKind.Foundry;
@@ -302,6 +322,9 @@ namespace ColonyPrototype
 
         internal static string IndustryStage(ColonyState state)
         {
+            for (int i = (int)ResearchKind.MotorWorks; i >= (int)ResearchKind.Precision; i--)
+                if (state.HasResearch((ResearchKind)i))
+                    return Research[i].Name;
             // The foundation drawings form a separate branch, independent of industry.
             for (int i = (int)ResearchKind.Automation; i >= (int)ResearchKind.LocalMining; i--)
                 if (state.HasResearch((ResearchKind)i))

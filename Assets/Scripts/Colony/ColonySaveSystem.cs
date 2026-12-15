@@ -70,7 +70,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 10;
+        public const int CurrentFormatVersion = 11;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -221,6 +221,10 @@ namespace ColonyPrototype
                 {
                     parsed.colonyState.city = new CityState();
                     parsed.colonyState.society = new SocietyState();
+                }
+                if (parsed.saveFormatVersion < 11)
+                {
+                    parsed.colonyState.frontier = new FrontierState();
                     parsed.saveFormatVersion = CurrentFormatVersion;
                 }
 

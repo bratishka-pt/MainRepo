@@ -42,7 +42,9 @@ namespace ColonyPrototype
             BuildingKind.ClayPit, BuildingKind.BrickFactory,
             BuildingKind.Hospital, BuildingKind.DesignOffice, BuildingKind.Quarry, BuildingKind.Workshop, BuildingKind.Foundry, BuildingKind.WindGenerator,
             BuildingKind.Junction, BuildingKind.Pump, BuildingKind.Treatment, BuildingKind.HeatingPlant,
-            BuildingKind.AirPlant, BuildingKind.Exchange, BuildingKind.Recycling, BuildingKind.Depot
+            BuildingKind.AirPlant, BuildingKind.Exchange, BuildingKind.Recycling, BuildingKind.Depot,
+            BuildingKind.Warehouse, BuildingKind.Preserve, BuildingKind.PrecisionShop,
+            BuildingKind.ElectronicsPlant, BuildingKind.AssemblyHall
         };
 
         private Vector2 leftScroll;
@@ -365,7 +367,8 @@ namespace ColonyPrototype
             string time = $"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}";
             float menuX = area.xMax - (compact ? 58f : 67f);
             float societyX = menuX - (compact ? 82f : 108f);
-            float gridX = societyX - (compact ? 56f : 82f);
+            float planetX = societyX - (compact ? 74f : 112f);
+            float gridX = planetX - (compact ? 56f : 82f);
             float techX = gridX - (compact ? 96f : 148f);
             float pauseX = techX - (compact ? 83f : 106f);
             float clockWidth = compact ? 144f : 184f;
@@ -389,8 +392,12 @@ namespace ColonyPrototype
             if (GUI.Button(new Rect(techX, y, gridX - techX - 4f, 32f),
                 new GUIContent(compact ? "Проекты" : "Дерево технологий", "Чертежи, внедрение и прикладные проекты."), splitButton))
                 pendingAction = () => OpenCity(game, 0);
-            if (GUI.Button(new Rect(gridX, y, societyX - gridX - 4f, 32f), game.NetworkLayer < 0 ? "Сети" : "Сети •", splitButton))
+            if (GUI.Button(new Rect(gridX, y, planetX - gridX - 4f, 32f), game.NetworkLayer < 0 ? "Сети" : "Сети •", splitButton))
                 pendingAction = () => OpenCity(game, 1);
+            bool vote = state.frontier.proposal > 0;
+            if (GUI.Button(new Rect(planetX, y, societyX - planetX - 4f, 32f),
+                new GUIContent(vote ? "Решение!" : "Аргирея", "Биосфера · Снабжение · Стратегия"), splitButton))
+                pendingAction = () => OpenCity(game, vote ? 5 : 3);
             if (GUI.Button(new Rect(societyX, y, menuX - societyX - 4f, 32f), compact ? "Общество" : $"Совет {state.society.approval}%", splitButton))
                 pendingAction = () => OpenCity(game, 2);
             if (GUI.Button(new Rect(menuX, y, area.xMax - menuX - 7f, 32f), new GUIContent("Меню", "Выйти в главное меню. Для сохранения нажмите Esc."), splitButton))
@@ -424,6 +431,8 @@ namespace ColonyPrototype
                     text += (text.Length == 0 ? "" : "\n") + $"Совет · отказались работать {state.society.refusing} чел.";
                 if (state.city.repairsDue > 0)
                     text += (text.Length == 0 ? "" : "\n") + $"Отключено из-за износа · {state.city.repairsDue}";
+                if (state.frontier.proposal > 0)
+                    text += (text.Length == 0 ? "" : "\n") + $"Совет · {ColonyPaths.Names[state.frontier.proposal]} · осталось {state.frontier.expires - state.tick} такт.";
                 if (state.cityShortage > 0)
                     text += (text.Length == 0 ? "" : "\n") + $"Без еды за сутки · {state.cityShortage} чел.";
                 if (state.soil.clouds.Count > 0)
@@ -477,7 +486,7 @@ namespace ColonyPrototype
             GUILayout.Label(complete ? "За последние полные сутки" : "С начала первых суток", quiet);
             Row("Ресурс", "Запас", "Приход / расход", true);
             Row("Жители", state.population.ToString(), $"{totals.residentsIn} / {totals.residentsOut}");
-            Row("Свободная глина", state.clay.ToString(), $"{totals.clayIn} / {totals.clayOut}");
+            Row("Глина на корабле", state.clay.ToString(), $"{totals.clayIn} / {totals.clayOut}");
             int processing = 0;
             foreach (ColonyBuilding kiln in state.buildings) processing += kiln.clayBatch;
             if (processing > 0) GUILayout.Label($"Глина в обжиге · {processing}", quiet);
@@ -508,7 +517,7 @@ namespace ColonyPrototype
             Row("Данные разведки", state.blueprints.ToString(), $"{totals.blueprintsIn} / {totals.blueprintsOut}");
             Row(ColonySimulation.WasteName, $"{state.wasteFifths / 5f:0.##}",
                 $"{totals.wasteInFifths / 5f:0.##} / {totals.wasteOutFifths / 5f:0.##}");
-            Row(ColonySimulation.FoodBrickName, (state.TotalFood - state.enrichedFood).ToString(),
+            Row(ColonySimulation.FoodBrickName, state.food.ToString(),
                 $"{totals.basicIn} / {totals.basicOut}");
             if (state.HasResearch(ResearchKind.EnrichedFood))
                 Row(ColonySimulation.EnrichedName, state.enrichedFood.ToString(),
@@ -772,6 +781,16 @@ namespace ColonyPrototype
             Rect area = FooterRect;
             Fill(area, Panel);
             if (game.Linking) { LinkFooter(game, state, area); return; }
+            if (game.NetworkLayer < 0 && !game.IsPlacing && !game.IsTerraforming && !game.OrdersMode && area.width >= 810f)
+            {
+                PlanetEvent weather = FrontierState.Weather(state.tick);
+                area.width -= 192;
+                Rect forecast = new Rect(area.xMax, area.y + 5, 186, 48);
+                string season = FrontierState.Seasons[FrontierState.Season(state.tick)];
+                if (GUI.Button(forecast, season + "\n" + FrontierState.Events[(int)weather], splitButton))
+                    pendingAction = () => OpenCity(game, 3);
+                Fill(new Rect(forecast.x, forecast.y, 4, forecast.height), weather == PlanetEvent.Calm ? Green : Amber);
+            }
             if (game.NetworkLayer >= 0)
             {
                 int k = game.NetworkLayer;
@@ -885,7 +904,7 @@ namespace ColonyPrototype
                 bool busy = building.kind == BuildingKind.ClayPit && building.assignedWorkers > 0;
                 if (busy) GUILayout.Label("Снос доступен после завершения всех смен в карьере.", alert);
                 if (building.clayBatch > 0)
-                    GUILayout.Label($"На склад вернётся глина · {building.clayBatch}. Прогресс обжига потеряется.", alert);
+                    GUILayout.Label($"Останется забрать глину · {building.clayBatch}. Прогресс обжига потеряется.", alert);
                 GUI.enabled = enabled && !busy && !game.State.ended && building.CanAffordDemolition(game.State);
                 if (DemolitionButton(building.IsBlueprint ? "Отменить стройку" : $"Подтвердить снос · {price} {building.DemolitionUnit}"))
                     pendingAction = () => game.ConfirmDemolition(building.id, price);
@@ -924,6 +943,7 @@ namespace ColonyPrototype
             {
                 int residents = game.State.landingResidents;
                 GUILayout.Label("Корабль и склад", heading);
+                if (GUILayout.Button("Снабжение и запасы", button)) pendingAction = () => OpenCity(game, 4);
                 GUILayout.Label("Место высадки, начальное жильё и приём поставок.", body);
                 SiteServices(game, game.State.city.ship);
                 GUILayout.Label($"Заселено · {residents} из {ColonySimulation.InitialResidents}", body);
@@ -949,7 +969,11 @@ namespace ColonyPrototype
         {
             BuildingPlan plan = ColonyDevelopment.GetBuilding(building.kind);
             GUILayout.Label(plan.Name, heading);
-            if (building.IsComplete && building.kind != BuildingKind.Road) SiteServices(game, building);
+            if (building.IsComplete && building.kind != BuildingKind.Road)
+            {
+                SiteServices(game, building);
+                DrawFrontierBuilding(game, game.State, building);
+            }
             if (building.kind == BuildingKind.Hospital && building.IsComplete)
                 DrawClinic(game, building);
             if (building.kind == BuildingKind.Stronghold && building.IsComplete)
@@ -997,7 +1021,8 @@ namespace ColonyPrototype
                 DrawOffice(game, building);
                 return;
             }
-            if (CityGrid.Plant(building.kind) || building.kind == BuildingKind.Junction) return;
+            if (CityGrid.Plant(building.kind) || building.kind == BuildingKind.Junction ||
+                building.kind == BuildingKind.Preserve || building.kind == BuildingKind.Warehouse || CargoStock.Factory(building.kind)) return;
             if (ColonyDevelopment.IsIndustry(building.kind))
             {
                 if (building.kind == BuildingKind.Quarry)
@@ -1028,7 +1053,7 @@ namespace ColonyPrototype
                     break;
                 case BuildingKind.Farm:
                     purpose = "Снабжает колонию пищей. Нужен хотя бы один работник на месте.";
-                    input = $"{ColonySimulation.WasteName} · 1 за такт";
+                    input = $"Органика · 5 долей по 0,2 за такт. На месте {building.bins[(int)ColonyCargo.Organics]}/40 долей.";
                     output = $"{ColonySimulation.FoodBrickName} · {ColonySimulation.FarmYield} за такт";
                     staffed = true;
                     break;
@@ -1114,7 +1139,7 @@ namespace ColonyPrototype
                     if (person.pitId == site.id) DrawMiner(person);
                 return;
             }
-            GUILayout.Label($"На месте · {site.industryWorkersPresent}/{ColonySimulation.FactoryCrew}    Свободная глина · {game.State.clay}", body);
+            GUILayout.Label($"На месте · {site.industryWorkersPresent}/{ColonySimulation.FactoryCrew}    Доставлено глины · {site.bins[(int)ColonyCargo.Clay]}", body);
             if (site.assignedWorkers == 0)
                 GUILayout.Label("Для запуска нужны 4 свободных жителя. Назначаются автоматически.", alert);
             else if (site.industryWorkersPresent < ColonySimulation.FactoryCrew)

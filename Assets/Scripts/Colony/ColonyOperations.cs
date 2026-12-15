@@ -103,6 +103,7 @@ namespace ColonyPrototype
                     logistics.WorkersAt(b, ColonyJob.Doctor) > 0))
                     return Reject("Нужен госпиталь с врачом на месте.", out error);
                 if (State.materials < amount) return Reject("Не хватает стройматериалов для медкомплектов.", out error);
+                if (amount > CargoStock.Room(State, ColonyCargo.Medicine)) return Reject("Не хватает места для комплектов на корабле.", out error);
                 State.materials -= amount;
                 State.today.materialsOut += amount;
                 State.medicine += amount;

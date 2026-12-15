@@ -384,7 +384,7 @@ namespace ColonyPrototype
         {
             ColonyBuilding post = Site(f.post);
             if (post != null) post.foodStock += f.meals;
-            else state.food += f.meals;
+            else logistics.ReceiveShipment(ColonyCargo.Food, f.meals);
             f.meals = 0;
             if (f.cargo == 1)
             {
@@ -394,8 +394,8 @@ namespace ColonyPrototype
             }
             else if (f.cargo == 2)
             {
-                state.food += 5;
-                state.materials += 4;
+                logistics.ReceiveShipment(ColonyCargo.Food, 5);
+                logistics.ReceiveShipment(ColonyCargo.Materials, 4);
                 state.today.basicIn += 5;
                 state.today.materialsIn += 4;
                 World.report = "Экспедиция доставила 5 брикетов и 4 стройматериала.";
@@ -558,8 +558,8 @@ namespace ColonyPrototype
             }
             if (f.recovery <= 0)
             {
-                if (state.medicine < 1) return false;
-                state.medicine--;
+                if (clinic.bins[(int)ColonyCargo.Medicine] < 1) return false;
+                clinic.bins[(int)ColonyCargo.Medicine]--;
             }
             f.recovery += dt;
             if (f.recovery < (p.wound == 3 ? 45 : 28)) return false;

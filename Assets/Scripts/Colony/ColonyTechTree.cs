@@ -9,7 +9,7 @@ namespace ColonyPrototype
         private bool centerTech = true;
         private float treeScale = 1f;
         private Vector2 infoScroll, networkScroll, networkList, politicsScroll, factionScroll;
-        private static readonly string[] CityTabs = { "Технологии", "Городские сети", "Общество" };
+        private static readonly string[] CityTabs = { "Технологии", "Сети", "Общество", "Биосфера", "Снабжение", "Стратегия" };
 
         private void OpenCity(ColonyRuntime game, int tab, ResearchKind? focus = null)
         {
@@ -38,7 +38,7 @@ namespace ColonyPrototype
             var area = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
             Frame(area);
             GUI.BeginGroup(area);
-            float step = Mathf.Min(180, (w - 120) / 3);
+            float step = Mathf.Min(136, (w - 120) / CityTabs.Length);
             for (int i = 0; i < CityTabs.Length; i++)
             {
                 int tab = i;
@@ -47,13 +47,17 @@ namespace ColonyPrototype
                 if (cityPage == i) Fill(new Rect(item.x, item.yMax, item.width, 3), Green);
             }
             if (GUI.Button(new Rect(w - 99, 11, 87, 33), "Закрыть", splitButton)) pendingAction = CloseResearch;
-            if (w > 870) GUI.Label(new Rect(w - 309, 11, 203, 33), state.paused ? "Пауза  ·  Пробел" : "Игра идёт  ·  Пробел", centered);
+            if (w > 1150) GUI.Label(new Rect(w - 309, 11, 203, 33), state.paused ? "Пауза  ·  Пробел" : "Игра идёт  ·  Пробел", centered);
             Rect content = new Rect(12, 57, w - 24, h - 96);
             if (cityPage == 0) DrawTree(game, state, content);
             else if (cityPage == 1) DrawNetworks(game, state, content);
-            else DrawSociety(game, state, content);
+            else if (cityPage == 2) DrawSociety(game, state, content);
+            else DrawFrontier(game, state, content);
             string hint = cityPage == 0 ? "Выберите проект. Зелёный · готово     Голубой · можно начать     Жёлтый · выполняется     Серый · недоступно"
                 : cityPage == 1 ? "Соединение у входов. Пересечение линий не образует узел. Перегруженный участок можно обойти второй веткой."
+                : cityPage == 3 ? "В питомнике сначала выберите пару. После двух суток кормления можно получать пользу от стада."
+                : cityPage == 4 ? "Для заказов доступны запасы корабля. Груз на предприятиях, в пути и в резерве учитывается отдельно."
+                : cityPage == 5 ? "На ответ есть двое суток. После выбора курса выполняйте условия три дня подряд. Игра продолжится."
                 : "Совет оценивает условия раз в сутки. Нажмите на жителя на карте, чтобы посмотреть его взгляды.";
             GUI.Label(new Rect(14, h - 35, w - 28, 31), string.IsNullOrEmpty(game.Status) ? hint : game.Status,
                 string.IsNullOrEmpty(game.Status) ? quiet : alert);
@@ -83,6 +87,13 @@ namespace ColonyPrototype
             ResearchKind.Recovery => new Vector2Int(4, 5),
             ResearchKind.Freight => new Vector2Int(4, 2),
             ResearchKind.Transit => new Vector2Int(5, 2),
+            ResearchKind.Storage => new Vector2Int(1, 4),
+            ResearchKind.FieldBiology => new Vector2Int(0, 8),
+            ResearchKind.Husbandry => new Vector2Int(1, 8),
+            ResearchKind.Precision => new Vector2Int(5, 6),
+            ResearchKind.Circuits => new Vector2Int(6, 6),
+            ResearchKind.LocalMachinery => new Vector2Int(7, 6),
+            ResearchKind.MotorWorks => new Vector2Int(8, 6),
             _ => Vector2Int.zero
         };
 
@@ -106,19 +117,19 @@ namespace ColonyPrototype
             Rect detail = new Rect(list.xMax + 8, area.y, panel, area.height);
             float x = area.x;
             if (GUI.Button(new Rect(x, area.y, 30, 30), "−", splitButton))
-                pendingAction = () => { treeScale = Mathf.Max(0.72f, treeScale - 0.1f); centerTech = true; };
+                pendingAction = () => { treeScale = Mathf.Max(0.56f, treeScale - 0.1f); centerTech = true; };
             if (GUI.Button(new Rect(x + 33, area.y, 30, 30), "+", splitButton))
                 pendingAction = () => { treeScale = Mathf.Min(1.3f, treeScale + 0.1f); centerTech = true; };
             if (GUI.Button(new Rect(x + 66, area.y, 82, 30), "Обзор", splitButton))
-                pendingAction = () => { treeScale = Mathf.Clamp(Mathf.Min((list.width - 34) / 1098f,
-                    (list.height - 34) / 664f), 0.72f, 1f); researchScroll = Vector2.zero; centerTech = false; };
+                pendingAction = () => { treeScale = Mathf.Clamp(Mathf.Min((list.width - 34) / 1647f,
+                    (list.height - 34) / 747f), 0.56f, 1f); researchScroll = Vector2.zero; centerTech = false; };
             if (state.activeResearch >= 0 && GUI.Button(new Rect(x + 152, area.y, 112, 30), "К текущему", splitButton))
                 pendingAction = () => FocusTech((ResearchKind)game.State.activeResearch);
             if (list.width > 450)
                 GUI.Label(new Rect(x + 271, area.y, list.width - 271, 30),
                     $"Масштаб {Mathf.RoundToInt(treeScale * 100)}%   ·   {ColonyDevelopment.IndustryStage(state)}", quiet);
             Fill(list, new Color(0.053f, 0.079f, 0.088f));
-            Rect canvas = new Rect(0, 0, 1098 * treeScale + 14, 664 * treeScale + 14);
+            Rect canvas = new Rect(0, 0, 1647 * treeScale + 14, 747 * treeScale + 14);
             if (centerTech)
             {
                 Vector2 center = TechRect(selectedTech).center;

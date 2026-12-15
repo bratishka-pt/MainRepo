@@ -44,7 +44,10 @@ namespace ColonyPrototype
             for (int i = 0; i < animals.Count; i++)
             {
                 Vector3 point = animals[i].transform.position;
-                renderers[i].forceRenderingOff = !terrain.IsVisible(point.x, point.z);
+                int district = FrontierState.Region(grid.WorldToCell(point).x);
+                int local = current.frontier.wild[district * 4];
+                renderers[i].forceRenderingOff = local == 0 || i >= current.frontier.WildCount(0) ||
+                    !terrain.IsVisible(point.x, point.z);
             }
         }
 
