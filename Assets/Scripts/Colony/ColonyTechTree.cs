@@ -9,7 +9,7 @@ namespace ColonyPrototype
         private bool centerTech = true;
         private float treeScale = 1f;
         private Vector2 infoScroll, networkScroll, networkList, politicsScroll, factionScroll;
-        private static readonly string[] CityTabs = { "Технологии", "Сети", "Общество", "Биосфера", "Снабжение", "Стратегия" };
+        private static readonly string[] CityTabs = { "Исследования", "Сети", "Общество", "Биосфера", "Снабжение", "Стратегия" };
 
         private void OpenCity(ColonyRuntime game, int tab, ResearchKind? focus = null)
         {
@@ -18,6 +18,11 @@ namespace ColonyPrototype
             {
                 removeCandidate = 0;
                 lawDraft = -1;
+                if (tab == 2)
+                {
+                    ShowGroup(selectedGroup);
+                    factionScroll = Vector2.zero;
+                }
             }
             researchOpen = true;
             cityPage = tab;
@@ -30,6 +35,28 @@ namespace ColonyPrototype
             }
         }
 
+        private static readonly string[] CityHints = {
+            "Чертежи и дерево исследований", "Линии, транспорт и ремонт", "Лояльность групп, законы и условия жизни",
+            "Прогноз погоды и питомники", "Склады, грузы и производство", "Бюджеты и совместные решения"
+        };
+
+        private void CityNavigation(ColonyRuntime game, ColonyState state, Rect row, bool inWindow)
+        {
+            float step = row.width / CityTabs.Length;
+            for (int i = 0; i < CityTabs.Length; i++)
+            {
+                int tab = i;
+                Rect item = new Rect(row.x + step * i, row.y, step - 3, row.height);
+                bool pending = i == 5 && state.frontier.proposal > 0;
+                if (GUI.Button(item, new GUIContent(CityTabs[i], pending ? "Ожидает решения второго игрока" : CityHints[i]), splitButton))
+                    pendingAction = () => OpenCity(game, tab);
+                if (inWindow && cityPage == i)
+                    Fill(new Rect(item.x, item.yMax, item.width, 3), Green);
+                if (pending || i == 1 && game.NetworkLayer >= 0)
+                    Fill(new Rect(item.xMax - 7, item.y + 2, 5, 5), pending ? Amber : CivilBlue);
+            }
+        }
+
         private void DrawResearch(ColonyRuntime game, ColonyState state)
         {
             Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.01f, 0.02f, 0.03f, 0.80f));
@@ -38,16 +65,9 @@ namespace ColonyPrototype
             var area = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
             Frame(area);
             GUI.BeginGroup(area);
-            float step = Mathf.Min(136, (w - 120) / CityTabs.Length);
-            for (int i = 0; i < CityTabs.Length; i++)
-            {
-                int tab = i;
-                Rect item = new Rect(12 + step * i, 11, step - 4, 33);
-                if (GUI.Button(item, CityTabs[i], splitButton)) pendingAction = () => OpenCity(game, tab);
-                if (cityPage == i) Fill(new Rect(item.x, item.yMax, item.width, 3), Green);
-            }
+            CityNavigation(game, state, new Rect(12, 11, Mathf.Min(840, w - 120), 33), true);
             if (GUI.Button(new Rect(w - 99, 11, 87, 33), "Закрыть", splitButton)) pendingAction = CloseResearch;
-            if (w > 1150) GUI.Label(new Rect(w - 309, 11, 203, 33), state.paused ? "Пауза  ·  Пробел" : "Игра идёт  ·  Пробел", centered);
+            if (w > 1170) GUI.Label(new Rect(w - 309, 11, 203, 33), state.paused ? "Пауза  ·  Пробел" : "Игра идёт  ·  Пробел", centered);
             Rect content = new Rect(12, 57, w - 24, h - 96);
             if (cityPage == 0) DrawTree(game, state, content);
             else if (cityPage == 1) DrawNetworks(game, state, content);
@@ -58,7 +78,7 @@ namespace ColonyPrototype
                 : cityPage == 3 ? "В питомнике сначала выберите пару. После двух суток кормления можно получать пользу от стада."
                 : cityPage == 4 ? "Для заказов доступны запасы корабля. Груз на предприятиях, в пути и в резерве учитывается отдельно."
                 : cityPage == 5 ? "На ответ есть двое суток. После выбора курса выполняйте условия три дня подряд. Игра продолжится."
-                : "Совет оценивает условия раз в сутки. Нажмите на жителя на карте, чтобы посмотреть его взгляды.";
+                : "Группа показывает лояльность её участников. При принятии закона вы увидите прогноз для всех групп.";
             GUI.Label(new Rect(14, h - 35, w - 28, 31), string.IsNullOrEmpty(game.Status) ? hint : game.Status,
                 string.IsNullOrEmpty(game.Status) ? quiet : alert);
             GUI.EndGroup();

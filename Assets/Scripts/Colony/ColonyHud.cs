@@ -122,8 +122,12 @@ namespace ColonyPrototype
             slotSummaries = ColonySaveSystem.GetSlotSummaries(game.SaveSlotCount, genVer);
         }
 
-        private static Rect HeaderRect => new Rect(Margin, Margin, Screen.width - Margin * 2f, 46f);
-        private static Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - 66f), Screen.width - Margin * 2f, 58f);
+        private static bool NarrowHeader => Screen.width < 1080;
+        private static Rect HeaderRect => new Rect(Margin, Margin, Screen.width - Margin * 2f, NarrowHeader ? 84f : 46f);
+        private bool fieldMode;
+        private float FooterHeight => fieldMode ? 122f : 58f;
+        private Rect FooterRect => new Rect(Margin, Mathf.Max(Margin, Screen.height - FooterHeight - Margin),
+            Screen.width - Margin * 2f, FooterHeight);
         private bool LeftExpanded => resourcesOpen || civilBuildOpen;
         private bool RightExpanded => defenseOpen || militaryBuildOpen;
         private static float SectorWidth(bool expanded) => Mathf.Min(expanded ? 330f : 282f, Screen.width * 0.39f);
@@ -165,7 +169,8 @@ namespace ColonyPrototype
                 CreateStyles();
 
             ColonyState state = game.State;
-            showingGame = game.IsInGame && state != null;
+            showingGame = game.IsInGame && state != null && (!game.InternetWaiting || game.IsEscapeMenuOpen);
+            fieldMode = showingGame && game.OrdersMode;
             escapeMenuOpen = showingGame && game.IsEscapeMenuOpen;
             ColonyPerson person = game.SelectedPerson;
             expandedDetail = game.InspectedBuilding?.kind is BuildingKind.DesignOffice or BuildingKind.ClayPit or BuildingKind.BrickFactory;
@@ -282,13 +287,17 @@ namespace ColonyPrototype
                 return;
             }
 
-            float width = Mathf.Min(456f, Screen.width - 2f * Margin);
-            var menu = new Rect((Screen.width - width) * 0.5f, Mathf.Max(Margin, (Screen.height - 446f) * 0.5f), width, Mathf.Min(446f, Screen.height - 2f * Margin));
+            float width = Mathf.Min(530f, Screen.width - 2f * Margin);
+            float height = Mathf.Min(game.InternetWaiting ? 405f : creating && internetTab ? 590f : 495f,
+                Screen.height - 2f * Margin);
+            var menu = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             Frame(menu);
             GUILayout.BeginArea(Inset(menu, 12f));
+            sessionScroll = GUILayout.BeginScrollView(sessionScroll);
             GUILayout.Label("Колония", number);
             GUILayout.Space(10f);
-            if (game.IsInGame)
+            if (game.InternetWaiting) DrawOnlineLobby(game);
+            else if (game.IsInGame)
             {
                 GUILayout.Label("Ожидаем состояние колонии…", body);
                 if (GUILayout.Button("В меню", button))
@@ -309,49 +318,19 @@ namespace ColonyPrototype
                         menuLoadOpen = true;
                     };
                 GUILayout.Space(8f);
-                GUILayout.Label("Локальная сеть", heading);
-                if (!creating)
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label("IPv4 хоста", body, GUILayout.Width(90f));
-                    address = GUILayout.TextField(address, 64);
-                    GUILayout.EndHorizontal();
-                }
                 GUILayout.BeginHorizontal();
-                GUILayout.Label("Порт", body, GUILayout.Width(90f));
-                portText = GUILayout.TextField(portText, 5);
+                if (GUILayout.Button((internetTab ? "• " : "") + "Интернет", button))
+                    pendingAction = () => SwitchNetwork(true);
+                if (GUILayout.Button((internetTab ? "" : "• ") + "Локальная сеть", button))
+                    pendingAction = () => SwitchNetwork(false);
                 GUILayout.EndHorizontal();
-
-                bool validPort = int.TryParse(portText, out int port) && port > 0 && port <= 65535;
-                bool wasEnabled = GUI.enabled;
-                if (creating)
-                {
-                    GUILayout.Label("Выберите свою роль для создания сессии", quiet);
-                    GUI.enabled = wasEnabled && validPort;
-                    if (GUILayout.Button("Министр управления людскими ресурсами", button))
-                        pendingAction = () => { creating = false; game.StartHost(port, ColonyRole.Civilian); };
-                    if (GUILayout.Button("Министр обороны", button))
-                        pendingAction = () => { creating = false; game.StartHost(port, ColonyRole.Military); };
-                    GUI.enabled = wasEnabled;
-                    if (GUILayout.Button("Назад", button))
-                        pendingAction = () => creating = false;
-                }
-                else
-                {
-                    if (GUILayout.Button("Создать сессию", button))
-                        pendingAction = () => creating = true;
-                    GUI.enabled = wasEnabled && validPort && !string.IsNullOrWhiteSpace(address);
-                    if (GUILayout.Button("Подключиться", button))
-                        pendingAction = () => game.Join(address.Trim(), port);
-                    GUI.enabled = wasEnabled;
-                    GUILayout.Label("При подключении вы получите свободную роль.", quiet);
-                }
-                if (!validPort)
-                    GUILayout.Label("Диапазон портов — 1–65535.", alert);
+                if (internetTab) DrawOnlineMenu(game);
+                else DrawLanMenu(game);
             }
 
             if (!string.IsNullOrWhiteSpace(game.Status))
-                GUILayout.Label(game.Status, alert);
+                GUILayout.Label(game.Status, game.InternetWaiting && !game.InternetFinished ? body : alert);
+            GUILayout.EndScrollView();
             GUILayout.EndArea();
         }
 
@@ -359,48 +338,38 @@ namespace ColonyPrototype
         {
             Rect area = HeaderRect;
             Fill(area, Panel);
-            bool compact = area.width < 1090f;
+            bool narrow = NarrowHeader;
             float y = area.y + 7f;
+            float menuX = area.xMax - 68;
+            float tabWidth = Mathf.Min(810f, area.width - 428f);
+            float pauseX = narrow ? menuX - 107 : menuX - 112 - tabWidth;
+            float clockWidth = Mathf.Min(174, pauseX - area.x - 12);
+            float clockX = pauseX - clockWidth - 5;
             string role = game.Role == ColonyRole.Solo ? "Соло" :
-                game.Role == ColonyRole.Civilian ? "Людские ресурсы" : "Министр обороны";
+                game.Role == ColonyRole.Civilian ? "Администрация" : "Министр обороны";
+            if (clockX > area.x + 82f)
+                GUI.Label(new Rect(area.x + 6, y, clockX - area.x - 9, 32), role, actionText);
             int ticks = ColonySimulation.TicksPerDay;
-            string time = $"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}";
-            float menuX = area.xMax - (compact ? 58f : 67f);
-            float societyX = menuX - (compact ? 82f : 108f);
-            float planetX = societyX - (compact ? 74f : 112f);
-            float gridX = planetX - (compact ? 56f : 82f);
-            float techX = gridX - (compact ? 96f : 148f);
-            float pauseX = techX - (compact ? 83f : 106f);
-            float clockWidth = compact ? 144f : 184f;
-            float clockX = Mathf.Min(area.center.x - clockWidth / 2f, pauseX - clockWidth - 8f);
-            if (clockX > area.x + 58f)
-                GUI.Label(new Rect(area.x + 10f, y, clockX - area.x - 12f, 32f), role, compact ? actionText : heading);
-            Rect clock = new Rect(clockX, y, clockWidth, 32f);
+            Rect clock = new Rect(clockX, y, clockWidth, 32);
             Fill(clock, Surface);
-            GUI.Label(clock, new GUIContent(time, $"В сутках {ticks} такта. Пробел ставит игру на паузу и возобновляет её."),
-                compact ? actionText : clockText);
-
+            if (game.OnlineInvite != null)
+                Fill(new Rect(clock.x, clock.yMax - 3, clock.width, 3), game.IsConnected ? Green : Amber);
+            GUI.Label(clock, new GUIContent($"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}",
+                (game.OnlineInvite != null ? (game.InternetHost ? "Интернет · хост · 2/2\n" : "Интернет · второй игрок · 2/2\n") : "") +
+                "Пробел ставит игру на паузу и возобновляет её."), actionText);
             bool wasEnabled = GUI.enabled;
             float resumeLock = game.ResumeLockedSeconds;
             GUI.enabled = wasEnabled && CanSend(game, state) && resumeLock <= 0f;
             string pauseLabel = resumeLock > 0f ? $"Пауза · {Mathf.CeilToInt(resumeLock)} с" :
                 state.paused ? "Продолжить" : "Пауза";
-            if (GUI.Button(new Rect(pauseX, y, techX - pauseX - 4f, 32f),
-                new GUIContent(pauseLabel, state.paused ? "Продолжить игру · Пробел" : "Приостановить игру · Пробел"), splitButton))
+            if (GUI.Button(new Rect(pauseX, y, 103f, 32f), new GUIContent(pauseLabel, "Пробел · пауза"), splitButton))
                 Send(game, CommandKind.TogglePause);
             GUI.enabled = wasEnabled;
-            if (GUI.Button(new Rect(techX, y, gridX - techX - 4f, 32f),
-                new GUIContent(compact ? "Проекты" : "Дерево технологий", "Чертежи, внедрение и прикладные проекты."), splitButton))
-                pendingAction = () => OpenCity(game, 0);
-            if (GUI.Button(new Rect(gridX, y, planetX - gridX - 4f, 32f), game.NetworkLayer < 0 ? "Сети" : "Сети •", splitButton))
-                pendingAction = () => OpenCity(game, 1);
-            bool vote = state.frontier.proposal > 0;
-            if (GUI.Button(new Rect(planetX, y, societyX - planetX - 4f, 32f),
-                new GUIContent(vote ? "Решение!" : "Аргирея", "Биосфера · Снабжение · Стратегия"), splitButton))
-                pendingAction = () => OpenCity(game, vote ? 5 : 3);
-            if (GUI.Button(new Rect(societyX, y, menuX - societyX - 4f, 32f), compact ? "Общество" : $"Совет {state.society.approval}%", splitButton))
-                pendingAction = () => OpenCity(game, 2);
-            if (GUI.Button(new Rect(menuX, y, area.xMax - menuX - 7f, 32f), new GUIContent("Меню", "Выйти в главное меню. Для сохранения нажмите Esc."), splitButton))
+            Rect tabs = narrow ? new Rect(area.x + 5, y + 37, area.width - 8, 32) :
+                new Rect(menuX - tabWidth, y, tabWidth, 32);
+            CityNavigation(game, state, tabs, false);
+            if (GUI.Button(new Rect(menuX, y, area.xMax - menuX - 7f, 32f),
+                new GUIContent("Меню", "Выйти в главное меню. Для сохранения нажмите Esc."), splitButton))
                 pendingAction = game.Leave;
         }
 
@@ -426,13 +395,13 @@ namespace ColonyPrototype
                     if (f.Casualty && !f.admitted && !f.carried) urgent++;
                 if (urgent > 0) text += (text.Length == 0 ? "" : "\n") + $"Ждут эвакуации · {urgent}. Нужен госпиталь с врачом.";
                 if (state.border.request > 0)
-                    text += (text.Length == 0 ? "" : "\n") + "Запрос гарнизона · откройте ресурсы";
+                    text += (text.Length == 0 ? "" : "\n") + "Запрос гарнизона · откройте «Ресурсы и снабжение»";
                 if (state.society.refusing > 0 || state.society.crisisUntil > state.tick)
-                    text += (text.Length == 0 ? "" : "\n") + $"Совет · отказались работать {state.society.refusing} чел.";
+                    text += (text.Length == 0 ? "" : "\n") + $"Общество · отказались работать {state.society.refusing} чел.";
                 if (state.city.repairsDue > 0)
                     text += (text.Length == 0 ? "" : "\n") + $"Отключено из-за износа · {state.city.repairsDue}";
                 if (state.frontier.proposal > 0)
-                    text += (text.Length == 0 ? "" : "\n") + $"Совет · {ColonyPaths.Names[state.frontier.proposal]} · осталось {state.frontier.expires - state.tick} такт.";
+                    text += (text.Length == 0 ? "" : "\n") + $"Стратегия · {ColonyPaths.Names[state.frontier.proposal]} · осталось {state.frontier.expires - state.tick} такт.";
                 if (state.cityShortage > 0)
                     text += (text.Length == 0 ? "" : "\n") + $"Без еды за сутки · {state.cityShortage} чел.";
                 if (state.soil.clouds.Count > 0)
@@ -722,6 +691,7 @@ namespace ColonyPrototype
 
         private void DrawSituation(ColonyRuntime game, ColonyState state)
         {
+            if (game.OrdersMode) { DrawSquadPanel(game, state); return; }
             DrawOperations(game, state);
             DrawDefenseDetails(game, state);
             DrawEnvironment(state);
@@ -780,8 +750,9 @@ namespace ColonyPrototype
         {
             Rect area = FooterRect;
             Fill(area, Panel);
+            if (game.OrdersMode) { DrawSquadStrip(game, state, area); return; }
             if (game.Linking) { LinkFooter(game, state, area); return; }
-            if (game.NetworkLayer < 0 && !game.IsPlacing && !game.IsTerraforming && !game.OrdersMode && area.width >= 810f)
+            if (game.NetworkLayer < 0 && !game.IsPlacing && !game.IsTerraforming && area.width >= 810f)
             {
                 PlanetEvent weather = FrontierState.Weather(state.tick);
                 area.width -= 192;
@@ -856,13 +827,9 @@ namespace ColonyPrototype
             }
 
 
-            if (game.OrdersMode && string.IsNullOrWhiteSpace(game.Status))
-                hint = $"{OrderLabel(game.OrderTool)} · выбрано {game.Selection.Count} · ЛКМ или рамка для выбора · ПКМ для приказа · B для выхода";
             GUI.Label(new Rect(area.x + 8f, area.y + 3f, area.width - 16f, 34f), hint, style);
             Rect help = new Rect(area.x + 8f, area.y + 36f, area.width - 16f, 20f);
-            if (game.OrdersMode)
-                GUI.Label(help, "Shift · очередь   Ctrl + 1–9 · состав отделения   1–9 · выбор   Пробел · пауза   Esc · выход", quiet);
-            else if ((game.IsPlacing || game.IsTerraforming) && !string.IsNullOrEmpty(game.SoilHint))
+            if ((game.IsPlacing || game.IsTerraforming) && !string.IsNullOrEmpty(game.SoilHint))
                 GUI.Label(help, game.SoilHint, game.SoilHazard ? alert : positive);
             else
                 GUI.Label(help, "WASD  движение   ·   Shift / Ctrl  высота   ·   Пробел  пауза   ·   ПКМ  отмена / вращение   ·   Esc  отмена / сохранение", quiet);
@@ -917,7 +884,9 @@ namespace ColonyPrototype
                 GUILayout.Label($"{person.firstName} {person.lastName}", heading);
                 GUILayout.Label($"Возраст (лет) · {person.age}", body);
                 GUILayout.Label($"{(person.bornHere ? "Аргирея" : "Земля")} · {SocietyState.Groups[Mathf.Clamp(person.civicGroup - 1, 0, 4)]}", body);
-                GUILayout.Label($"Поддержка совета {person.approval}% · дом · {CityGrid.Name(game.State, person.home)}", quiet);
+                GUILayout.Label($"Лояльность совету {person.approval}% · дом · {CityGrid.Name(game.State, person.home)}", quiet);
+                if (GUILayout.Button("Общество · открыть группу", splitButton))
+                    pendingAction = () => { OpenCity(game, 2); ShowGroup(person.civicGroup - 1); };
                 if (person.Striking) GUILayout.Label("Отказывается работать до решения совета.", danger);
                 if (person.riding > 0) GUILayout.Label($"В машине маршрута №{person.riding}", positive);
                 if (person.Serving) DrawServiceRecord(game, person);
@@ -943,7 +912,7 @@ namespace ColonyPrototype
             {
                 int residents = game.State.landingResidents;
                 GUILayout.Label("Корабль и склад", heading);
-                if (GUILayout.Button("Снабжение и запасы", button)) pendingAction = () => OpenCity(game, 4);
+                if (GUILayout.Button("Снабжение", button)) pendingAction = () => OpenCity(game, 4);
                 GUILayout.Label("Место высадки, начальное жильё и приём поставок.", body);
                 SiteServices(game, game.State.city.ship);
                 GUILayout.Label($"Заселено · {residents} из {ColonySimulation.InitialResidents}", body);
@@ -1204,7 +1173,7 @@ namespace ColonyPrototype
                 GUILayout.Label(ColonyDevelopment.AllDrawingsReady(state)
                     ? "Все базовые чертежи готовы. Сотрудника можно освободить."
                     : "Сейчас нет заказа на чертёж.", quiet);
-            if (GUILayout.Button("Чертежи и технологии", button))
+            if (GUILayout.Button("Исследования", button))
                 pendingAction = () => OpenCity(game, 0);
             if (state.HasResearch(ResearchKind.ReinforcedPlatforms))
                 GUILayout.Label("Оба чертежа фундаментов готовы. При размещении нажмите F для смены основания.", positive);
@@ -1329,7 +1298,8 @@ namespace ColonyPrototype
 
         private void DrawEscapeMainPage(ColonyRuntime game, ColonyState state)
         {
-            GUILayout.Label("Пауза", number);
+            GUILayout.Label(game.OnlineInvite == null ? "Пауза" :
+                game.InternetWaiting ? "Ожидание игрока" : game.InternetHost ? "Интернет · хост · 2/2" : "Интернет · игрок · 2/2", number);
             int ticks = ColonySimulation.TicksPerDay;
             string seedInfo = game.TerrainSystem != null ? $" · зерно {game.TerrainSystem.Seed}" : "";
             GUILayout.Label($"День {state.tick / ticks + 1} · такт {state.tick % ticks + 1}/{ticks}{seedInfo}", centered);

@@ -63,14 +63,14 @@ namespace ColonyPrototype
 
     internal enum BattleResult { Fighting, Repelled, Partial, Breach }
 
-    public enum FieldAction { Move, Guard, Patrol, Escort, Return, Retreat, Survey, Collect, Disrupt }
+    public enum FieldAction { Move, Guard, Patrol, Escort, Return, Retreat, Survey, Collect, Disrupt, Attack }
 
     [Serializable]
     public sealed class FieldTask
     {
         public FieldAction action;
         public int x, z, target, fromX, fromZ;
-        public bool started, reverse;
+        public bool started, reverse, pinned;
     }
 
     public enum Incident { Raid, Blockade, Evacuation, Rescue, Convoy, Dispute, Offensive }
@@ -240,12 +240,25 @@ namespace ColonyPrototype
 
         private Vector2 Nearby(Vector2 point, int slot = 0)
         {
-            for (int ring = 1; ring <= 5; ring++)
+            // Keep the first nine slots, then lay out successive square rings.
+            if (slot >= 0 && slot < offsets.Length)
                 for (int i = 0; i < offsets.Length; i++)
                 {
-                    Vector2 candidate = point + offsets[(i + slot) % offsets.Length] * ring;
+                    Vector2 candidate = point + offsets[(i + slot) % offsets.Length];
                     if (Open(candidate)) return candidate;
                 }
+            int start = Math.Max(offsets.Length, slot);
+            for (int i = start; i < start + 48; i++)
+            {
+                int r = (int)Math.Ceiling((Math.Sqrt(i + 1) - 1) / 2);
+                int edge = r * 2;
+                int at = i - (edge - 1) * (edge - 1);
+                Vector2 offset = at < edge ? new Vector2(at - r, -r) :
+                    at < 2 * edge ? new Vector2(r, at - edge - r) :
+                    at < 3 * edge ? new Vector2(r - (at - 2 * edge), r) :
+                    new Vector2(-r, r - (at - 3 * edge));
+                if (Open(point + offset)) return point + offset;
+            }
             return point;
         }
 
@@ -265,6 +278,17 @@ namespace ColonyPrototype
 
         private static bool Reject(string reason, out string error) { error = reason; return false; }
 
+        internal static bool CanReceive(ColonyFighter f, bool append, bool returning = false)
+        {
+            if (f.Casualty || f.admitted || (f.fleeing && !returning)) return false;
+            return !append || (f.orders.Count < 12 && !f.orders.Exists(t =>
+                t.action == FieldAction.Return || t.action == FieldAction.Retreat ||
+                t.action == FieldAction.Survey || t.action == FieldAction.Collect || t.action == FieldAction.Disrupt));
+        }
+
+        internal static bool LineFits(int x, int z, int endX, int endZ, int count) =>
+            Math.Max(Math.Abs(endX - x), Math.Abs(endZ - z)) + 1 >= count;
+
         internal bool Command(ColonyCommand cmd, out string error)
         {
             error = "";
@@ -277,13 +301,22 @@ namespace ColonyPrototype
                 return Reject("Сначала выберите бойцов.", out error);
             var ids = new HashSet<int>(cmd.personIds);
             var crew = state.logistics.people.FindAll(p => p.Serving && ids.Contains(p.id));
-            if (crew.Count != ids.Count) return Reject("Состав изменился. Выберите отделение заново.", out error);
+            if (crew.Count != ids.Count) return Reject("Состав изменился. Выберите отряд заново.", out error);
+            if (cmd.kind == CommandKind.SetInitiative)
+            {
+                if (cmd.value < -1 || cmd.value > 1) return Reject("Неизвестный уровень инициативы.", out error);
+                foreach (ColonyPerson p in crew) p.initiative = cmd.value;
+                state.eventText = $"Инициатива изменена · {crew.Count} чел.";
+                return true;
+            }
             if (cmd.kind == CommandKind.SetSquad)
             {
-                if (cmd.value < 0 || cmd.value > 9) return Reject("Номер отделения от 1 до 9.", out error);
+                if (cmd.value < 0 || cmd.value > 9) return Reject("Номер отряда от 1 до 9.", out error);
                 foreach (ColonyPerson p in state.logistics.people)
                     if (ids.Contains(p.id)) p.squad = cmd.value;
-                    else if (p.squad == cmd.value) p.squad = 0;
+                    else if (!cmd.append && cmd.value != 0 && p.squad == cmd.value) p.squad = 0;
+                state.eventText = cmd.value == 0 ? $"Вне отрядов · {crew.Count} чел." :
+                    $"В отряд №{cmd.value} зачислено {crew.Count} чел.";
                 return true;
             }
             if (!Enum.IsDefined(typeof(FieldAction), cmd.value))
@@ -310,19 +343,47 @@ namespace ColonyPrototype
                      !logistics.IsCombatCellOpen(cmd.x, cmd.z)))
                 return Reject("Укажите проходимое место или вход в здание.", out error);
 
-            int issued = 0;
+            int selected = crew.Count;
+            crew.RemoveAll(p =>
+            {
+                ColonyFighter existing = Unit(p.id);
+                return existing == null ? back || !logistics.CanDepart(p) :
+                    !CanReceive(existing, cmd.append && action != FieldAction.Retreat, back);
+            });
+            if (crew.Count == 0)
+                return Reject("Некому выполнить приказ. Проверьте пайки, здоровье, усталость и очередь.", out error);
+            if (cmd.spread)
+            {
+                if ((action != FieldAction.Guard && action != FieldAction.Attack) ||
+                    Math.Abs((long)cmd.endX - cmd.x) > 48 || Math.Abs((long)cmd.endZ - cmd.z) > 48)
+                    return Reject("Линия размещения слишком длинная.", out error);
+                if (!LineFits(cmd.x, cmd.z, cmd.endX, cmd.endZ, crew.Count))
+                    return Reject($"На линии мало места для {crew.Count} бойцов. Протяните её дальше или задайте точку ПКМ.", out error);
+                // Reject the whole line before anybody leaves their building.
+                for (int i = 0; i < crew.Count; i++)
+                {
+                    int x = LineCell(cmd.x, cmd.endX, i, crew.Count);
+                    int z = LineCell(cmd.z, cmd.endZ, i, crew.Count);
+                    if (!logistics.IsCombatCellOpen(x, z))
+                        return Reject("Часть линии непроходима. Перетащите ПКМ по свободным клеткам.", out error);
+                }
+                crew.Sort((a,b) => a.id.CompareTo(b.id));
+            }
+            int issued = 0, index = -1;
             foreach (ColonyPerson p in crew)
             {
+                index++;
                 ColonyFighter f = Unit(p.id);
                 if (f == null && !back && logistics.CanDepart(p)) f = Deploy(p);
-                if (f == null || f.Casualty || (f.fleeing && !back)) continue;
-                if (cmd.append && action != FieldAction.Retreat && (f.orders.Count >= 12 ||
-                    f.orders.Exists(t => t.action == FieldAction.Return || t.action == FieldAction.Retreat ||
-                        t.action == FieldAction.Survey || t.action == FieldAction.Collect || t.action == FieldAction.Disrupt))) continue;
+                if (f == null) continue;
                 f.automatic = false;
                 if (!cmd.append || action == FieldAction.Retreat) f.orders.Clear();
-                f.slot = issued++ % offsets.Length;
-                f.orders.Add(new FieldTask { action = action, x = cmd.x, z = cmd.z, target = cmd.targetId });
+                if (f.orders.Count == 0) f.slot = issued;
+                issued++;
+                f.orders.Add(new FieldTask { action = action,
+                    x = cmd.spread ? LineCell(cmd.x, cmd.endX, index, crew.Count) : cmd.x,
+                    z = cmd.spread ? LineCell(cmd.z, cmd.endZ, index, crew.Count) : cmd.z,
+                    pinned = cmd.spread, target = cmd.targetId });
                 if (action == FieldAction.Retreat)
                 {
                     f.fleeing = true;
@@ -331,7 +392,8 @@ namespace ColonyPrototype
                 f.arrived = false;
             }
             if (issued == 0) return Reject("Некому выполнить приказ. Проверьте пайки, здоровье, усталость и очередь.", out error);
-            state.eventText = $"Приказ приняли {issued} из {crew.Count}. Остальные остаются на месте.";
+            state.eventText = $"Приказ приняли {issued} из {selected}." +
+                (issued == selected ? "" : " У остальных проверьте готовность и очередь.");
             RefreshCounts();
             return true;
         }
@@ -436,6 +498,41 @@ namespace ColonyPrototype
             Recall(f);
         }
 
+        internal static int LineCell(int a, int b, int index, int count) =>
+            count <= 1 ? a : a + (int)Math.Round((b - a) * (double)index / (count - 1));
+
+        // A manual order always retains its map anchor. Only the current destination
+        // changes, so ending an incident or reducing initiative sends the unit back.
+        private Vector2 OrderedDestination(ColonyFighter f, ColonyPerson p, FieldTask task, Vector2 point)
+        {
+            Vector2 anchor = task.pinned ? point : Nearby(point, f.slot);
+            if (f.automatic || f.orders.Count != 1 || !Battle.active || World.retreat || World.storm ||
+                (task.action != FieldAction.Guard && task.action != FieldAction.Attack)) return anchor;
+            int radius = InitiativeRadius(task.action, p.initiative);
+            if (radius == 0) return anchor;
+            float closest = radius * radius + 0.01f;
+            ColonyFighter focus = null;
+            foreach (ColonyFighter other in Battle.fighters)
+            {
+                if (!other.attacker || other.health <= 0) continue;
+                float d = Vector2.DistanceSquared(anchor, other.Position);
+                if (d >= closest) continue;
+                closest = d;
+                focus = other;
+            }
+            if (focus == null) return anchor;
+            Vector2 offset = focus.Position - anchor;
+            // Keep a little space between models and snap to the map, not to animation frames.
+            if (offset.LengthSquared() <= 2.25f) return anchor;
+            Vector2 goal = focus.Position - Vector2.Normalize(offset) * 1.5f;
+            var cell = new Vector2(Round(goal.X), Round(goal.Y));
+            return Open(cell) ? cell : anchor;
+        }
+
+        internal static int InitiativeRadius(FieldAction action, int initiative) =>
+            action == FieldAction.Attack ? (initiative < 0 ? 2 : initiative > 0 ? 10 : 6) :
+            action == FieldAction.Guard && initiative > 0 ? 2 : 0;
+
         private bool StepGuard(ColonyFighter f, ColonyPerson p, float dt)
         {
             if (state.soil.DustAt(f.x, f.z)) p.dustRecovery = SilverDust.Recovery;
@@ -473,7 +570,13 @@ namespace ColonyPrototype
 
             float speed = 3.2f * (1f - 0.003f * p.fatigue) * (p.dustRecovery > 0f ? 0.5f : 1f);
             if (p.wound > 0) speed *= 0.8f;
-            f.arrived = Walk(f, back ? point : Nearby(point, f.slot), speed, dt);
+            Vector2 destination = back ? point : OrderedDestination(f, p, task, point);
+            f.arrived = Walk(f, destination, speed, dt);
+            if (f.blocked && !back && (task.action == FieldAction.Attack || task.action == FieldAction.Guard))
+            {
+                Vector2 home = task.pinned ? point : Nearby(point, f.slot);
+                if (destination != home) f.arrived = Walk(f, home, speed, dt);
+            }
             if (!f.arrived) return false;
             if (back)
             {
@@ -674,7 +777,7 @@ namespace ColonyPrototype
                     if (!p.Serving || p.squad != 0 || p.detached || !logistics.CanDepart(p)) continue;
                     ColonyFighter f = Deploy(p);
                     if (f == null) continue;
-                    f.slot = slot++ % offsets.Length;
+                    f.slot = slot++;
                     f.automatic = true;
                     f.orders.Add(new FieldTask { action = World.moving ? FieldAction.Escort : FieldAction.Guard, x = World.x, z = World.z });
                 }

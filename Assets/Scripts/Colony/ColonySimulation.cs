@@ -19,7 +19,8 @@ namespace ColonyPrototype
         EnlistReserve, Mobilize, Discharge, SendToPit,
         FieldOrder, SetSquad, AutoDefense, RequestSupport, AnswerSupport, PackMedicine,
         LayLine, RemoveLine, MaintainLine, SwitchLine, ChangeLaw, Negotiate, SetPriority,
-        ManageHabitat, SetProduction, SetDepotPolicy, CouncilProposal, CouncilResponse, DepartmentFund
+        ManageHabitat, SetProduction, SetDepotPolicy, CouncilProposal, CouncilResponse, DepartmentFund,
+        CouncilSeat, SetInitiative
     }
 
     [Serializable]
@@ -52,6 +53,8 @@ namespace ColonyPrototype
         public int buildingId;
         public int[] personIds;
         public bool append;
+        public bool spread;
+        public int endX, endZ;
         public int targetId;
         public int pathSignature;
         public bool buried;
@@ -515,11 +518,13 @@ namespace ColonyPrototype
                 case CommandKind.SetPriority:
                     applied = ChangeNetwork(command, out error);
                     break;
+                case CommandKind.CouncilSeat:
                 case CommandKind.ChangeLaw:
                 case CommandKind.Negotiate:
                     applied = Govern(command, out error);
                     break;
                 case CommandKind.FieldOrder:
+                case CommandKind.SetInitiative:
                 case CommandKind.SetSquad:
                 case CommandKind.AutoDefense:
                     applied = combat.Command(command, out error);
@@ -666,6 +671,7 @@ namespace ColonyPrototype
                 case CommandKind.RemoveLine:
                 case CommandKind.MaintainLine:
                 case CommandKind.SwitchLine:
+                case CommandKind.CouncilSeat:
                 case CommandKind.ChangeLaw:
                 case CommandKind.Negotiate:
                 case CommandKind.SetPriority:
@@ -683,6 +689,7 @@ namespace ColonyPrototype
                 case CommandKind.Mobilize:
                 case CommandKind.Discharge:
                 case CommandKind.FieldOrder:
+                case CommandKind.SetInitiative:
                 case CommandKind.SetSquad:
                 case CommandKind.AutoDefense:
                 case CommandKind.RequestSupport:

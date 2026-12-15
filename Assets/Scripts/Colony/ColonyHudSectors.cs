@@ -71,7 +71,7 @@ namespace ColonyPrototype
             bool building = military ? militaryBuildOpen : civilBuildOpen;
             bool details = military ? defenseOpen : resourcesOpen;
             float y = SummaryHeight + 6f;
-            string caption = military ? "Обстановка и оборона" : "Ресурсы и снабжение";
+            string caption = military ? (game.OrdersMode ? "Отряды" : "Сводка") : "Ресурсы и снабжение";
             if (building || details)
             {
                 GUI.Label(new Rect(0, y, width - 88f, 32f), building ? "Строительство" : caption,
@@ -80,7 +80,8 @@ namespace ColonyPrototype
                     new GUIContent("Закрыть", "Свернуть панель и вернуться к обзору карты."), button))
                     pendingAction = () =>
                     {
-                        if (military) militaryBuildOpen = defenseOpen = false;
+                        if (military && game.OrdersMode) game.ToggleOrders();
+                        else if (military) militaryBuildOpen = defenseOpen = false;
                         else civilBuildOpen = resourcesOpen = false;
                     };
                 y += 38f;
@@ -119,7 +120,8 @@ namespace ColonyPrototype
                 DrawBuildIcon(icon, military, allowed);
 
                 Rect info = actions;
-                if (!military) info.height = 35f;
+                info.height = 35f;
+                if (military) info.y += 41f;
                 if (Action(info, military ? "Открыть сводку об угрозах, снабжении гарнизона и обороне." :
                     "Проверить запасы, расход ресурсов и снабжение гарнизона."))
                     pendingAction = () =>
@@ -129,10 +131,11 @@ namespace ColonyPrototype
                     };
                 if (military)
                 {
-                    GUI.Label(new Rect(info.x, y + 9f, info.width, 29f), caption, actionText);
-                    Fill(new Rect(info.x + 14f, y + 39f, info.width - 28f, 1f), surface);
-                    GUI.Label(new Rect(info.x, y + 41f, info.width, 26f),
-                        $"Готовы · {state.garrisonReady} из {state.garrisonWorkers}", centered);
+                    Rect squads = new Rect(info.x, y, info.width, 35f);
+                    if (Action(squads, "Выбор бойцов, состав отрядов и приказы на карте. Клавиша B."))
+                        pendingAction = game.ToggleOrders;
+                    GUI.Label(squads, "Отряды · B", actionText);
+                    GUI.Label(info, $"Сводка · готовы {state.garrisonReady}/{state.garrisonWorkers}", actionText);
                 }
                 else
                 {

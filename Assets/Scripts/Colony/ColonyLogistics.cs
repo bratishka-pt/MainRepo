@@ -16,6 +16,7 @@ namespace ColonyPrototype
         public string lastName;
         public int age;
         public int squad, experience, wound;
+        public int initiative; // -1 holds the assigned spot, 0 normal, +1 independent
         public int home, civicGroup, approval, riding;
         public bool bornHere, refusing;
         public bool Striking => refusing && !Serving && job != ColonyJob.Doctor && pitId == 0;

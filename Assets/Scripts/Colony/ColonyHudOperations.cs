@@ -5,7 +5,6 @@ namespace ColonyPrototype
     public sealed partial class ColonyHud
     {
         private int fieldPage;
-        private int teamNumber = 1;
         private int helpCount = 2;
         private int townIndex;
 
@@ -14,12 +13,20 @@ namespace ColonyPrototype
             militaryBuildOpen = false;
             defenseOpen = true;
             rightScroll = Vector2.zero;
-            fieldPage = 0;
+            fieldPage = cardOffset = 0;
+            moreOrders = false;
+        }
+
+        internal void HideOrders()
+        {
+            defenseOpen = false;
+            rightScroll = Vector2.zero;
         }
 
         private static string OrderLabel(FieldAction action) => action switch
         {
-            FieldAction.Guard => "Охранять",
+            FieldAction.Guard => "Защита",
+            FieldAction.Attack => "Нападение",
             FieldAction.Patrol => "Патруль",
             FieldAction.Escort => "Сопровождать",
             FieldAction.Return => "В часть",
@@ -35,13 +42,16 @@ namespace ColonyPrototype
             if (f == null)
             {
                 if (p.ready) return "Готов";
+                if (p.wound > 0) return "Нужно лечение";
                 if (p.resting) return "Отдых";
-                if (p.fatigue >= 85 || p.morale < 25) return "Восстанавливается";
-                if (p.job != ColonyJob.Garrison) return "Нет места";
+                if (p.fatigue >= 85) return "Усталость";
+                if (p.morale < 25) return "Низкий дух";
+                if (p.job != ColonyJob.Garrison) return "Нет места в части";
                 return p.insideBuildingId == 0 ? "В пути" : "Ждёт паёк";
             }
             if (f.admitted) return f.recovery > 0 ? "Лечение" : "Нужны врач и комплект";
             if (f.blocked) return "Нет пути";
+            if (f.fleeing && !f.Casualty) return "Отступает";
             if (f.carried) return "Эвакуация";
             if (f.medicSent) return "Помощь в пути";
             if (f.Casualty) return $"Ждёт помощи · {Mathf.CeilToInt(125f - f.exposure)} с";
@@ -52,7 +62,7 @@ namespace ColonyPrototype
         private void DrawServiceRecord(ColonyRuntime game, ColonyPerson p)
         {
             ColonyFighter unit = game.State.battle.fighters.Find(f => f.id == p.id);
-            GUILayout.Label($"{(p.squad == 0 ? "Без отделения" : "Отделение " + p.squad)} · {p.Condition} · опыт {p.experience}", body);
+            GUILayout.Label($"{(p.squad == 0 ? "Без отряда" : "Отряд " + p.squad)} · {p.Condition} · опыт {p.experience}", body);
             GUILayout.Label($"Дух {p.morale:0}% · усталость {p.fatigue:0}% · {FieldStatus(p, unit)}", p.wound > 0 ? alert : quiet);
             if (unit != null) GUILayout.Label($"Здоровье {unit.health}% · с собой {unit.meals} брик.", body);
             if (!game.State.ended && game.Role != ColonyRole.Civilian && GUILayout.Button("Управлять бойцом", button))
@@ -83,96 +93,14 @@ namespace ColonyPrototype
             if (state.ended) return;
             bool enabled = GUI.enabled;
             GUI.enabled = enabled && CanSend(game, state);
-            if (GUILayout.Button(game.OrdersMode ? "B · Выйти из приказов" : "B · Управлять отделениями", button))
+            if (GUILayout.Button("Отряды · B", button))
                 pendingAction = game.ToggleOrders;
             if (GUILayout.Button(w.autoDefense ? "Автозащита · вкл." : "Автозащита · выкл.", button))
                 Send(game, CommandKind.AutoDefense, w.autoDefense ? 0 : 1);
-            GUILayout.Label("По тревоге автоматически выходят только свободные бойцы без номера отделения.", quiet);
-            GUILayout.BeginHorizontal();
-            Tab("Приказы", 0);
-            Tab("Состав", 1);
-            Tab("Район", 2);
-            GUILayout.EndHorizontal();
-            if (fieldPage == 1) DrawMembers(game, state);
-            else if (fieldPage == 2) DrawDistrict(game, state);
-            else DrawFieldOrders(game, state);
+            GUILayout.Label("По тревоге автоматически выходят только готовые бойцы вне отрядов.", quiet);
             GUILayout.Space(8f);
             DrawRequest(game, state);
             GUI.enabled = enabled;
-
-            void Tab(string label, int i)
-            {
-                if (GUILayout.Button((fieldPage == i ? "• " : "") + label, button))
-                    pendingAction = () => fieldPage = i;
-            }
-        }
-
-        private void DrawFieldOrders(ColonyRuntime game, ColonyState state)
-        {
-            GUILayout.Label($"Выбрано · {game.Selection.Count}", heading);
-            int count = 0, health = 0, meals = 0, available = 0;
-            float morale = 0f, fatigue = 0f;
-            foreach (ColonyPerson p in state.logistics.people)
-            {
-                if (!game.Selection.Contains(p.id)) continue;
-                ColonyFighter f = state.battle.fighters.Find(unit => unit.id == p.id);
-                count++;
-                health += f?.health ?? 100;
-                morale += p.morale;
-                fatigue += p.fatigue;
-                meals += f?.meals ?? 0;
-                if (p.ready || f != null && !f.Casualty && !f.fleeing) available++;
-                if (count < 4) GUILayout.Label($"{p.firstName} {p.lastName} · {FieldStatus(p, f)}", p.wound > 0 ? danger : quiet);
-            }
-            if (count > 0)
-            {
-                GUILayout.Label($"Готовы {available}/{count} · здоровье {health / count}% · брикеты {meals}", body);
-                GUILayout.Label($"Боевой дух {morale / count:0}% · усталость {fatigue / count:0}%", body);
-            }
-            else GUILayout.Label("ЛКМ по бойцу или части, рамка либо вкладка «Состав».", quiet);
-            GUILayout.BeginHorizontal();
-            Tool(FieldAction.Move); Tool(FieldAction.Guard);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            Tool(FieldAction.Patrol); Tool(FieldAction.Escort);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            Tool(FieldAction.Return); Tool(FieldAction.Retreat);
-            GUILayout.EndHorizontal();
-            if (state.border.moving && GUILayout.Button("К группе", button))
-                pendingAction = () => game.Order(FieldAction.Escort);
-            if (state.border.planned && GUILayout.Button("К месту события", button))
-                pendingAction = () => game.Order(FieldAction.Guard, 0, state.border.x, state.border.z);
-            GUILayout.Label("ПКМ по земле или зданию. Для сопровождения нажмите ПКМ по жителю. Shift добавляет приказ.", quiet);
-
-            void Tool(FieldAction a)
-            {
-                string prefix = game.OrdersMode && game.OrderTool == a ? "• " : "";
-                if (GUILayout.Button(prefix + OrderLabel(a), button)) pendingAction = () => game.ChooseOrder(a);
-            }
-        }
-
-        private void DrawMembers(ColonyRuntime game, ColonyState state)
-        {
-            GUILayout.Label($"Выбрано {game.Selection.Count} · отделение {teamNumber}", heading);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("−", button, GUILayout.Width(34))) teamNumber = Mathf.Max(1, teamNumber - 1);
-            if (GUILayout.Button("Выбрать", button)) pendingAction = () => game.SelectSquad(teamNumber);
-            if (GUILayout.Button("Записать", button)) pendingAction = () => game.SetSquad(teamNumber);
-            if (GUILayout.Button("+", button, GUILayout.Width(34))) teamNumber = Mathf.Min(9, teamNumber + 1);
-            GUILayout.EndHorizontal();
-            if (GUILayout.Button("Убрать выбранных из отделений", button)) pendingAction = () => game.SetSquad(0);
-            GUILayout.Label("Запись заменяет состав. Ctrl + 1–9 сохраняет, цифра выбирает отделение.", quiet);
-            foreach (ColonyPerson p in state.logistics.people)
-            {
-                if (!p.Serving) continue;
-                ColonyFighter f = state.battle.fighters.Find(unit => unit.id == p.id);
-                string mark = game.Selection.Contains(p.id) ? "✓ " : "";
-                string name = p.squad == 0 ? "—" : p.squad.ToString();
-                if (GUILayout.Button($"{mark}[{name}] {p.firstName} {p.lastName}", button))
-                    pendingAction = () => game.SelectMember(p.id);
-                GUILayout.Label($"{FieldStatus(p, f)} · {p.Condition} · опыт {p.experience}", p.wound > 0 ? alert : quiet);
-            }
         }
 
         private void DrawDistrict(ColonyRuntime game, ColonyState state)
@@ -202,12 +130,17 @@ namespace ColonyPrototype
             else GUILayout.Label("Нужна разведка для оценки запасов и населения.", quiet);
             if (town.cooldown > state.tick)
                 GUILayout.Label($"Вылазки будут доступны через {town.cooldown - state.tick} такт.", alert);
-            Mission(FieldAction.Survey); Mission(FieldAction.Collect); Mission(FieldAction.Disrupt);
-            GUILayout.Label("Выберите бойцов. Вылазка занимает время пути, груз поступает только после возвращения.", quiet);
-            void Mission(FieldAction action)
+            bool canAct = GUI.enabled;
+            GUI.enabled = canAct && game.Selection.Count > 0 && town.cooldown <= state.tick;
+            Mission(FieldAction.Survey, "Открывает сведения на 12 тактов. При возвращении в часть приносит чертёж.");
+            Mission(FieldAction.Collect, "Если запасов хватит, группа доставит в часть 5 брикетов и 4 стройматериала.");
+            Mission(FieldAction.Disrupt, "Ослабляет следующий налёт. Враждебность поселения вырастет на 7 п. п.");
+            GUI.enabled = canAct;
+            void Mission(FieldAction action, string help)
             {
                 if (GUILayout.Button(OrderLabel(action), button))
                     pendingAction = () => game.Order(action, townIndex);
+                GUILayout.Label(help, quiet);
             }
         }
 

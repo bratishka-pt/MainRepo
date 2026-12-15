@@ -8,6 +8,8 @@ namespace ColonyPrototype
     {
         public int hours = 1, meals = 1, housing, charter;
         public bool extraServed;
+        // Zero means no priority. Positive values use the same IDs as civicGroup.
+        public int represented, nextSeat;
         public int nextVote, nextTalk, approval = 65, tension, refusing, daysLow, lastChange;
         public int strikeUntil, crisisUntil, truceUntil, missionUntil;
         public int[] people = new int[5], support = new int[5];
@@ -56,13 +58,6 @@ namespace ColonyPrototype
             foreach (ColonyBuilding b in homes) b.residents = 0;
             State.landingResidents = 0;
             int policy = State.society.housing;
-            int RankResident(ColonyPerson p) => policy switch
-            {
-                1 => !p.Serving && p.job != ColonyJob.Idle ? 0 : 1,
-                2 => p.bornHere ? 0 : 1,
-                3 => p.Serving ? 0 : 1,
-                _ => 0
-            };
             var residents = new List<ColonyPerson>(State.logistics.people);
             foreach (ColonyPerson p in residents)
             {
@@ -70,8 +65,7 @@ namespace ColonyPrototype
                 p.bornHere = p.id > InitialResidents;
                 p.civicGroup = p.bornHere && p.id % 3 != 0 ? 5 : 1 + (p.id * 7 % 4);
             }
-            residents.Sort((a,b) => RankResident(a) == RankResident(b) ? a.id.CompareTo(b.id) :
-                RankResident(a).CompareTo(RankResident(b)));
+            ColonyOpinion.SortHomes(residents, policy);
             for (int i = 0; i < residents.Count; i++)
             {
                 ColonyPerson p = residents[i];
@@ -93,7 +87,19 @@ namespace ColonyPrototype
         private bool Govern(ColonyCommand cmd, out string error)
         {
             SocietyState s = State.society;
-            if (cmd.kind == CommandKind.Negotiate)
+            if (cmd.kind == CommandKind.CouncilSeat)
+            {
+                int seat = cmd.value;
+                if (seat < 0 || seat > s.people.Length || (seat > 0 && s.people[seat - 1] == 0))
+                    return Reject("В группе нет жителей.", out error);
+                if (State.tick < s.nextSeat) return Reject("Место можно передать после окончания заседания.", out error);
+                if (seat == s.represented) return Reject("Представительство уже назначено.", out error);
+                s.represented = seat;
+                s.nextSeat = State.tick + TicksPerDay;
+                s.notice = seat == 0 ? "Особое место в совете свободно." :
+                    "Место в совете получила группа «" + SocietyState.Groups[seat - 1] + "».";
+            }
+            else if (cmd.kind == CommandKind.Negotiate)
             {
                 if (State.tick < s.nextTalk || (s.tension < 20 && s.refusing == 0))
                     return Reject("Переговоры пока недоступны.", out error);
@@ -144,36 +150,18 @@ namespace ColonyPrototype
             civicHomes[CityGrid.Ship] = State.city.ship;
             foreach (ColonyBuilding b in State.buildings)
                 if (b.kind == BuildingKind.Housing && b.IsComplete) civicHomes[b.id] = b;
-            int friction = 0;
-            foreach (Settlement town in State.border.settlements) friction = Math.Max(friction, town.tension);
+            int friction = ColonyPaths.Tension(State);
+            if (s.represented > 0 && !State.logistics.people.Exists(p => p.civicGroup == s.represented))
+                s.represented = 0;
             foreach (ColonyPerson p in State.logistics.people)
             {
                 if (!civicHomes.TryGetValue(p.home, out ColonyBuilding home)) home = State.city.ship;
                 int group = Math.Clamp(p.civicGroup - 1, 0, 4);
                 s.people[group]++;
                 if (p.Striking) s.refusing++;
-                int standard = 0;
                 for (int k = 0; k < 7; k++)
-                    if (home.Served((ServiceKind)k)) { s.coverage[k]++; standard++; }
-                bool cold = State.city.coldDays > 0 && !home.Served(ServiceKind.Heat);
-                int opinion = 18 + State.satisfaction * 2 / 3 + standard * 2 + (home.id == CityGrid.Ship ? -3 : 5);
-                if (p.dustRecovery > 0) opinion -= 8;
-                if (home.refuse >= 12 || home.effluent >= 6) opinion -= 12;
-                if (cold) opinion -= 6;
-                if (State.cityShortage > 0) opinion -= 15;
-                if (s.hours == 2) opinion -= 6;
-                if (s.meals == 0) opinion -= 5;
-                opinion += ColonyPaths.Reaction(State.frontier.path, group);
-                switch (group)
-                {
-                    case 0: opinion += (home.Served(ServiceKind.Comms) ? 6 : 0) + (s.hours == 0 ? 8 : 0); break;
-                    case 1: opinion += (s.charter == 1 ? 12 : 0) - (State.border.riverPollution + State.border.contamination) / 4; break;
-                    case 2: opinion += (s.charter == 2 ? 14 : s.charter == 3 ? -18 : 0) - friction / 6; break;
-                    case 3: opinion += (s.charter == 3 ? 15 : s.charter == 2 ? -8 : 0) +
-                        (State.garrisonWorkers == 0 || State.garrisonShortage > 0 ? -8 : 5); break;
-                    case 4: opinion += (s.charter == 4 ? 12 : 0) + (home.id == CityGrid.Ship ? -9 : 6); break;
-                }
-                p.approval = Math.Clamp(opinion, 0, 100);
+                    if (home.Served((ServiceKind)k)) s.coverage[k]++;
+                p.approval = ColonyOpinion.Score(State, p, home, friction);
                 total += p.approval;
                 s.support[group] += p.approval;
             }
