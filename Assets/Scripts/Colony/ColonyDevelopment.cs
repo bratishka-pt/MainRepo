@@ -8,7 +8,8 @@ namespace ColonyPrototype
         FortifiedPositions, FieldPacks, ModularAssembly, EnrichedFood,
         LocalMining, Metallurgy, MachineTools, Mechanization, Electrification, Automation,
         // Existing save files store the enum positions as bits in researchMask.
-        SupportSlabs, ReinforcedPlatforms
+        SupportSlabs, ReinforcedPlatforms,
+        Distribution, Waterworks, Sanitation, DistrictHeating, CleanAir, Communications, Recovery, Freight, Transit
     }
 
     public interface IColonyTerrainQuery
@@ -205,12 +206,22 @@ namespace ColonyPrototype
                 surfaceDrawing: ResearchKind.ReinforcedPlatforms, materials: 8),
             new BuildingPlan("Проектное бюро", 0, 1, 3, 5, 2, 2, 1.8f, 10, materials: 2),
             new BuildingPlan("Кирпичный завод", 400, 2, 6, 12, 4, 4, 2.6f, 30),
-            new BuildingPlan("Мастерская", 0, 1, 4, 6, 3, 3, 2.4f, 30, ResearchKind.LocalMining, materials: 3)
+            new BuildingPlan("Мастерская", 0, 1, 4, 6, 3, 3, 2.4f, 30, ResearchKind.LocalMining, materials: 3),
+            new BuildingPlan("Госпиталь", 70, 2, 5, 10, 4, 3, 2.2f, 15, materials: 4),
+            new BuildingPlan("Укрепление", 45, 2, 4, 6, 2, 1, 1.15f, 15, materials: 2),
+            new BuildingPlan("Речная насосная", 0, 2, 4, 6, 3, 2, 1.45f, 20, ResearchKind.Waterworks, materials: 4, metal: 1),
+            new BuildingPlan("Очистные сооружения", 0, 2, 5, 9, 4, 3, 1.2f, 25, ResearchKind.Sanitation, materials: 5, metal: 2),
+            new BuildingPlan("Электрокотельная", 0, 2, 5, 8, 3, 3, 2.4f, 15, ResearchKind.DistrictHeating, materials: 5, metal: 2),
+            new BuildingPlan("Фильтровентиляция", 0, 2, 5, 8, 3, 2, 2.3f, 10, ResearchKind.CleanAir, materials: 4, metal: 2),
+            new BuildingPlan("Узел связи", 0, 1, 3, 6, 2, 2, 2.3f, 10, ResearchKind.Communications, materials: 3, metal: 1),
+            new BuildingPlan("Сортировочная станция", 0, 2, 5, 9, 4, 3, 2.2f, 20, ResearchKind.Recovery, materials: 5, metal: 2),
+            new BuildingPlan("Транспортное депо", 0, 2, 6, 10, 4, 3, 2.1f, 15, ResearchKind.Freight, materials: 6, metal: 3),
+            new BuildingPlan("Распределительный узел", 0, 1, 1, 2, 1, 1, 1.1f, 5, ResearchKind.Distribution, materials: 1)
         };
 
         private static readonly ResearchPlan[] Research =
         {
-            new ResearchPlan("Усиленные позиции", "+1 к стойкости защитников. Нужны данные о местных укреплениях.",
+            new ResearchPlan("Усиленные позиции", "Улучшает защиту возле построенных укреплений. Нужны данные разведки.",
                 null, 1, ColonyRole.Military, blueprintCost: 1),
             new ResearchPlan("Полевые ранцы", "+6 ед. к вместимости носильщика.",
                 ResearchKind.LocalMining, 2, ColonyRole.Military, BuildingKind.Workshop, materials: 2),
@@ -227,7 +238,7 @@ namespace ColonyPrototype
                 ResearchKind.Metallurgy, 3, metal: 3, isDrawing: true),
             new ResearchPlan("Механизация добычи", "Шахта добывает 6 ед. сырья за такт вместо 4.",
                 ResearchKind.MachineTools, 3, site: BuildingKind.Workshop, materials: 5, metal: 4),
-            new ResearchPlan("Электрификация", "Открывает ветроустановку. С техником она даёт 2 ед. мощности.",
+            new ResearchPlan("Электрификация", "Открывает ветроустановку. С техником она даёт 6 ед. мощности. Проложите линию от неё к потребителям.",
                 ResearchKind.Mechanization, 4, site: BuildingKind.Workshop, materials: 6, metal: 5),
             new ResearchPlan("Автоматизация", "С питанием мастерская даёт ещё 2 ед. стройматериалов за такт, литейная — 1 ед. металла. Без питания обе работают вручную.",
                 ResearchKind.Electrification, 5, site: BuildingKind.Workshop, materials: 8, metal: 6, requiresPower: true),
@@ -237,19 +248,38 @@ namespace ColonyPrototype
                 null, 1, isDrawing: true),
             new ResearchPlan("Усиленные платформы",
                 $"Платформы подходят для шахты, литейной и ветроустановки. Один строитель при 100% скорости тратит на монтаж ещё {PlatformWork} с.",
-                ResearchKind.SupportSlabs, 2, isDrawing: true)
+                ResearchKind.SupportSlabs, 2, isDrawing: true),
+            new ResearchPlan("Городские сети", "Распределительные узлы и подземная прокладка. Надземные линии обходятся без вскрытия корки.",
+                ResearchKind.LocalMining, 1, isDrawing: true),
+            new ResearchPlan("Водопровод", "Насосная у реки снабжает жильё, шахты, фермы и котельные. Для работы нужен ток.",
+                ResearchKind.Distribution, 2, isDrawing: true),
+            new ResearchPlan("Канализация", "Очистные сооружения принимают стоки домов и госпиталей. Нужен ток.",
+                ResearchKind.Waterworks, 2, isDrawing: true),
+            new ResearchPlan("Теплоснабжение", "Котельная расходует электричество и воду. Тепло защищает жильё от похолоданий.",
+                ResearchKind.Waterworks, 2, isDrawing: true),
+            new ResearchPlan("Чистый воздух", "Вентиляционные каналы снижают последствия пыли и ускоряют восстановление.",
+                ResearchKind.DistrictHeating, 3, site: BuildingKind.Workshop, materials: 3, metal: 1, requiresPower: true),
+            new ResearchPlan("Проводная связь", "Узел связи ускоряет проектирование на 25% и помогает сглаживать общественные конфликты.",
+                ResearchKind.Electrification, 2, site: BuildingKind.Workshop, materials: 2, metal: 1),
+            new ResearchPlan("Переработка мусора", "Сортировочная станция возвращает один стройматериал из 8 единиц твёрдых отходов.",
+                ResearchKind.Sanitation, 3, site: BuildingKind.Workshop, materials: 3, metal: 1),
+            new ResearchPlan("Грузовые маршруты", "Депо выпускает грузовики. Они перевозят носильщиков вместе с их грузами по проложенным дорогам.",
+                ResearchKind.Mechanization, 3, site: BuildingKind.Workshop, materials: 4, metal: 2),
+            new ResearchPlan("Пассажирские линии", "Открывает автобусы для поездок жителей между остановками.",
+                ResearchKind.Freight, 2, site: BuildingKind.Workshop, materials: 3, metal: 2)
         };
 
         internal const int WaterCapacity = 8;
         internal const int WaterReorder = 4;
         internal const int FactoryRawCost = 2;
-        internal const int PowerPerGenerator = 2;
+        internal const int PowerPerGenerator = 6;
         internal const int AutomationWorkshopBonus = 2;
         internal const int AutomationFoundryBonus = 1;
         internal static int ResearchCount => Research.Length;
 
         internal static bool IsIndustry(BuildingKind kind) =>
-            kind == BuildingKind.Quarry || IsFactory(kind) || kind == BuildingKind.WindGenerator;
+            kind == BuildingKind.Quarry || IsFactory(kind) || kind == BuildingKind.WindGenerator ||
+            CityGrid.Plant(kind);
 
         internal static bool IsFactory(BuildingKind kind) =>
             kind == BuildingKind.Workshop || kind == BuildingKind.Foundry;
@@ -328,7 +358,9 @@ namespace ColonyPrototype
             if (plan.Site.HasValue && !state.buildings.Exists(building =>
                 building.kind == plan.Site.Value && building.IsComplete && building.industryWorkersPresent > 0))
                 return "Нужна готовая мастерская с рабочим на месте";
-            return plan.RequiresPower && state.industryPower == 0 ? "Нужна работающая ветроустановка" : null;
+            return plan.RequiresPower && !state.buildings.Exists(b => b.kind == BuildingKind.Workshop &&
+                b.IsComplete && b.industryWorkersPresent > 0 && b.Served(ServiceKind.Power))
+                ? "Подключите работающую мастерскую к ветроустановке" : null;
         }
 
         internal static bool BuildingUnlocked(ColonyState state, BuildingPlan plan) =>
@@ -378,10 +410,23 @@ namespace ColonyPrototype
             }
             if (surfaceFoundation && !state.HasResearch(plan.SurfaceDrawing))
                 return $"Для строительства без выемки нужен чертёж «{GetResearch(plan.SurfaceDrawing).Name}».";
+            if (kind == BuildingKind.Pump && !CityGrid.RiverNear(terrain, footprint))
+                return "Постройте насосную в пределах 6 клеток от берега.";
+            if (kind != BuildingKind.Road && CityGrid.CrossesLine(state, footprint))
+                return "Здесь проходит коммуникация. Сначала перенесите линию в разделе «Сети».";
             if (state.buildings.Count >= MaxBuildings)
                 return "Достигнут предел построек сценария.";
             if (footprint.Overlaps(Landing) || state.buildings.Exists(building => footprint.Overlaps(building.Footprint)))
                 return "Постройка перекрывает другое здание или место высадки.";
+            if (state.border != null && state.border.settlements.Exists(s =>
+                Math.Abs(footprint.X - s.x) < footprint.Width * 0.5f + 2 && Math.Abs(footprint.Z - s.z) < footprint.Depth * 0.5f + 2))
+                return "Площадка занята местным поселением.";
+            if (state.border != null && state.border.controlled < 0 &&
+                Math.Abs(footprint.X - state.border.startX) < footprint.Width * 0.5f + 4 &&
+                Math.Abs(footprint.Z - state.border.startZ) < footprint.Depth * 0.5f + 4)
+                return "Спорный район под контролем местных. Верните контроль через оборону района.";
+            if (state.battle.fighters.Exists(f => footprint.CoversCell((int)Math.Round(f.x), (int)Math.Round(f.z))))
+                return "На площадке находятся участники экспедиции или боя.";
             if (!HasClearEntrance(state, footprint, terrain))
                 return "Нет места перед входом. Нажмите R или сдвиньте постройку.";
             foreach (ColonyBuilding other in state.buildings)

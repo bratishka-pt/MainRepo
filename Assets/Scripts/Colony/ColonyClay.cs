@@ -53,7 +53,7 @@ namespace ColonyPrototype
                 if (kiln.kind != BuildingKind.BrickFactory || !kiln.IsComplete ||
                     logistics.WorkersAt(kiln, ColonyJob.KilnWorker) != FactoryCrew)
                     continue;
-                float remaining = seconds;
+                float remaining = seconds * State.society.WorkRate / 100f;
                 while (remaining > 0f && (kiln.clayBatch > 0 || State.clay > 0))
                 {
                     if (kiln.clayBatch == 0) StartBatch(kiln);

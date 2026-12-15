@@ -5,7 +5,7 @@ using Object = UnityEngine.Object;
 
 namespace ColonyPrototype
 {
-    internal sealed class ColonyMapView : IDisposable
+    internal sealed partial class ColonyMapView : IDisposable
     {
         internal const int LandingId = -2;
         private static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
@@ -298,7 +298,10 @@ namespace ColonyPrototype
             return true;
         }
 
-        internal void Pick(Ray ray, out int id, out int buildingId)
+        internal Vector3 WorldPosition(float x, float z) => Ground(x, z);
+        internal Vector2Int CellAt(Vector3 hit) => grid.WorldToCell(hit);
+
+        internal void Pick(Ray ray, out int id, out int buildingId, bool buildingsOnly = false)
         {
             buildingId = -1;
             id = 0;
@@ -316,6 +319,7 @@ namespace ColonyPrototype
                         buildingId = building.Id;
             }
 
+            if (buildingsOnly) return;
             foreach (KeyValuePair<int, PersonView> entry in people)
             {
                 Bounds hitArea = entry.Value.Body.bounds;
@@ -577,6 +581,7 @@ namespace ColonyPrototype
             RenderPeople(state.logistics.people, state.paused || state.ended);
             RenderBattle(state.battle);
             RenderFront(state);
+            RenderNetwork(state);
         }
 
         private void MarkBuildingCells(ColonyFootprint footprint, CellType type)
@@ -666,7 +671,7 @@ namespace ColonyPrototype
             visiblePeople.Clear();
             foreach (ColonyPerson person in personState)
             {
-                if (person.detached)
+                if (person.detached || person.riding > 0)
                     continue;
                 Vector3 target;
                 if (person.insideBuildingId != 0)
@@ -808,7 +813,7 @@ namespace ColonyPrototype
 
         private void RenderBattle(ColonyBattleState battle)
         {
-            if (!battle.active)
+            if (battle.fighters.Count == 0)
             {
                 ClearFighters();
                 return;
@@ -817,7 +822,7 @@ namespace ColonyPrototype
             visiblePeople.Clear();
             foreach (ColonyFighter fighter in battle.fighters)
             {
-                if (fighter.health <= 0)
+                if (fighter.health <= 0 || fighter.admitted)
                     continue;
 
                 visiblePeople.Add(fighter.id);
@@ -832,6 +837,8 @@ namespace ColonyPrototype
 
                 view.Target = target;
                 view.Facing = rotation;
+                view.Model.localScale = fighter.Casualty ? new Vector3(1.25f, 0.4f, 1.25f) : Vector3.one;
+                Tint(view.Body, fighter.Casualty ? Color.white : fighter.attacker ? RaidColor : GarrisonColor);
                 if (fighter.shot > view.LastShot)
                 {
                     view.LastShot = fighter.shot;
@@ -914,21 +921,42 @@ namespace ColonyPrototype
             fighters.Clear();
         }
 
+        private readonly List<Renderer> rescueMarkers = new List<Renderer>();
+
         private void RenderFront(ColonyState state)
         {
-            for (int i = 0; i < Sectors.Length; i++)
+            for (int i = 0; i < markers.Length; i++)
             {
-                bool threatened = !state.ended && state.incomingSector == i;
-                markers[i].gameObject.SetActive(!state.ended);
-                Color marker = state.protectedSector == i ? GarrisonColor : new Color(0.43f, 0.55f, 0.62f);
-                if (threatened)
-                    marker = state.battle.active ? RaidColor : RaidWarningColor;
-                Tint(markers[i], marker);
+                bool present = i < state.border.settlements.Count;
+                markers[i].gameObject.SetActive(present);
+                if (!present) continue;
+                Settlement town = state.border.settlements[i];
+                PlaceBox(markers[i], Ground(town.x, town.z), new Vector3(2.6f, 1.2f + town.industry * 0.3f, 2.6f));
+                Tint(markers[i], state.border.planned && i == state.border.source ? RaidColor : new Color(0.49f, 0.25f, 0.38f));
             }
+
+            int used = 0;
+            void Marker(float x, float z, Color tint)
+            {
+                if (used >= rescueMarkers.Count) rescueMarkers.Add(Box("Transport", root));
+                Renderer marker = rescueMarkers[used++];
+                marker.gameObject.SetActive(true);
+                PlaceBox(marker, Ground(x, z), new Vector3(0.66f, 0.5f, 0.86f));
+                Tint(marker, tint);
+            }
+            if (state.border.trading)
+                Marker(state.border.tradeX, state.border.tradeZ, new Color(0.66f, 0.39f, 0.8f));
+            if (state.border.moving && state.border.incident != Incident.Evacuation)
+                Marker(state.border.travellerX, state.border.travellerZ, SurfacePadColor);
+            foreach (ColonyFighter f in state.battle.fighters)
+                if (f.medicSent) Marker(f.carried ? f.x : f.rescueX, f.carried ? f.z : f.rescueZ, Color.white);
+            for (int i = used; i < rescueMarkers.Count; i++) rescueMarkers[i].gameObject.SetActive(false);
         }
 
         internal void Reset()
         {
+            ResetNetwork();
+            foreach (Renderer marker in rescueMarkers) marker.gameObject.SetActive(false);
             foreach (DustPatch patch in dustPatches)
                 patch.Hide();
             foreach (BuildingView building in buildings.Values)
@@ -1124,6 +1152,27 @@ namespace ColonyPrototype
                     return;
             }
 
+            if (kind == BuildingKind.Junction)
+            {
+                Part("Manifold", 0, size.y, 0, size.x * 0.7f, 0.15f, size.z * 0.7f, GarrisonColor);
+                return;
+            }
+            if (kind == BuildingKind.Exchange)
+                Part("Mast", 0f, size.y, 0f, 0.085f, h * 2.8f, 0.085f, dark);
+            if (kind == BuildingKind.Pump || kind == BuildingKind.Treatment || kind == BuildingKind.AirPlant)
+                for (int i = -1; i <= 1; i += 2)
+                    Part("Filter", i * size.x * 0.22f, size.y, 0f, size.x * 0.25f, h * 0.55f, size.z * 0.62f, light);
+            if (kind == BuildingKind.Stronghold)
+            {
+                Part("Rim", 0f, size.y, 0f, size.x, h * 0.13f, size.z * 0.76f, light);
+                Part("Stripe", 0f, h * 0.6f, front, size.x * 0.84f, h * 0.14f, 0.06f, dark);
+                return;
+            }
+            if (kind == BuildingKind.Hospital)
+            {
+                Part("Clinic sign", 0f, size.y + h * 0.16f, 0f, size.x * 0.52f, 0.04f, 0.32f, Color.white);
+                Part("Clinic sign", 0f, size.y + h * 0.17f, 0f, 0.32f, 0.04f, size.z * 0.69f, Color.white);
+            }
             Part("Door", door, 0.02f, front, h * 0.63f, h * 1.17f, 0.05f, dark);
             Part("Roof", 0f, size.y, 0f, size.x * 1.04f, h * 0.14f, size.z * 1.04f, light);
             if (kind == BuildingKind.Workshop)
@@ -1211,6 +1260,16 @@ namespace ColonyPrototype
         {
             switch (kind)
             {
+                case BuildingKind.Pump: return ServiceColor(1);
+                case BuildingKind.Treatment: return ServiceColor(2);
+                case BuildingKind.HeatingPlant: return ServiceColor(3);
+                case BuildingKind.AirPlant: return ServiceColor(4);
+                case BuildingKind.Exchange: return ServiceColor(5);
+                case BuildingKind.Recycling: return ServiceColor(6);
+                case BuildingKind.Depot: return ServiceColor(7);
+                case BuildingKind.Junction: return new Color(0.52f, 0.59f, 0.65f);
+                case BuildingKind.Hospital: return new Color(0.52f, 0.91f, 0.82f);
+                case BuildingKind.Stronghold: return new Color(0.45f, 0.49f, 0.27f);
                 case BuildingKind.DesignOffice: return new Color(0.25f, 0.57f, 0.67f);
                 case BuildingKind.Housing: return new Color(0.39f, 0.66f, 0.86f);
                 case BuildingKind.Farm: return new Color(0.42f, 0.68f, 0.39f);

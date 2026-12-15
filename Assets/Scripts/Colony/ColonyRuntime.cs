@@ -7,12 +7,12 @@ namespace ColonyPrototype
 {
     public enum TerraformMode { None, Raise, Lower }
 
-    public sealed class ColonyRuntime : MonoBehaviour
+    public sealed partial class ColonyRuntime : MonoBehaviour
     {
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        private const int ProtocolVersion = 21;
+        private const int ProtocolVersion = 23;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -42,6 +42,7 @@ namespace ColonyPrototype
         private readonly ColonyHud hud = new ColonyHud();
         private ColonyTerrainSystem terrainSystem;
         private ColonyMapView map;
+        private ColonyGlassweavers glassweavers;
         private CameraMovement cameraMovement;
         private ColonySimulation simulation;
         private ColonyLanSession lan;
@@ -116,6 +117,7 @@ namespace ColonyPrototype
             Application.runInBackground = true;
 
             map = new ColonyMapView(grid, terrain, buildingMaterial, transform, terrainSystem);
+            glassweavers = new ColonyGlassweavers(terrainSystem, grid, transform);
             cameraMovement.ResolveMovement = map.ResolveCameraMovement;
             cameraMovement.SampleGroundHeight = map.SurfaceHeight;
             cameraMovement.ApplySettings(terrainSystem.Settings);
@@ -185,6 +187,8 @@ namespace ColonyPrototype
 
         public void Leave()
         {
+            NetworkLayer = -1;
+            StopOrders();
             lan?.Dispose();
             lan = null;
             simulation = null;
@@ -201,6 +205,7 @@ namespace ColonyPrototype
             CancelPlacement();
             ClearSelection();
             map?.Reset();
+            glassweavers?.Reset();
             grid?.ClearAll();
             if (cameraMovement != null)
             {
@@ -215,6 +220,8 @@ namespace ColonyPrototype
             if (State == null || State.ended || !ColonySimulation.CanBuild(Role, kind))
                 return;
 
+            StopOrders();
+            CancelLink();
             IsDemolishing = false;
             ActiveTerraform = TerraformMode.None;
             map?.HideTerraformPreview();
@@ -231,6 +238,7 @@ namespace ColonyPrototype
         {
             if (State == null || State.ended || Role == ColonyRole.Military)
                 return;
+            StopOrders();
             bool enable = !IsDemolishing;
             CancelPlacement();
             ClearSelection();
@@ -242,6 +250,7 @@ namespace ColonyPrototype
             if (State == null || State.ended || Role == ColonyRole.Military)
                 return;
 
+            StopOrders();
             TerraformMode desired = raise ? TerraformMode.Raise : TerraformMode.Lower;
             bool enable = ActiveTerraform != desired;
             CancelPlacement();
@@ -260,7 +269,7 @@ namespace ColonyPrototype
 
         private bool CancelMapTool()
         {
-            if (!IsPlacing && !IsDemolishing && !IsTerraforming)
+            if (!Linking && !IsPlacing && !IsDemolishing && !IsTerraforming)
                 return false;
             CancelPlacement();
             ClearSelection();
@@ -269,6 +278,7 @@ namespace ColonyPrototype
 
         public void CancelPlacement()
         {
+            CancelLink();
             IsDemolishing = false;
             IsPlacing = false;
             SurfaceFoundation = false;
@@ -407,6 +417,8 @@ namespace ColonyPrototype
                 if (!IsInGame)
                     Begin(Mode.Solo, ColonyRole.Solo);
 
+                NetworkLayer = -1;
+                StopOrders();
                 hud.CloseRoster();
                 hud.CloseSidePanels();
                 CancelPlacement();
@@ -507,10 +519,12 @@ namespace ColonyPrototype
         }
 
         private void SetupTerrain(int seed, IReadOnlyList<TerrainDeltaEntry> deltas,
-            int riverLayout = 0, ColonyState existingColony = null)
+            int riverLayout = 0, ColonyState existingColony = null, bool preserveFauna = false)
         {
             Vector3 landingWorld = grid.CellToWorld(new Vector2Int(ColonyLogistics.LandingX, ColonyLogistics.LandingZ));
             terrainSystem.Generate(seed, new Vector2(landingWorld.x, landingWorld.z), deltas, riverLayout, existingColony);
+            if (!preserveFauna)
+                glassweavers.Reset();
 
             Vector2 playableMin = terrainSystem.PlayableWorldMin;
             Vector2 playableMax = terrainSystem.PlayableWorldMax;
@@ -637,6 +651,8 @@ namespace ColonyPrototype
             if (State == null)
                 return;
 
+            glassweavers.Prepare(State);
+
             if (HandleEscapeKey())
                 return;
 
@@ -657,7 +673,10 @@ namespace ColonyPrototype
                     AdvanceSimulation(elapsed);
 
                 if (!State.ended)
+                {
                     map.AnimatePeople(elapsed);
+                    glassweavers.Advance(elapsed);
+                }
             }
 
             UpdateMapInput();
@@ -687,9 +706,10 @@ namespace ColonyPrototype
             }
 
             if (hud.CloseRoster()) return true;
+            if (OrdersMode) { StopOrders(); return true; }
 
             // First press cancels active tool or selection (preserving existing Escape behavior).
-            if (IsPlacing || IsDemolishing || IsTerraforming || selectedPersonId > 0 || selectedBuildingId != -1)
+            if (Linking || IsPlacing || IsDemolishing || IsTerraforming || selectedPersonId > 0 || selectedBuildingId != -1)
             {
                 CancelPlacement();
                 ClearSelection();
@@ -783,8 +803,11 @@ namespace ColonyPrototype
                         (message.terrainDeltas != null && message.terrainDeltas.Count != terrainSystem.ModifiedVertexCount))
                     {
                         bool firstInit = State == null;
+                        bool preserveFauna = !firstInit && guestTerrainSeed == message.terrainSeed &&
+                            terrainSystem.RiverLayout == message.riverLayout;
                         guestTerrainSeed = message.terrainSeed;
-                        SetupTerrain(message.terrainSeed, message.terrainDeltas, message.riverLayout);
+                        SetupTerrain(message.terrainSeed, message.terrainDeltas, message.riverLayout,
+                            preserveFauna: preserveFauna);
                         if (firstInit)
                             PositionCameraAtStart();
                     }
@@ -810,6 +833,20 @@ namespace ColonyPrototype
                 map.HidePreview();
                 map.HideTerraformPreview();
                 ToolHoverHint = "";
+                return;
+            }
+
+            if (Linking)
+            {
+                if (!hud.IsResearchOpen && !hud.IsRosterOpen) LinkInput();
+                return;
+            }
+            if (!hud.IsResearchOpen && !hud.IsRosterOpen && !State.ended && Role != ColonyRole.Civilian &&
+                Input.GetKeyDown(KeyCode.B)) ToggleOrders();
+            if (OrdersMode)
+            {
+                if (State.ended) StopOrders();
+                else UpdateOrders();
                 return;
             }
 
@@ -975,10 +1012,12 @@ namespace ColonyPrototype
         private void OnDestroy()
         {
             lan?.Dispose();
+            glassweavers?.Reset();
             map?.Dispose();
             terrainSystem?.Dispose();
             if (cameraMovement != null)
             {
+                cameraMovement.GivingOrders = false;
                 cameraMovement.IsPointerOverInterface = null;
                 cameraMovement.CancelMapTool = null;
                 cameraMovement.ResolveMovement = null;

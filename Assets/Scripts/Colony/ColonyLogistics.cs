@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace ColonyPrototype
 {
-    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer, WaterCourier, ClayMiner, KilnWorker }
+    public enum ColonyJob { Idle, Farm, Garrison, Courier, Builder, Processor, Industry, IndustryCourier, Designer, WaterCourier, ClayMiner, KilnWorker, Doctor }
     public enum ServiceStatus { Civilian, Reserve, Active }
     public enum ColonyEducation { Unspecified, General, Engineer, Architect }
     public enum ColonyCargo { Food, Raw, Bricks, Metal, Water, Materials }
@@ -15,6 +15,14 @@ namespace ColonyPrototype
         public string firstName;
         public string lastName;
         public int age;
+        public int squad, experience, wound;
+        public int home, civicGroup, approval, riding;
+        public bool bornHere, refusing;
+        public bool Striking => refusing && !Serving && job != ColonyJob.Doctor && pitId == 0;
+        public float morale = 90f, fatigue;
+        public bool ready;
+        public string Condition => wound == 3 ? "Без сознания" : wound == 2 ? "Тяжёлое ранение" :
+            wound == 1 ? "Лёгкое ранение" : "Здоров";
         public int pitId;
         public int clayYield;
         public float miningSeconds;
@@ -33,6 +41,7 @@ namespace ColonyPrototype
         public bool Serving => service == ServiceStatus.Active;
         public string Profession => (service == ServiceStatus.Civilian ? job : civilianJob) switch
         {
+            ColonyJob.Doctor => "врач",
             ColonyJob.ClayMiner => "рабочий карьера",
             ColonyJob.KilnWorker => "рабочий завода",
             ColonyJob.Farm => "фермер",
@@ -131,7 +140,7 @@ namespace ColonyPrototype
         public List<ColonyVisitEntry> visits = new List<ColonyVisitEntry>();
     }
 
-    public sealed class ColonyLogistics
+    public sealed partial class ColonyLogistics
     {
         public const int LandingX = 50;
         public const int LandingZ = 51;
@@ -211,6 +220,7 @@ namespace ColonyPrototype
             public Deployment Deployment;
             public long Node;
             public float DistanceCredit;
+            public float Waited;
             public readonly Stack<long> Steps = new Stack<long>();
             public readonly List<long> Route = new List<long>();
         }
@@ -543,6 +553,7 @@ namespace ColonyPrototype
                 ColonyJob job;
                 switch (building.kind)
                 {
+                    case BuildingKind.Hospital: job = ColonyJob.Doctor; break;
                     case BuildingKind.Farm: job = ColonyJob.Farm; break;
                     case BuildingKind.Outpost: job = ColonyJob.Garrison; break;
                     case BuildingKind.BrickPress: job = ColonyJob.Processor; break;
@@ -552,7 +563,14 @@ namespace ColonyPrototype
                     case BuildingKind.Quarry:
                     case BuildingKind.Workshop:
                     case BuildingKind.Foundry:
-                    case BuildingKind.WindGenerator: job = ColonyJob.Industry; break;
+                    case BuildingKind.WindGenerator:
+                    case BuildingKind.Pump:
+                    case BuildingKind.Treatment:
+                    case BuildingKind.HeatingPlant:
+                    case BuildingKind.AirPlant:
+                    case BuildingKind.Exchange:
+                    case BuildingKind.Recycling:
+                    case BuildingKind.Depot: job = ColonyJob.Industry; break;
                     default: continue;
                 }
                 int deployed = job == ColonyJob.Garrison ? DeployedAt(building) : 0;
@@ -767,12 +785,16 @@ namespace ColonyPrototype
                 changed = true;
             }
 
+            changed |= AdvanceVehicles(seconds);
             RebuildOccupancy();
             foreach (Walker walker in walkers)
             {
+                if (walker.Person.riding > 0) continue;
                 if (walker.Person.dustRecovery > 0f)
                 {
-                    walker.Person.dustRecovery = Math.Max(0f, walker.Person.dustRecovery - seconds);
+                    bool filtered = walker.Person.insideBuildingId != 0 && walker.Threshold != null &&
+                        walker.Threshold.Served(ServiceKind.Air);
+                    walker.Person.dustRecovery = Math.Max(0f, walker.Person.dustRecovery - seconds * (filtered ? 3f : 1f));
                     changed = true;
                 }
                 if (walker.Deployment != Deployment.None)
@@ -790,6 +812,15 @@ namespace ColonyPrototype
                     walker.Goal = InvalidKey;
                     continue;
                 }
+                if (state.battle.active && state.border.moving && state.border.civilian == walker.Person.id &&
+                    !walker.Person.Serving)
+                {
+                    walker.AtAssignment = false;
+                    if (walker.Threshold != null) changed |= LeaveDoor(walker, seconds);
+                    else if (state.border.met) changed |= Move(walker, Landing, seconds, out _);
+                    continue;
+                }
+                if (walker.Person.Striking) continue;
                 if (walker.Delay > 0f)
                 {
                     walker.Delay -= seconds;
@@ -996,7 +1027,7 @@ namespace ColonyPrototype
         internal ColonyPerson DesignerAt(ColonyBuilding office)
         {
             foreach (Walker walker in walkers)
-                if (walker.Person.id == office.designerId && walker.Person.job == ColonyJob.Designer &&
+                if (!walker.Person.Striking && walker.Person.id == office.designerId && walker.Person.job == ColonyJob.Designer &&
                     walker.JobSite == office && walker.AtAssignment && walker.RestSite == null &&
                     walker.Deployment == Deployment.None && walker.Person.insideBuildingId == office.id)
                     return walker.Person;
@@ -1010,7 +1041,7 @@ namespace ColonyPrototype
             int present = 0;
             foreach (Walker walker in walkers)
             {
-                if (walker.Person.job == job && walker.JobSite == site && walker.AtAssignment &&
+                if (!walker.Person.Striking && walker.Person.job == job && walker.JobSite == site && walker.AtAssignment &&
                     walker.Person.insideBuildingId == site.id && walker.Deployment == Deployment.None)
                     present++;
             }
@@ -1018,9 +1049,7 @@ namespace ColonyPrototype
             return present;
         }
 
-        internal int ReadyGarrison => CountWalkers(IsReadyGarrison);
         internal int DeployedGarrison => CountWalkers(walker => walker.Deployment != Deployment.None);
-        internal int SortieCrew => CountWalkers(walker => walker.Deployment == Deployment.Sortie);
         internal int DeployedAt(ColonyBuilding post) =>
             CountWalkers(walker => walker.Deployment != Deployment.None && walker.JobSite == post);
 
@@ -1051,38 +1080,53 @@ namespace ColonyPrototype
             return used;
         }
 
-        internal bool TrySendOnSortie(int count)
+        internal ColonyBuilding PostFor(ColonyPerson person) =>
+            walkers.Find(w => w.Person == person && w.Person.job == ColonyJob.Garrison)?.JobSite;
+
+        private static bool CanLeavePost(Walker w) => w != null && w.Person.Serving && IsReadyGarrison(w) &&
+            w.JobSite != null && w.JobSite.foodStock > 0 && w.Person.wound == 0 &&
+            w.Person.fatigue < 85 && w.Person.morale >= 25;
+
+        internal bool CanDepart(ColonyPerson person) => CanLeavePost(walkers.Find(w => w.Person == person));
+
+        internal void UpdateReadiness()
         {
-            var crew = new List<Walker>(count);
-            foreach (Walker walker in walkers)
+            foreach (Walker w in walkers) w.Person.ready = CanLeavePost(w);
+        }
+
+        internal int Deploy(ColonyPerson person)
+        {
+            Walker w = walkers.Find(a => a.Person == person);
+            ColonyBuilding post = w.JobSite;
+            // Keep at least one serving available for each other guard already cleared for duty.
+            int ready = CountWalkers(a => a.JobSite == post && CanLeavePost(a));
+            int meals = post.foodStock > ready ? 2 : 1;
+            post.foodStock -= meals;
+            Detach(w, Deployment.Battle);
+            person.ready = false;
+            return meals;
+        }
+
+        internal bool ByRiver(float x, float z, float radius)
+        {
+            foreach (long cell in bankCells)
             {
-                if (!IsReadyGarrison(walker))
-                    continue;
-
-                ColonyBuilding post = walker.JobSite;
-                bool shiftAway = walkers.Exists(guard => guard.JobSite == post &&
-                    (IsGuardOnBreak(guard) || guard.ReturningFromRest));
-                if (shiftAway)
-                {
-                    int leaving = 1;
-                    foreach (Walker chosen in crew)
-                    {
-                        if (chosen.JobSite == post)
-                            leaving++;
-                    }
-                    if (WorkersAt(post, ColonyJob.Garrison) - leaving < DutyMinimum(post))
-                        continue;
-                }
-
-                crew.Add(walker);
-                if (crew.Count == count)
-                {
-                    foreach (Walker chosen in crew)
-                        Detach(chosen, Deployment.Sortie);
-                    return true;
-                }
+                float dx = UnpackX(cell) - x, dz = UnpackZ(cell) - z;
+                if (dx * dx + dz * dz <= radius * radius) return true;
             }
             return false;
+        }
+
+        // Reuse the same coarse paths as carriers. Rebuild only when a target or obstruction changes.
+        internal int FieldRevision => routeRevision;
+        internal bool FieldPath(int x, int z, int gx, int gz, List<System.Numerics.Vector2> path)
+        {
+            path.Clear();
+            var survey = new Walker { Cell = Pack(x, z) };
+            if (!PrepareRoute(survey, Pack(gx, gz), field: true)) return false;
+            foreach (long cell in survey.Route)
+                path.Add(new System.Numerics.Vector2(UnpackX(cell), UnpackZ(cell)));
+            return true;
         }
 
         internal void ReleaseFromDuty(ColonyPerson person)
@@ -1099,37 +1143,6 @@ namespace ColonyPrototype
             {
                 if (walker.Deployment == Deployment.Sortie)
                     ReturnToPost(walker);
-            }
-        }
-
-        internal List<ColonyPerson> SendToBattle()
-        {
-            var defenders = new List<ColonyPerson>();
-            foreach (Walker walker in walkers)
-            {
-                if (!IsReadyGarrison(walker))
-                    continue;
-
-                defenders.Add(walker.Person);
-                Detach(walker, Deployment.Battle);
-            }
-            return defenders;
-        }
-
-        internal void ReturnFromBattle(List<ColonyFighter> fighters)
-        {
-            foreach (Walker walker in walkers)
-            {
-                if (walker.Deployment != Deployment.Battle)
-                    continue;
-                ColonyFighter fighter = fighters.Find(unit => !unit.attacker && unit.id == walker.Person.id);
-                if (fighter != null && fighter.health > 0)
-                {
-                    walker.Person.x = fighter.x;
-                    walker.Person.z = fighter.z;
-                    walker.Cell = Pack((int)Math.Round(fighter.x), (int)Math.Round(fighter.z));
-                }
-                ReturnToPost(walker);
             }
         }
 
@@ -1184,7 +1197,7 @@ namespace ColonyPrototype
         }
 
         internal bool IsCombatCellOpen(int x, int z) =>
-            IsInsidePlayable(x, z) && !IsBlocked(Pack(x, z));
+            !IsTerrainOrBuildingBlocked(Pack(x, z)) && !dustCells.Contains(Pack(x, z));
 
         private static bool IsCourier(ColonyJob job) =>
             job == ColonyJob.Courier || job == ColonyJob.IndustryCourier || job == ColonyJob.WaterCourier;
@@ -1325,6 +1338,11 @@ namespace ColonyPrototype
             string previous = site.waterStatus;
             if (walker.Delivery == Delivery.Idle)
             {
+                if (site.Served(ServiceKind.Water))
+                {
+                    site.waterStatus = "Шахта подключена к водопроводу. Носильщик в резерве.";
+                    return site.waterStatus != previous;
+                }
                 if (site.waterStock > ColonyDevelopment.WaterReorder)
                 {
                     site.waterStatus = "Запаса достаточно. Носильщик ждёт следующего рейса.";
@@ -1999,11 +2017,31 @@ namespace ColonyPrototype
             var survey = new Walker { Cell = Landing };
             foreach (ColonyBuilding building in state.buildings)
             {
+                survey.Cell = Landing;
+                survey.Goal = InvalidKey;
                 if (!building.IsComplete || building.assignedWorkers == 0 ||
-                    (building.kind != BuildingKind.Farm && building.kind != BuildingKind.Outpost) ||
+                    (building.kind != BuildingKind.Farm && building.kind != BuildingKind.Outpost &&
+                     building.kind != BuildingKind.Quarry && building.kind != BuildingKind.Foundry &&
+                     building.kind != BuildingKind.Workshop && building.kind != BuildingKind.BrickFactory) ||
                     !PrepareRoute(survey, Index(building), building) || survey.Route.Count < 2)
                     continue;
 
+                // A wet mine can also lose the path between the river and its door.
+                if (building.kind == BuildingKind.Quarry && building.waterCourierAssigned && bankCells.Count > 0)
+                {
+                    var route = new Walker { Cell = survey.Route[survey.Route.Count - 1] };
+                    long bank = InvalidKey;
+                    int distance = int.MaxValue;
+                    foreach (long cell in bankCells)
+                    {
+                        int d = Heuristic(building.x, building.z, UnpackX(cell), UnpackZ(cell));
+                        if (d >= distance || IsBlocked(cell)) continue;
+                        bank = cell;
+                        distance = d;
+                    }
+                    if (bank != InvalidKey && PrepareRoute(route, bank, anyBank: true) && route.Route.Count > 1)
+                        survey = route;
+                }
                 int middle = survey.Route.Count / 2;
                 for (int index = 1; index < survey.Route.Count; index++)
                 {
@@ -2118,7 +2156,7 @@ namespace ColonyPrototype
             occupiedNodes.Clear();
             foreach (Walker walker in walkers)
             {
-                if (walker.Deployment != Deployment.None)
+                if (walker.Deployment != Deployment.None || walker.Person.riding > 0)
                     continue;
                 if (walker.Threshold != null)
                 {
@@ -2181,7 +2219,8 @@ namespace ColonyPrototype
             if (walker.GoalSite != null)
                 return node == walker.ApproachNode;
             long cell = NodeToCell(node);
-            if (walker.Person.job == ColonyJob.Idle && walker.RestSite == null)
+            if (walker.Person.job == ColonyJob.Idle && walker.RestSite == null &&
+                !(state.border.moving && state.border.civilian == walker.Person.id))
             {
                 int distance = Heuristic(UnpackX(cell), UnpackZ(cell), UnpackX(walker.Goal), UnpackZ(walker.Goal));
                 return distance >= 2 && distance <= 4 && cell != Landing && !entranceNodes.Contains(node);
@@ -2273,7 +2312,7 @@ namespace ColonyPrototype
             arrived = site != null && walker.Person.insideBuildingId == site.id;
             if (arrived || (!walker.EscapingDust && !PrepareRoute(walker, goal, site)))
                 return false;
-
+            if (TryBoard(walker, seconds)) return true;
 
             float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
             if (walker.Person.dustRecovery > 0f)
@@ -2418,7 +2457,8 @@ namespace ColonyPrototype
                 state.logistics.trails.Add(new ColonyTrail { x = UnpackX(cell), z = UnpackZ(cell) });
         }
 
-        private bool PrepareRoute(Walker walker, long goal, ColonyBuilding site = null, bool anyBank = false)
+        private bool PrepareRoute(Walker walker, long goal, ColonyBuilding site = null, bool anyBank = false,
+            bool field = false)
         {
             if (site != null)
             {
@@ -2435,7 +2475,7 @@ namespace ColonyPrototype
             walker.Route.Clear();
             walker.Steps.Clear();
             walker.HasRoute = false;
-            if (IsBlocked(goal))
+            if (field ? !IsCombatCellOpen(UnpackX(goal), UnpackZ(goal)) : IsBlocked(goal))
                 return false;
 
             openHeap.Clear();
@@ -2471,20 +2511,23 @@ namespace ColonyPrototype
                 }
 
                 int nextG = gScore[current] + 1;
-                VisitCell(Pack(cx - 1, cz), current, nextG, gx, gz);
-                VisitCell(Pack(cx + 1, cz), current, nextG, gx, gz);
-                VisitCell(Pack(cx, cz - 1), current, nextG, gx, gz);
-                VisitCell(Pack(cx, cz + 1), current, nextG, gx, gz);
+                VisitCell(Pack(cx - 1, cz), current, nextG, gx, gz, field);
+                VisitCell(Pack(cx + 1, cz), current, nextG, gx, gz, field);
+                VisitCell(Pack(cx, cz - 1), current, nextG, gx, gz, field);
+                VisitCell(Pack(cx, cz + 1), current, nextG, gx, gz, field);
             }
 
             return false;
         }
 
-        private void VisitCell(long cell, long from, int nextG, int gx, int gz)
+        private void VisitCell(long cell, long from, int nextG, int gx, int gz, bool field)
         {
             if (gScore.TryGetValue(cell, out int oldG) && nextG >= oldG)
                 return;
-            if (IsTerrainOrBuildingBlocked(cell) || EntersClosure(from, cell))
+            // Blockades divert ordinary deliveries. Field parties still have to reach the objective.
+            if (IsTerrainOrBuildingBlocked(cell) || (field
+                ? dustCells.Contains(cell) && !dustCells.Contains(from)
+                : EntersClosure(from, cell)))
                 return;
 
             gScore[cell] = nextG;

@@ -93,6 +93,7 @@ namespace ColonyPrototype
                 else
                 {
                     if (state.cityShortage > 0) GUILayout.Label(state.cityStatus, danger);
+                    DrawCivilSupport(game, state);
                     DrawResources(state);
                     if (CanSend(game, state))
                         DrawAdjustment(game, $"Гарнизону · {state.garrisonRationLimit}", CommandKind.GarrisonRations,

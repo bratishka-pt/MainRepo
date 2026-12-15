@@ -32,6 +32,7 @@ public class CameraMovement : MonoBehaviour
     public System.Func<Vector3, Vector3, Vector3> ResolveMovement { get; set; }
     public System.Func<Vector3, float> SampleGroundHeight { get; set; }
     public System.Func<bool> CancelMapTool { get; set; }
+    public bool GivingOrders { get; set; }
     public bool InputSuspended { get; set; }
     public bool IsFreelyRotating { get; private set; }
     public bool ConsumedEscapeThisFrame => escapeConsumedFrame == Time.frameCount;
@@ -109,7 +110,7 @@ public class CameraMovement : MonoBehaviour
             StopFreeRotation();
             return;
         }
-        if (!Input.GetMouseButtonDown(1))
+        if (GivingOrders || !Input.GetMouseButtonDown(1))
             return;
 
         if (IsFreelyRotating)
@@ -152,8 +153,8 @@ public class CameraMovement : MonoBehaviour
         Vector3 forward = yawOnly * Vector3.forward;
         Vector3 right = yawOnly * Vector3.right;
 
-        bool raise = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-        bool lower = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+        bool raise = !GivingOrders && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift));
+        bool lower = !GivingOrders && (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl));
         float height = (raise ? 1f : 0f) - (lower ? 1f : 0f);
         Vector3 direction = forward * vertical + right * horizontal + Vector3.up * height;
         if (direction.sqrMagnitude > 1f)

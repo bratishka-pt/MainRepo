@@ -70,7 +70,7 @@ namespace ColonyPrototype
 
     public static class ColonySaveSystem
     {
-        public const int CurrentFormatVersion = 8;
+        public const int CurrentFormatVersion = 10;
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false, true);
 
         public static string SaveDirectory => Path.Combine(Application.persistentDataPath, "ColonySaves");
@@ -216,8 +216,11 @@ namespace ColonyPrototype
 
                 // Version 7 had only brick orders. Keep those intact and grant the missing industrial stock once.
                 if (parsed.saveFormatVersion == 7)
-                {
                     parsed.colonyState.materials = ColonyState.StartingMaterials;
+                if (parsed.saveFormatVersion < 10)
+                {
+                    parsed.colonyState.city = new CityState();
+                    parsed.colonyState.society = new SocietyState();
                     parsed.saveFormatVersion = CurrentFormatVersion;
                 }
 

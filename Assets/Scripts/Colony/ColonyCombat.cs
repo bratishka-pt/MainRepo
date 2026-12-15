@@ -19,6 +19,13 @@ namespace ColonyPrototype
         public float shotZ;
         public float reload;
         public float lane;
+        public int post, meals, hospital, cargo, slot, suppliedUntil;
+        public bool automatic, fleeing, arrived, blocked, carried, admitted, medicSent;
+        public float exposure, recovery, rescueX, rescueZ, stalled;
+        public int lastClinic, incidentShots;
+        public List<FieldTask> orders = new List<FieldTask>();
+        public bool Casualty => !attacker && health <= 35;
+        public FieldTask Current => orders == null || orders.Count == 0 ? null : orders[0];
 
         internal float Reload { get => reload; set => reload = value; }
         internal float Lane { get => lane; set => lane = value; }
@@ -54,33 +61,85 @@ namespace ColonyPrototype
         public float captureTime;
     }
 
-    internal enum BattleResult { Fighting, Repelled, Breach }
+    internal enum BattleResult { Fighting, Repelled, Partial, Breach }
 
-    internal sealed class ColonyCombat
+    public enum FieldAction { Move, Guard, Patrol, Escort, Return, Retreat, Survey, Collect, Disrupt }
+
+    [Serializable]
+    public sealed class FieldTask
     {
-        private const float BattleDuration = 22f;
-        private const float CaptureDuration = 2f;
-        private const float GuardRange = 6f;
-        private const float RaiderRange = 5f;
-        private const float Spacing = 1.15f;
-        private static readonly Vector2[] Directions =
-        {
-            new Vector2(1f, 0f), new Vector2(0.7071f, 0.7071f), new Vector2(0f, 1f),
-            new Vector2(-0.7071f, 0.7071f), new Vector2(-1f, 0f), new Vector2(-0.7071f, -0.7071f),
-            new Vector2(0f, -1f), new Vector2(0.7071f, -0.7071f)
-        };
+        public FieldAction action;
+        public int x, z, target, fromX, fromZ;
+        public bool started, reverse;
+    }
 
+    public enum Incident { Raid, Blockade, Evacuation, Rescue, Convoy, Dispute, Offensive }
+
+    [Serializable]
+    public sealed class Settlement
+    {
+        public int x, z, population = 24, food = 45, ore = 10, industry = 1, tension = 15, cooldown, scoutedUntil;
+        public bool riverside;
+        public int control;
+        public int Radius => Math.Max(4, 5 + industry + population / 10 - control);
+    }
+
+    [Serializable]
+    public sealed class BorderState
+    {
+        public List<Settlement> settlements = new List<Settlement>();
+        public int version, source, unrest, contamination, riverPollution, lastBreaks, relief, outcome;
+        public int request, requested, requestId, partialCount, controlled, suppliesDelivered;
+        public bool autoDefense = true, planned, moving, met, succeeded, storm, retreat;
+        public bool trading;
+        public int tradeFrom, tradeTo, tradeFood, tradeOre;
+        public float tradeX, tradeZ, tradeBlocked;
+        public int x, z, startX, startZ, endX, endZ, civilian, occupation;
+        public float progress, travellerX, travellerZ, contact, waiting, reclaim;
+        public Incident incident;
+        public string report, message;
+        public string Title => incident switch
+        {
+            Incident.Blockade => "Блокада района",
+            Incident.Evacuation => "Эвакуация жителя",
+            Incident.Rescue => "Пропавшая экспедиция",
+            Incident.Convoy => "Сопровождение транспорта",
+            Incident.Dispute => "Спор за территорию",
+            Incident.Offensive => "Наступление на колонию",
+            _ => "Налёт на тропу"
+        };
+        public string Goal => incident switch
+        {
+            Incident.Blockade => "Верните контроль над перекрытым участком.",
+            Incident.Evacuation => "Встретьте жителя у метки и проводите к кораблю.",
+            Incident.Rescue => "Найдите группу у метки и верните к кораблю.",
+            Incident.Convoy => "Проведите транспорт от корабля до метки.",
+            Incident.Dispute => "Закрепите контроль над спорной зоной.",
+            Incident.Offensive => "Сохраните контроль над местом высадки.",
+            _ => "Сохраните проход по тропе."
+        };
+        public bool Escort => incident == Incident.Evacuation || incident == Incident.Rescue || incident == Incident.Convoy;
+    }
+
+    internal sealed partial class ColonyCombat
+    {
         private readonly ColonyState state;
         private readonly ColonyLogistics logistics;
-        private readonly List<int> casualties = new List<int>();
-        private Vector2 objective;
-        private Vector2 approach;
-        private int initialDefenders;
-        private int initialAttackers;
+        private ColonyBattleState Battle => state.battle;
+        private BorderState World => state.border;
+        private const int HomeX = ColonyLogistics.LandingX, HomeZ = ColonyLogistics.LandingZ;
         private int nextRaiderId;
-        private int[] damage = Array.Empty<int>();
-        private float time;
-        private float captureTime;
+        private readonly List<int> casualties = new List<int>();
+        internal IReadOnlyList<int> Casualties => casualties;
+        private static Vector2 Door(ColonyBuilding b) => new Vector2(b.Footprint.EntranceX, b.Footprint.EntranceZ);
+        private static Vector2 Location(ColonyPerson p) => new Vector2(p.x, p.z);
+        private static Vector2 Base => new Vector2(HomeX, HomeZ);
+        private Vector2 Goal => new Vector2(World.x, World.z);
+        private static int Round(float n) => (int)Math.Round(n);
+        private ColonyPerson Person(int id) => state.logistics.people.Find(p => p.id == id);
+        private ColonyFighter Unit(int id) => Battle.fighters.Find(f => f.id == id);
+        private ColonyBuilding Site(int id) => state.buildings.Find(b => b.id == id && b.IsComplete);
+        private bool Open(Vector2 p) => logistics.IsCombatCellOpen(Round(p.X), Round(p.Y));
 
         internal ColonyCombat(ColonyState state, ColonyLogistics logistics)
         {
@@ -88,333 +147,576 @@ namespace ColonyPrototype
             this.logistics = logistics;
         }
 
-        internal ColonyCombatSnapshot CaptureSnapshot() => new ColonyCombatSnapshot
-        {
-            objectiveX = objective.X,
-            objectiveZ = objective.Y,
-            approachX = approach.X,
-            approachZ = approach.Y,
-            initialDefenders = initialDefenders,
-            initialAttackers = initialAttackers,
-            nextRaiderId = nextRaiderId,
-            time = time,
-            captureTime = captureTime
-        };
-
+        internal ColonyCombatSnapshot CaptureSnapshot() => new ColonyCombatSnapshot { nextRaiderId = nextRaiderId };
         internal void RestoreSnapshot(ColonyCombatSnapshot snap)
         {
-            casualties.Clear();
-            if (snap == null)
-                return;
-            objective = new Vector2(snap.objectiveX, snap.objectiveZ);
-            approach = new Vector2(snap.approachX, snap.approachZ);
-            initialDefenders = snap.initialDefenders;
-            initialAttackers = snap.initialAttackers;
-            nextRaiderId = snap.nextRaiderId;
-            time = snap.time;
-            captureTime = snap.captureTime;
-            damage = new int[Math.Max(1, state.battle.fighters.Count)];
+            if (snap != null) nextRaiderId = snap.nextRaiderId;
         }
 
-        internal void Begin(IReadOnlyList<ColonyPerson> defenders)
+        internal void Initialize()
         {
-            ColonyBattleState battle = state.battle;
-            battle.active = true;
-            battle.fighters.Clear();
-            casualties.Clear();
-            time = 0f;
-            captureTime = 0f;
-            approach = SectorDirection(state.incomingSector);
-            Vector2 across = Across(approach);
-            objective = FindObjective();
-            initialDefenders = defenders.Count;
-            initialAttackers = Math.Max(1, (state.raidStrength + 1) / 2);
-            damage = new int[initialDefenders + initialAttackers];
-
-            int protection = state.fortifications[state.incomingSector]
-                + (state.HasResearch(ResearchKind.FortifiedPositions) ? 1 : 0);
-            for (int i = 0; i < defenders.Count; i++)
+            state.border ??= new BorderState();
+            World.settlements ??= new List<Settlement>();
+            if (World.version == 0)
             {
-                ColonyPerson defender = defenders[i];
-                AddFighter(defender.id, false, new Vector2(defender.x, defender.z), 3 + protection,
-                    Lane(i, initialDefenders), approach);
+                // Older saves detached guards for timed sorties and a short-lived battle.
+                logistics.ReturnFromSortie();
+                state.sortieKind = state.sortieEndsAt = 0;
+                foreach (ColonyPerson p in state.logistics.people)
+                {
+                    p.morale = 90f;
+                    if (!p.detached) continue;
+                    ColonyFighter former = Unit(p.id);
+                    if (former != null) { p.x = former.x; p.z = former.z; }
+                    logistics.ReleaseFromDuty(p);
+                }
+                if (Battle.active)
+                {
+                    Battle.active = false;
+                    state.nextRaidTick = state.tick + ColonySimulation.RaidWarningTicks + 1;
+                    state.raidArea.tiles.Clear();
+                    state.eventText = "Старый бой завершён. Бойцы возвращаются в часть.";
+                }
+                Battle.fighters.Clear();
+                World.autoDefense = true;
+                World.version = 1;
+                World.lastBreaks = state.soil.brokenCells.Count;
+                state.medicine = 6;
+                SeedSettlements();
             }
-
-            for (int i = 0; i < initialAttackers; i++)
+            foreach (ColonyFighter f in Battle.fighters)
             {
-                float lane = Lane(i, initialAttackers);
-                Vector2 spawn = objective + approach * (9f + i % 2) + across * lane;
-                AddFighter(--nextRaiderId, true, FindOpenPosition(spawn), 2, lane, -approach);
+                f.orders ??= new List<FieldTask>();
+                nextRaiderId = Math.Min(nextRaiderId, f.id);
             }
-            UpdateCounts();
+            RefreshCounts();
         }
 
-        internal BattleResult Advance(float seconds)
+        private sealed class Route
         {
-            time += seconds;
-            casualties.Clear();
-            List<ColonyFighter> fighters = state.battle.fighters;
-            foreach (ColonyFighter fighter in fighters)
+            internal readonly List<Vector2> steps = new List<Vector2>();
+            internal int revision = -1, index;
+            internal Vector2 destination;
+            internal bool failed;
+        }
+        private readonly Dictionary<int, Route> paths = new Dictionary<int, Route>();
+
+        // Only this cache is transient. Every goal, queue, actor and journey lives in the host snapshot.
+        private bool Travel(int id, ref Vector2 at, Vector2 target, float distance, out bool blocked)
+        {
+            blocked = false;
+            target = new Vector2(Round(target.X), Round(target.Y));
+            if (!paths.TryGetValue(id, out Route route)) paths[id] = route = new Route();
+            if (route.revision != logistics.FieldRevision || route.destination != target)
             {
-                if (fighter.health <= 0)
-                    continue;
-
-                int target = FindTarget(fighter, false);
-                ColonyFighter opponent = target >= 0 ? fighters[target] : null;
-                Move(fighter, opponent, seconds);
+                route.revision = logistics.FieldRevision;
+                route.destination = target;
+                route.index = 0;
+                route.failed = !logistics.FieldPath(Round(at.X), Round(at.Y), Round(target.X), Round(target.Y), route.steps);
+                // A moving escort target may change cells every few frames. Do not recenter on every replan.
+                if (route.steps.Count > 1) route.index = 1;
             }
-
-            Array.Clear(damage, 0, damage.Length);
-            foreach (ColonyFighter fighter in fighters)
+            if (route.failed) { blocked = true; return false; }
+            while (distance > 0 && route.index < route.steps.Count)
             {
-                if (fighter.health <= 0)
-                    continue;
-                fighter.Reload = Math.Max(0f, fighter.Reload - seconds);
-                if (fighter.Reload > 0f)
-                    continue;
-
-                int target = FindTarget(fighter, true);
-                if (target < 0)
-                    continue;
-
-                damage[target]++;
-                fighter.shot++;
-                fighter.shotX = fighters[target].x;
-                fighter.shotZ = fighters[target].z;
-                fighter.facingX = fighter.shotX - fighter.x;
-                fighter.facingZ = fighter.shotZ - fighter.z;
-                fighter.Reload = fighter.attacker ? 1.15f : 0.9f;
+                Vector2 delta = route.steps[route.index] - at;
+                float length = delta.Length();
+                if (length > distance)
+                {
+                    at += delta * (distance / length);
+                    return false;
+                }
+                at = route.steps[route.index++];
+                distance -= length;
             }
-
-            for (int i = 0; i < fighters.Count; i++)
-            {
-                if (damage[i] == 0)
-                    continue;
-                ColonyFighter fighter = fighters[i];
-                fighter.health = Math.Max(0, fighter.health - damage[i]);
-                if (fighter.health == 0 && !fighter.attacker)
-                    casualties.Add(fighter.id);
-            }
-
-            UpdateCounts();
-            if (state.battle.attackersAlive == 0)
-                return BattleResult.Repelled;
-
-            bool raiderOnObjective = fighters.Exists(fighter => NearObjective(fighter, true, 1.65f));
-            bool guardOnObjective = fighters.Exists(fighter => NearObjective(fighter, false, 4f));
-            captureTime = raiderOnObjective && !guardOnObjective ? captureTime + seconds : 0f;
-            if (captureTime >= CaptureDuration)
-                return BattleResult.Breach;
-            if (time >= BattleDuration)
-                return state.battle.defendersAlive > 0 ? BattleResult.Repelled : BattleResult.Breach;
-            return BattleResult.Fighting;
+            return route.index >= route.steps.Count;
         }
 
-        internal IReadOnlyList<int> Casualties => casualties;
-
-        internal void WithdrawDefender(ColonyPerson person)
+        private static readonly Vector2[] offsets =
         {
-            ColonyFighter fighter = state.battle.fighters.Find(f => !f.attacker && f.id == person.id);
-            if (fighter == null || fighter.health <= 0) return;
-            person.x = fighter.x;
-            person.z = fighter.z;
-            state.battle.fighters.Remove(fighter);
-            initialDefenders--;
-            UpdateCounts();
+            Vector2.Zero, Vector2.UnitX, -Vector2.UnitX, Vector2.UnitY, -Vector2.UnitY,
+            new Vector2(1,1), new Vector2(-1,1), new Vector2(1,-1), new Vector2(-1,-1)
+        };
+
+        private Vector2 Nearby(Vector2 point, int slot = 0)
+        {
+            for (int ring = 1; ring <= 5; ring++)
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    Vector2 candidate = point + offsets[(i + slot) % offsets.Length] * ring;
+                    if (Open(candidate)) return candidate;
+                }
+            return point;
+        }
+
+        private bool Walk(ColonyFighter f, Vector2 target, float speed, float dt)
+        {
+            Vector2 start = f.Position, at = start;
+            bool arrived = Travel(f.id, ref at, target, speed * dt * logistics.GetSpeedMultiplier(f.x, f.z), out f.blocked);
+            f.Position = at;
+            if (at != start)
+            {
+                Vector2 direction = Vector2.Normalize(at - start);
+                f.facingX = direction.X;
+                f.facingZ = direction.Y;
+            }
+            return arrived;
+        }
+
+        private static bool Reject(string reason, out string error) { error = reason; return false; }
+
+        internal bool Command(ColonyCommand cmd, out string error)
+        {
+            error = "";
+            if (cmd.kind == CommandKind.AutoDefense)
+            {
+                World.autoDefense = cmd.value != 0;
+                return true;
+            }
+            if (cmd.personIds == null || cmd.personIds.Length == 0 || cmd.personIds.Length > state.population)
+                return Reject("Сначала выберите бойцов.", out error);
+            var ids = new HashSet<int>(cmd.personIds);
+            var crew = state.logistics.people.FindAll(p => p.Serving && ids.Contains(p.id));
+            if (crew.Count != ids.Count) return Reject("Состав изменился. Выберите отделение заново.", out error);
+            if (cmd.kind == CommandKind.SetSquad)
+            {
+                if (cmd.value < 0 || cmd.value > 9) return Reject("Номер отделения от 1 до 9.", out error);
+                foreach (ColonyPerson p in state.logistics.people)
+                    if (ids.Contains(p.id)) p.squad = cmd.value;
+                    else if (p.squad == cmd.value) p.squad = 0;
+                return true;
+            }
+            if (!Enum.IsDefined(typeof(FieldAction), cmd.value))
+                return Reject("Неизвестный приказ.", out error);
+
+            FieldAction action = (FieldAction)cmd.value;
+            bool back = action == FieldAction.Return || action == FieldAction.Retreat;
+            bool mission = action == FieldAction.Survey || action == FieldAction.Collect || action == FieldAction.Disrupt;
+            if (mission)
+            {
+                if (cmd.targetId < 0 || cmd.targetId >= World.settlements.Count)
+                    return Reject("Выберите местное поселение.", out error);
+                Settlement site = World.settlements[cmd.targetId];
+                if (site.cooldown > state.tick) return Reject("Район временно недоступен для вылазок.", out error);
+                cmd.x = site.x;
+                cmd.z = site.z;
+            }
+            else if (action == FieldAction.Escort)
+            {
+                if (cmd.targetId == 0 ? !Battle.active || !World.moving : Person(cmd.targetId) == null || ids.Contains(cmd.targetId))
+                    return Reject("Укажите другого жителя или активную экспедицию.", out error);
+            }
+            else if (!back && (Math.Abs((long)cmd.x) > 100000 || Math.Abs((long)cmd.z) > 100000 ||
+                     !logistics.IsCombatCellOpen(cmd.x, cmd.z)))
+                return Reject("Укажите проходимое место или вход в здание.", out error);
+
+            int issued = 0;
+            foreach (ColonyPerson p in crew)
+            {
+                ColonyFighter f = Unit(p.id);
+                if (f == null && !back && logistics.CanDepart(p)) f = Deploy(p);
+                if (f == null || f.Casualty || (f.fleeing && !back)) continue;
+                if (cmd.append && action != FieldAction.Retreat && (f.orders.Count >= 12 ||
+                    f.orders.Exists(t => t.action == FieldAction.Return || t.action == FieldAction.Retreat ||
+                        t.action == FieldAction.Survey || t.action == FieldAction.Collect || t.action == FieldAction.Disrupt))) continue;
+                f.automatic = false;
+                if (!cmd.append || action == FieldAction.Retreat) f.orders.Clear();
+                f.slot = issued++ % offsets.Length;
+                f.orders.Add(new FieldTask { action = action, x = cmd.x, z = cmd.z, target = cmd.targetId });
+                if (action == FieldAction.Retreat)
+                {
+                    f.fleeing = true;
+                    f.recovery = 0;
+                }
+                f.arrived = false;
+            }
+            if (issued == 0) return Reject("Некому выполнить приказ. Проверьте пайки, здоровье, усталость и очередь.", out error);
+            state.eventText = $"Приказ приняли {issued} из {crew.Count}. Остальные остаются на месте.";
+            RefreshCounts();
+            return true;
+        }
+
+        private ColonyFighter Deploy(ColonyPerson p)
+        {
+            ColonyBuilding post = logistics.PostFor(p);
+            if (post == null) return null;
+            int meals = logistics.Deploy(p);
+            var f = new ColonyFighter { id = p.id, post = post.id, health = 100, x = p.x, z = p.z,
+                meals = meals, facingZ = 1 };
+            Battle.fighters.Add(f);
+            paths.Remove(f.id);
+            return f;
+        }
+
+        internal int ConsumeFieldMeals()
+        {
+            int fed = 0;
+            foreach (ColonyFighter f in Battle.fighters)
+            {
+                if (f.attacker || f.admitted) continue;
+                if (f.meals > 0)
+                {
+                    f.meals--;
+                    fed++;
+                    if (f.meals == 0) f.suppliedUntil = state.tick + ColonySimulation.TicksPerDay - 1;
+                }
+                else if (!f.Casualty) Recall(f);
+            }
+            state.today.basicOut += fed;
+            return fed;
+        }
+
+        private static void Recall(ColonyFighter f)
+        {
+            f.fleeing = true;
+            f.orders.Clear();
+            f.orders.Add(new FieldTask { action = FieldAction.Return });
         }
 
         internal void RemoveDefender(int id)
         {
-            ColonyFighter fighter = state.battle.fighters.Find(unit => !unit.attacker && unit.id == id);
-            if (fighter != null)
+            Battle.fighters.RemoveAll(f => f.id == id);
+            paths.Remove(id);
+            paths.Remove(int.MaxValue - id);
+        }
+
+        private void ReturnCargo(ColonyFighter f)
+        {
+            ColonyBuilding post = Site(f.post);
+            if (post != null) post.foodStock += f.meals;
+            else state.food += f.meals;
+            f.meals = 0;
+            if (f.cargo == 1)
             {
-                fighter.health = 0;
-                UpdateCounts();
+                state.blueprints++;
+                state.today.blueprintsIn++;
+                World.report = "Разведчики доставили чертёж.";
             }
+            else if (f.cargo == 2)
+            {
+                state.food += 5;
+                state.materials += 4;
+                state.today.basicIn += 5;
+                state.today.materialsIn += 4;
+                World.report = "Экспедиция доставила 5 брикетов и 4 стройматериала.";
+            }
+            f.cargo = 0;
         }
 
-        private void AddFighter(int id, bool attacker, Vector2 position, int health, float lane, Vector2 facing)
+        private void CompleteMission(ColonyFighter f, FieldTask task)
         {
-            state.battle.fighters.Add(new ColonyFighter
+            Settlement location = World.settlements[task.target];
+            if (state.tick >= location.cooldown)
             {
-                id = id,
-                attacker = attacker,
-                health = health,
-                Position = position,
-                facingX = facing.X,
-                facingZ = facing.Y,
-                Lane = lane,
-                Reload = Math.Abs(id % 5) * 0.09f
-            });
-        }
-
-        private void Move(ColonyFighter fighter, ColonyFighter enemy, float seconds)
-        {
-            Vector2 position = fighter.Position;
-            Vector2 destination = FormationPoint(fighter);
-            float slopeMult = logistics.GetSpeedMultiplier(position.X, position.Y);
-            float step = seconds * (fighter.attacker ? 2.45f : 3.2f) * slopeMult;
-            Vector2 best = position;
-            float bestScore = PositionScore(fighter, position, destination, enemy);
-            int first = Math.Abs(fighter.id % Directions.Length);
-            for (int i = 0; i < Directions.Length; i++)
-            {
-                Vector2 candidate = Clamp(position + Directions[(first + i) % Directions.Length] * step);
-                if (!CanStand(candidate) || !CanStand(Vector2.Lerp(position, candidate, 0.5f)))
-                    continue;
-                float score = PositionScore(fighter, candidate, destination, enemy);
-                if (score < bestScore - 0.015f)
+                location.cooldown = state.tick + 5;
+                location.scoutedUntil = state.tick + 12;
+                if (task.action == FieldAction.Disrupt)
                 {
-                    best = candidate;
-                    bestScore = score;
+                    World.relief = Math.Min(4, World.relief + 2);
+                    location.tension = Math.Min(100, location.tension + 7);
+                    World.report = "Активность противника на следующий налёт снижена.";
+                }
+                else if (task.action == FieldAction.Collect)
+                {
+                    if (location.food >= 5 && location.ore >= 4)
+                    {
+                        location.food -= 5;
+                        location.ore -= 4;
+                        f.cargo = 2;
+                        World.report = "Груз найден. Доставьте его в часть.";
+                    }
+                    else World.report = "Запасов в районе недостаточно.";
+                }
+                else
+                {
+                    f.cargo = 1;
+                    World.report = "Район изучен. Группа возвращается с чертежом.";
                 }
             }
+            Recall(f);
+        }
 
-            fighter.Position = best;
-            Vector2 facing = enemy != null ? enemy.Position - best : best - position;
-            if (facing.LengthSquared() > 0.001f)
+        private bool StepGuard(ColonyFighter f, ColonyPerson p, float dt)
+        {
+            if (state.soil.DustAt(f.x, f.z)) p.dustRecovery = SilverDust.Recovery;
+            if (f.Casualty) return Treat(f, p, dt);
+            if (f.automatic && !World.autoDefense) { Recall(f); f.automatic = false; }
+            p.fatigue = Math.Min(100, p.fatigue + dt * (f.arrived ? 0.19f : 0.39f));
+            if (p.dustRecovery > 0) p.morale = Math.Max(0, p.morale - dt * 0.3f);
+            if (!f.fleeing && (p.fatigue >= 94 || p.morale <= 15 || f.health <= 50 ||
+                (f.meals == 0 && f.suppliedUntil <= state.tick))) Recall(f);
+            if (f.Current == null) return false;
+            FieldTask task = f.Current;
+            if (!task.started)
             {
-                fighter.facingX = facing.X;
-                fighter.facingZ = facing.Y;
+                task.started = true;
+                task.fromX = Round(f.x);
+                task.fromZ = Round(f.z);
             }
-        }
-
-        private Vector2 FormationPoint(ColonyFighter fighter)
-        {
-            Vector2 lane = Across(approach) * fighter.Lane;
-            if (fighter.attacker)
-                return Clamp(objective + lane * 0.38f);
-            if (state.protectedSector == state.incomingSector)
-                return Clamp(objective - approach * 2f + lane);
-            if (state.protectedSector == 3)
-                return Clamp(objective - approach * 4f + lane);
-            return Clamp(objective - approach * 3f + SectorDirection(state.protectedSector) * 4f + lane);
-        }
-
-        private float PositionScore(ColonyFighter fighter, Vector2 point, Vector2 destination, ColonyFighter enemy)
-        {
-            float score = Vector2.Distance(point, destination) * (fighter.attacker ? 0.85f : 0.48f);
-            if (enemy != null)
+            bool back = task.action == FieldAction.Return || task.action == FieldAction.Retreat;
+            Vector2 point = new Vector2(task.x, task.z);
+            if (back)
             {
-                float range = fighter.attacker ? RaiderRange : GuardRange;
-                float distance = Vector2.Distance(point, enemy.Position);
-                bool clearShot = distance <= range && HasLine(point, enemy.Position);
-                score += Math.Abs(distance - range * 0.78f) * 0.8f;
-                if (clearShot)
+                ColonyBuilding post = Site(f.post);
+                point = post != null ? Door(post) : Base;
+            }
+            else if (task.action == FieldAction.Escort)
+            {
+                ColonyPerson target = Person(task.target);
+                if (task.target == 0 && World.moving && Battle.active)
+                    point = new Vector2(World.travellerX, World.travellerZ);
+                else if (target != null) point = Location(target);
+                else { Recall(f); return false; }
+            }
+            else if (task.action == FieldAction.Patrol && task.reverse)
+                point = new Vector2(task.fromX, task.fromZ);
+
+            float speed = 3.2f * (1f - 0.003f * p.fatigue) * (p.dustRecovery > 0f ? 0.5f : 1f);
+            if (p.wound > 0) speed *= 0.8f;
+            f.arrived = Walk(f, back ? point : Nearby(point, f.slot), speed, dt);
+            if (!f.arrived) return false;
+            if (back)
+            {
+                if (f.health < 100)
                 {
-                    score -= 2f;
-                    if (NearCover(point))
-                        score -= 0.32f;
+                    f.recovery += dt;
+                    if (f.recovery < 12f) return false;
+                    p.wound = 0;
+                }
+                ReturnCargo(f);
+                return true;
+            }
+            if (task.action == FieldAction.Survey || task.action == FieldAction.Collect || task.action == FieldAction.Disrupt)
+                CompleteMission(f, task);
+            else if (f.orders.Count > 1)
+            {
+                f.orders.RemoveAt(0);
+                f.arrived = false;
+            }
+            else if (task.action == FieldAction.Patrol) task.reverse = !task.reverse;
+            else if (task.action == FieldAction.Move) task.action = FieldAction.Guard;
+            return false;
+        }
+
+        private bool Treat(ColonyFighter f, ColonyPerson p, float dt)
+        {
+            ColonyBuilding clinic = Site(f.hospital);
+            if (clinic == null)
+            {
+                float best = float.MaxValue;
+                foreach (ColonyBuilding site in state.buildings)
+                {
+                    if (site.kind != BuildingKind.Hospital || !site.IsComplete ||
+                        logistics.WorkersAt(site, ColonyJob.Doctor) == 0 ||
+                        Battle.fighters.Exists(a => a.hospital == site.id && !a.admitted) ||
+                        Battle.fighters.FindAll(a => a.hospital == site.id).Count >= 3) continue;
+                    float distance = Vector2.DistanceSquared(f.Position, Door(site)) + (site.id == f.lastClinic ? 1000000f : 0f);
+                    if (distance < best) { clinic = site; best = distance; }
+                }
+                if (clinic != null)
+                {
+                    f.hospital = clinic.id;
+                    f.rescueX = Door(clinic).X;
+                    f.rescueZ = Door(clinic).Y;
+                    f.medicSent = true;
+                    paths.Remove(int.MaxValue - f.id);
                 }
             }
-
-            foreach (ColonyFighter other in state.battle.fighters)
+            if (!f.carried && !f.admitted)
             {
-                if (other == fighter || other.health <= 0)
-                    continue;
-                float overlap = Spacing - Vector2.Distance(point, other.Position);
-                if (overlap > 0f)
-                    score += overlap * 2.1f;
+                f.exposure += dt;
+                if (f.exposure > 55) p.wound = 3;
+                if (f.exposure > 125)
+                {
+                    casualties.Add(p.id);
+                    Battle.defenderLosses++;
+                    return true;
+                }
             }
-            return score;
-        }
-
-        private int FindTarget(ColonyFighter fighter, bool forShot)
-        {
-            int target = -1;
-            float range = fighter.attacker ? RaiderRange : GuardRange;
-            float best = forShot ? range * range : float.MaxValue;
-            List<ColonyFighter> fighters = state.battle.fighters;
-            for (int i = 0; i < fighters.Count; i++)
+            if (clinic == null || logistics.WorkersAt(clinic, ColonyJob.Doctor) == 0) return false;
+            if (!f.carried && !f.admitted)
             {
-                ColonyFighter other = fighters[i];
-                if (other.attacker == fighter.attacker || other.health <= 0)
-                    continue;
-
-                float distance = Vector2.DistanceSquared(fighter.Position, other.Position);
-                if (distance >= best || (forShot && !HasLine(fighter.Position, other.Position)))
-                    continue;
-
-                target = i;
-                best = distance;
+                var cart = new Vector2(f.rescueX, f.rescueZ);
+                f.carried = Travel(int.MaxValue - f.id, ref cart, f.Position, dt * 3.6f, out f.blocked);
+                f.rescueX = cart.X;
+                f.rescueZ = cart.Y;
+                if (f.blocked)
+                {
+                    f.lastClinic = f.hospital;
+                    f.hospital = 0;
+                    f.medicSent = false;
+                }
+                return false;
             }
-            return target;
-        }
-
-        private bool HasLine(Vector2 from, Vector2 to)
-        {
-            int samples = (int)Math.Ceiling(Vector2.Distance(from, to) * 3f);
-            for (int i = 1; i < samples; i++)
+            if (!f.admitted)
             {
-                if (!CanStand(Vector2.Lerp(from, to, i / (float)samples)))
-                    return false;
+                if (!Walk(f, Door(clinic), 2.5f, dt)) return false;
+                f.admitted = true;
+                f.carried = f.medicSent = false;
+                f.recovery = 0;
+                ReturnCargo(f);
             }
+            if (f.recovery <= 0)
+            {
+                if (state.medicine < 1) return false;
+                state.medicine--;
+            }
+            f.recovery += dt;
+            if (f.recovery < (p.wound == 3 ? 45 : 28)) return false;
+            p.wound = 0;
+            p.morale = 65;
+            p.fatigue = 25;
+            World.report = $"{p.firstName} {p.lastName} выписан из госпиталя.";
             return true;
         }
 
-        private bool NearCover(Vector2 point) =>
-            !CanStand(point + Vector2.UnitX * 0.8f) || !CanStand(point - Vector2.UnitX * 0.8f)
-            || !CanStand(point + Vector2.UnitY * 0.8f) || !CanStand(point - Vector2.UnitY * 0.8f);
-
-        private Vector2 FindObjective()
+        private void RefreshCounts()
         {
-            List<ColonyTrail> tiles = state.raidArea.tiles;
-            if (tiles.Count == 0)
+            Battle.attackersAlive = Battle.defendersAlive = 0;
+            foreach (ColonyFighter f in Battle.fighters)
             {
-                var landing = new Vector2(ColonyLogistics.LandingX, ColonyLogistics.LandingZ);
-                return FindOpenPosition(landing + approach * 5f);
+                if (f.attacker) Battle.attackersAlive++;
+                else if (!f.Casualty) Battle.defendersAlive++;
             }
-
-            Vector2 sum = Vector2.Zero;
-            foreach (ColonyTrail tile in tiles)
-                sum += new Vector2(tile.x, tile.z);
-            return FindOpenPosition(sum / tiles.Count);
         }
 
-        private Vector2 FindOpenPosition(Vector2 point)
+        private bool Sight(Vector2 start, Vector2 target)
         {
-            point = Clamp(point);
-            if (CanStand(point))
-                return point;
-            for (int radius = 1; radius <= 5; radius++)
+            int steps = (int)Math.Ceiling(Vector2.Distance(start, target) * 2);
+            for (int i = 1; i < steps; i++)
+                if (!Open(Vector2.Lerp(start, target, i / (float)steps))) return false;
+            return true;
+        }
+
+        private int Protection(ColonyFighter f)
+        {
+            if (f.attacker) return 0;
+            foreach (ColonyBuilding site in state.buildings)
+                if (site.IsComplete && site.kind == BuildingKind.Stronghold &&
+                    Vector2.DistanceSquared(f.Position, Door(site)) <= 12.25f)
+                    return state.HasResearch(ResearchKind.FortifiedPositions) ? 10 : 6;
+            return 0;
+        }
+
+        private readonly Dictionary<int, int> damage = new Dictionary<int, int>();
+
+        private void Contacts(float dt)
+        {
+            damage.Clear();
+            foreach (ColonyFighter f in Battle.fighters)
             {
-                foreach (Vector2 direction in Directions)
+                if (f.Casualty || f.fleeing || (f.attacker && World.retreat)) continue;
+                f.reload -= dt;
+                if (f.reload > 0) continue;
+                float best = 30.25f;
+                ColonyFighter target = null;
+                foreach (ColonyFighter other in Battle.fighters)
                 {
-                    Vector2 candidate = Clamp(point + direction * radius);
-                    if (CanStand(candidate))
-                        return candidate;
+                    if (f.attacker == other.attacker || other.Casualty) continue;
+                    float d = Vector2.DistanceSquared(other.Position, f.Position);
+                    if (d > best || !Sight(f.Position, other.Position)) continue;
+                    target = other;
+                    best = d;
+                }
+                if (target == null) continue;
+                ColonyPerson p = f.attacker ? null : Person(f.id);
+                float rate = p == null ? 1f : Math.Clamp(0.65f + p.morale * 0.004f +
+                    Math.Min(20, p.experience) * 0.012f - p.fatigue * 0.003f, 0.5f, 1.3f);
+                f.reload = (f.attacker ? 2.6f : 2.1f) / rate;
+                f.shot++;
+                f.shotX = target.x;
+                f.shotZ = target.z;
+                damage.TryGetValue(target.id, out int sum);
+                damage[target.id] = sum + (f.attacker ? 15 : 18) - Protection(target);
+            }
+            foreach (var hit in damage)
+            {
+                ColonyFighter f = Unit(hit.Key);
+                f.health = Math.Max(1, f.health - hit.Value);
+                if (f.attacker)
+                {
+                    if (f.health <= 1)
+                    {
+                        Battle.attackerLosses++;
+                        paths.Remove(f.id);
+                        Battle.fighters.Remove(f);
+                    }
+                    continue;
+                }
+                ColonyPerson p = Person(f.id);
+                p.wound = f.health <= 15 ? 3 : f.health <= 35 ? 2 : 1;
+                p.morale = Math.Max(0, p.morale - hit.Value * 0.5f);
+                if (f.Casualty)
+                {
+                    foreach (ColonyFighter member in Battle.fighters)
+                    {
+                        if (member.attacker || member.Casualty) continue;
+                        ColonyPerson peer = Person(member.id);
+                        if (peer != null && p.squad > 0 && p.squad == peer.squad)
+                            peer.morale = Math.Max(0, peer.morale - 12);
+                    }
+                    f.orders.Clear();
+                    f.recovery = 0;
+                    f.automatic = false;
+                    paths.Remove(f.id);
                 }
             }
-            return new Vector2(ColonyLogistics.LandingX, ColonyLogistics.LandingZ);
         }
 
-        private void UpdateCounts()
+        internal BattleResult Advance(float dt)
         {
-            ColonyBattleState battle = state.battle;
-            battle.defendersAlive = 0;
-            battle.attackersAlive = 0;
-            foreach (ColonyFighter fighter in battle.fighters)
+            casualties.Clear();
+            if (Battle.active && World.autoDefense && !World.retreat)
             {
-                if (fighter.health <= 0)
-                    continue;
-                if (fighter.attacker)
-                    battle.attackersAlive++;
-                else
-                    battle.defendersAlive++;
+                int slot = 0;
+                foreach (ColonyPerson p in state.logistics.people)
+                {
+                    if (!p.Serving || p.squad != 0 || p.detached || !logistics.CanDepart(p)) continue;
+                    ColonyFighter f = Deploy(p);
+                    if (f == null) continue;
+                    f.slot = slot++ % offsets.Length;
+                    f.automatic = true;
+                    f.orders.Add(new FieldTask { action = World.moving ? FieldAction.Escort : FieldAction.Guard, x = World.x, z = World.z });
+                }
             }
-            battle.defenderLosses = initialDefenders - battle.defendersAlive;
-            battle.attackerLosses = initialAttackers - battle.attackersAlive;
+            for (int i = Battle.fighters.Count - 1; i >= 0; i--)
+            {
+                ColonyFighter f = Battle.fighters[i];
+                if (f.attacker)
+                {
+                    if (StepOpponent(f, dt))
+                    {
+                        paths.Remove(f.id);
+                        Battle.fighters.RemoveAt(i);
+                    }
+                    continue;
+                }
+                ColonyPerson p = Person(f.id);
+                if (p == null) { RemoveDefender(f.id); continue; }
+                bool done = StepGuard(f, p, dt);
+                p.x = f.x;
+                p.z = f.z;
+                if (!done) continue;
+                if (!casualties.Contains(p.id)) logistics.ReleaseFromDuty(p);
+                RemoveDefender(f.id);
+            }
+            if (!Battle.active && World.controlled < 0)
+            {
+                Vector2 district = new Vector2(World.startX, World.startZ);
+                bool present = Battle.fighters.Exists(f => !f.attacker && !f.Casualty &&
+                    !f.fleeing && Vector2.DistanceSquared(f.Position, district) <= 16);
+                World.reclaim = present ? World.reclaim + dt : 0;
+                if (World.reclaim >= 15)
+                {
+                    World.controlled = 1;
+                    World.occupation = Math.Max(-12, World.occupation - 4);
+                    World.reclaim = 0;
+                    World.report = "Колония вернула контроль. Строительство возобновлено.";
+                }
+            }
+            if (Battle.active && !World.retreat && !World.storm) Contacts(dt);
+            RefreshCounts();
+            return Battle.active ? ResolveIncident(dt) : BattleResult.Fighting;
         }
-
-        private bool NearObjective(ColonyFighter fighter, bool attacker, float radius) =>
-            fighter.health > 0 && fighter.attacker == attacker && Vector2.DistanceSquared(fighter.Position, objective) <= radius * radius;
-
-        private bool CanStand(Vector2 point) => logistics.IsCombatCellOpen((int)Math.Round(point.X), (int)Math.Round(point.Y));
-        private static Vector2 Across(Vector2 direction) => new Vector2(-direction.Y, direction.X);
-        private static float Lane(int index, int count) => (index - (count - 1) * 0.5f) * 1.55f;
-        private Vector2 Clamp(Vector2 point) => logistics.IsInsidePlayable((int)Math.Round(point.X), (int)Math.Round(point.Y))
-            ? point
-            : Vector2.Clamp(point, Vector2.Zero, new Vector2(ColonySimulation.MapSize - 1));
-        private static Vector2 SectorDirection(int sector) => sector == 0 ? Vector2.UnitY : sector == 1 ? Vector2.UnitX : -Vector2.UnitX;
     }
 }

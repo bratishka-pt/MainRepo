@@ -13,7 +13,7 @@ namespace ColonyPrototype
     public sealed class ColonyLanSession : IDisposable
     {
         private const int HeaderSize = 4;
-        private const int MaxFrameBytes = 512 * 1024;
+        private const int MaxFrameBytes = 2 * 1024 * 1024;
         private const int MaxQueuedMessages = 32;
         private const int MaxStatusMessages = 16;
         private const int IoTimeoutMs = 3000;
