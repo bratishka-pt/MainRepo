@@ -50,6 +50,7 @@ namespace ColonyPrototype
                 return p.insideBuildingId == 0 ? "В пути" : "Ждёт паёк";
             }
             if (f.admitted) return f.recovery > 0 ? "Лечение" : "Нужны врач и комплект";
+            if (f.Current?.hesitation > 0) return $"Медлит · {f.Current.hesitation:0.0} с";
             if (f.blocked) return "Нет пути";
             if (f.fleeing && !f.Casualty) return "Отступает";
             if (f.carried) return "Эвакуация";
@@ -62,6 +63,7 @@ namespace ColonyPrototype
         private void DrawServiceRecord(ColonyRuntime game, ColonyPerson p)
         {
             ColonyFighter unit = game.State.battle.fighters.Find(f => f.id == p.id);
+            GUILayout.Label($"{(p.militiaVolunteer ? "Доброволец ополчения" : "Мобилизован из резерва")} · скорость по приказу {game.State.army.OrderSpeed(p.militiaVolunteer)}%", body);
             GUILayout.Label($"{(p.squad == 0 ? "Без отряда" : "Отряд " + p.squad)} · {p.Condition} · опыт {p.experience}", body);
             GUILayout.Label($"Дух {p.morale:0}% · усталость {p.fatigue:0}% · {FieldStatus(p, unit)}", p.wound > 0 ? alert : quiet);
             if (unit != null) GUILayout.Label($"Здоровье {unit.health}% · с собой {unit.meals} брик.", body);

@@ -20,7 +20,7 @@ namespace ColonyPrototype
         FieldOrder, SetSquad, AutoDefense, RequestSupport, AnswerSupport, PackMedicine,
         LayLine, RemoveLine, MaintainLine, SwitchLine, ChangeLaw, Negotiate, SetPriority,
         ManageHabitat, SetProduction, SetDepotPolicy, CouncilProposal, CouncilResponse, DepartmentFund,
-        CouncilSeat, SetInitiative
+        CouncilSeat, SetInitiative, SetArmyPolicy
     }
 
     [Serializable]
@@ -185,6 +185,7 @@ namespace ColonyPrototype
     public sealed class ColonyState
     {
         public FrontierState frontier = new FrontierState();
+        public ArmyState army = new ArmyState();
         public CityState city = new CityState();
         public SocietyState society = new SocietyState();
         public int tick;
@@ -354,6 +355,7 @@ namespace ColonyPrototype
             IColonyTerrainQuery terrain = null)
         {
             this.terrain = terrain;
+            State.army.seed = growthRandom.Next(1, int.MaxValue);
             logistics = new ColonyLogistics(State, firstNames, lastNames, terrain);
             combat = new ColonyCombat(State, logistics);
             combat.Initialize();
@@ -429,6 +431,8 @@ namespace ColonyPrototype
         {
             this.terrain = terrain;
             State = restoredState;
+            State.army ??= new ArmyState();
+            if (State.army.seed == 0) State.army.seed = growthRandom.Next(1, int.MaxValue);
             State.frontier ??= new FrontierState();
             State.frontier.Restore(State);
             State.city ??= new CityState();
@@ -491,6 +495,9 @@ namespace ColonyPrototype
             bool applied;
             switch (command.kind)
             {
+                case CommandKind.SetArmyPolicy:
+                    applied = SetArmyPolicy(command.targetId, command.value, out error);
+                    break;
                 case CommandKind.ManageHabitat:
                 case CommandKind.SetProduction:
                 case CommandKind.SetDepotPolicy:
@@ -615,6 +622,7 @@ namespace ColonyPrototype
                 if (State.population > 0)
                 {
                     CivicDay();
+                    ArmyDay();
                     CouncilDay();
                 }
             }
@@ -688,6 +696,7 @@ namespace ColonyPrototype
                     return role == ColonyRole.Civilian || role == ColonyRole.Solo;
                 case CommandKind.Mobilize:
                 case CommandKind.Discharge:
+                case CommandKind.SetArmyPolicy:
                 case CommandKind.FieldOrder:
                 case CommandKind.SetInitiative:
                 case CommandKind.SetSquad:
@@ -912,6 +921,7 @@ namespace ColonyPrototype
                     if (person.detached || person.wound > 0) continue;
                     person.squad = 0;
                     person.ready = false;
+                    person.militiaVolunteer = false;
                     person.service = ServiceStatus.Reserve;
                 }
                 else continue;

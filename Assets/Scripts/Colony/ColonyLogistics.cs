@@ -38,6 +38,7 @@ namespace ColonyPrototype
         public float z;
         public ColonyJob job;
         public ServiceStatus service;
+        public bool militiaVolunteer;
         public ColonyJob civilianJob;
         public bool Serving => service == ServiceStatus.Active;
         public string Profession => (service == ServiceStatus.Civilian ? job : civilianJob) switch

@@ -398,6 +398,8 @@ namespace ColonyPrototype
                     text += (text.Length == 0 ? "" : "\n") + "Запрос гарнизона · откройте «Ресурсы и снабжение»";
                 if (state.society.refusing > 0 || state.society.crisisUntil > state.tick)
                     text += (text.Length == 0 ? "" : "\n") + $"Общество · отказались работать {state.society.refusing} чел.";
+                if (state.army.lastRiotTick > 0 && state.tick - state.army.lastRiotTick < ColonySimulation.TicksPerDay)
+                    text += (text.Length == 0 ? "" : "\n") + "Погром в городе · разграблен склад корабля";
                 if (state.city.repairsDue > 0)
                     text += (text.Length == 0 ? "" : "\n") + $"Отключено из-за износа · {state.city.repairsDue}";
                 if (state.frontier.proposal > 0)
@@ -730,6 +732,8 @@ namespace ColonyPrototype
                 GUILayout.Label($"Потери · гарнизон {state.battle.defenderLosses} · нападающие {state.battle.attackerLosses}", quiet);
             GUILayout.Space(5f);
             GUILayout.Label("Гарнизон", heading);
+            if (game.Role != ColonyRole.Civilian && GUILayout.Button("Устройство армии", button))
+                pendingAction = () => OpenCity(game, ArmyPage);
 
             GUILayout.Label($"На постах {state.garrisonWorkersPresent}/{state.garrisonWorkers} · готовы к бою {state.garrisonReady}", body);
             if (!state.ended && !state.battle.active && state.restCapacity > 0 && state.garrisonWorkers > 0)
@@ -949,6 +953,8 @@ namespace ColonyPrototype
                 GUILayout.Label("Снижает потери здоровья у защитников в радиусе 3,5 клетки от входа.", body);
             if (building.kind == BuildingKind.Outpost && building.IsComplete && game.Role != ColonyRole.Civilian)
             {
+                if (GUILayout.Button("Устройство армии", button, GUILayout.Height(36f)))
+                    pendingAction = () => OpenCity(game, ArmyPage);
                 if (GUILayout.Button("Мобилизация резерва", button, GUILayout.Height(36f), GUILayout.ExpandWidth(true)))
                     pendingAction = () => OpenRoster(game, CommandKind.Mobilize, building.id);
                 if (GUILayout.Button("Военнослужащие", button, GUILayout.Height(36f), GUILayout.ExpandWidth(true)))

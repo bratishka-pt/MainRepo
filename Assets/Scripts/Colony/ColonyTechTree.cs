@@ -9,7 +9,8 @@ namespace ColonyPrototype
         private bool centerTech = true;
         private float treeScale = 1f;
         private Vector2 infoScroll, networkScroll, networkList, politicsScroll, factionScroll;
-        private static readonly string[] CityTabs = { "Исследования", "Сети", "Общество", "Биосфера", "Снабжение", "Стратегия" };
+        private const int ArmyPage = 6;
+        private static readonly string[] CityTabs = { "Исследования", "Сети", "Общество", "Биосфера", "Снабжение", "Стратегия", "Устройство армии" };
 
         private void OpenCity(ColonyRuntime game, int tab, ResearchKind? focus = null)
         {
@@ -37,18 +38,23 @@ namespace ColonyPrototype
 
         private static readonly string[] CityHints = {
             "Чертежи и дерево исследований", "Линии, транспорт и ремонт", "Лояльность групп, законы и условия жизни",
-            "Прогноз погоды и питомники", "Склады, грузы и производство", "Бюджеты и совместные решения"
+            "Прогноз погоды и питомники", "Склады, грузы и производство", "Бюджеты и совместные решения",
+            "Устройство армии · ополчение, профессионалы и снабжение"
         };
 
         private void CityNavigation(ColonyRuntime game, ColonyState state, Rect row, bool inWindow)
         {
-            float step = row.width / CityTabs.Length;
-            for (int i = 0; i < CityTabs.Length; i++)
+            bool military = game.Role != ColonyRole.Civilian;
+            int count = military ? CityTabs.Length : ArmyPage;
+            float extra = military && row.width >= 720 ? 38 : 0;
+            float step = (row.width - extra) / count;
+            for (int i = 0; i < count; i++)
             {
                 int tab = i;
-                Rect item = new Rect(row.x + step * i, row.y, step - 3, row.height);
+                Rect item = new Rect(row.x + step * i, row.y, step - 3 + (i == ArmyPage ? extra : 0), row.height);
                 bool pending = i == 5 && state.frontier.proposal > 0;
-                if (GUI.Button(item, new GUIContent(CityTabs[i], pending ? "Ожидает решения второго игрока" : CityHints[i]), splitButton))
+                string label = i == ArmyPage && extra == 0 ? "Армия" : CityTabs[i];
+                if (GUI.Button(item, new GUIContent(label, pending ? "Ожидает решения второго игрока" : CityHints[i]), splitButton))
                     pendingAction = () => OpenCity(game, tab);
                 if (inWindow && cityPage == i)
                     Fill(new Rect(item.x, item.yMax, item.width, 3), Green);
@@ -72,12 +78,14 @@ namespace ColonyPrototype
             if (cityPage == 0) DrawTree(game, state, content);
             else if (cityPage == 1) DrawNetworks(game, state, content);
             else if (cityPage == 2) DrawSociety(game, state, content);
+            else if (cityPage == ArmyPage) DrawArmy(game, state, content);
             else DrawFrontier(game, state, content);
             string hint = cityPage == 0 ? "Выберите проект. Зелёный · готово     Голубой · можно начать     Жёлтый · выполняется     Серый · недоступно"
                 : cityPage == 1 ? "Соединение у входов. Пересечение линий не образует узел. Перегруженный участок можно обойти второй веткой."
                 : cityPage == 3 ? "В питомнике сначала выберите пару. После двух суток кормления можно получать пользу от стада."
                 : cityPage == 4 ? "Для заказов доступны запасы корабля. Груз на предприятиях, в пути и в резерве учитывается отдельно."
                 : cityPage == 5 ? "На ответ есть двое суток. После выбора курса выполняйте условия три дня подряд. Игра продолжится."
+                : cityPage == ArmyPage ? "Изменения вступят в силу в начале следующих суток. Лимит обычных пайков устанавливает администрация."
                 : "Группа показывает лояльность её участников. При принятии закона вы увидите прогноз для всех групп.";
             GUI.Label(new Rect(14, h - 35, w - 28, 31), string.IsNullOrEmpty(game.Status) ? hint : game.Status,
                 string.IsNullOrEmpty(game.Status) ? quiet : alert);

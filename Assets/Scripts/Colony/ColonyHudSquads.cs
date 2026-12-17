@@ -262,6 +262,8 @@ namespace ColonyPrototype
                 if (GUILayout.Button((chosen ? "✓ " : "") + $"[{squad}] {p.firstName} {p.lastName}", button))
                     pendingAction = () => game.SelectMember(p.id);
                 string initiative = p.initiative < 0 ? "строго" : p.initiative > 0 ? "свободно" : "обычно";
+                if (p.militiaVolunteer)
+                    GUILayout.Label($"Ополчение · скорость по приказу {state.army.OrderSpeed(true)}%", state.army.Hesitates(p) ? alert : positive);
                 GUILayout.Label($"{FieldStatus(p, f)} · {p.Condition} · {initiative}", ColonyRuntime.CanOrder(p, f) ? quiet : alert);
             }
         }
