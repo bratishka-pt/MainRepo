@@ -39,7 +39,8 @@ public static class ColonySectorVerification
         Check(Order(military, CommandKind.Mobilize, courier, ids[1], ids[1]), "Mobilize by ID");
         Check(people.Count(p => p.Serving) == 2 && unit.assignedWorkers == 2 &&
             people.All(p => p.Serving == (p.job == ColonyJob.Garrison)), "Only selected people staff the unit");
-        Check(Order(civil, CommandKind.EnlistReserve, ids), "Repeated enlistment");
+        Check(!Order(civil, CommandKind.EnlistReserve, ids) && people.Count(p => p.service == ServiceStatus.Reserve) == 5,
+            "Already enlisted residents cannot join the reserve twice");
         Check(people.Single(p => p.id == ids[1]).Serving, "Civilian cannot demote active personnel");
         Check(!Order(civil, CommandKind.Discharge, courier), "Discharge requires military permission");
         Check(Order(military, CommandKind.Discharge, courier), "Discharge to reserve");

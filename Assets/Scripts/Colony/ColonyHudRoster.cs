@@ -128,7 +128,8 @@ namespace ColonyPrototype
                 bool namesake = namesakes.Contains((person.lastName, person.firstName));
                 string name = $"{person.lastName} {person.firstName}" + (namesake ? $" · №{person.id}" : "");
                 GUI.Label(new Rect(10, y + 6, split - 12, 23), name, body);
-                GUI.Label(new Rect(split, y + 6, contentWidth - split, 23), person.Profession, body);
+                string profession = person.militiaVolunteer ? "Ополчение · " + person.Profession : person.Profession;
+                GUI.Label(new Rect(split, y + 6, contentWidth - split, 23), profession, body);
             }
             if (rows.Count == 0)
                 GUI.Label(new Rect(0, 0, contentWidth, viewport.height),

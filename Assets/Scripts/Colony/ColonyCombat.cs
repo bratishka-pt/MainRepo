@@ -71,6 +71,7 @@ namespace ColonyPrototype
         public FieldAction action;
         public int x, z, target, fromX, fromZ;
         public bool started, reverse, pinned;
+        public float hesitation;
     }
 
     public enum Incident { Raid, Blockade, Evacuation, Rescue, Convoy, Dispute, Offensive }
@@ -538,19 +539,27 @@ namespace ColonyPrototype
             if (state.soil.DustAt(f.x, f.z)) p.dustRecovery = SilverDust.Recovery;
             if (f.Casualty) return Treat(f, p, dt);
             if (f.automatic && !World.autoDefense) { Recall(f); f.automatic = false; }
-            p.fatigue = Math.Min(100, p.fatigue + dt * (f.arrived ? 0.19f : 0.39f));
+            p.fatigue = Math.Min(100, p.fatigue + dt * (f.arrived ? 0.19f : 0.39f) * state.army.FatiguePercent / 100f);
             if (p.dustRecovery > 0) p.morale = Math.Max(0, p.morale - dt * 0.3f);
             if (!f.fleeing && (p.fatigue >= 94 || p.morale <= 15 || f.health <= 50 ||
                 (f.meals == 0 && f.suppliedUntil <= state.tick))) Recall(f);
             if (f.Current == null) return false;
             FieldTask task = f.Current;
+            bool back = task.action == FieldAction.Return || task.action == FieldAction.Retreat;
             if (!task.started)
             {
                 task.started = true;
                 task.fromX = Round(f.x);
                 task.fromZ = Round(f.z);
+                if (!back && state.army.Hesitates(p)) task.hesitation = 1.5f;
             }
-            bool back = task.action == FieldAction.Return || task.action == FieldAction.Retreat;
+            if (!back && task.hesitation > 0)
+            {
+                float wait = Math.Min(task.hesitation, dt);
+                task.hesitation -= wait;
+                dt -= wait;
+                if (dt <= 0) return false;
+            }
             Vector2 point = new Vector2(task.x, task.z);
             if (back)
             {
@@ -569,6 +578,7 @@ namespace ColonyPrototype
                 point = new Vector2(task.fromX, task.fromZ);
 
             float speed = 3.2f * (1f - 0.003f * p.fatigue) * (p.dustRecovery > 0f ? 0.5f : 1f);
+            if (!back) speed *= state.army.OrderSpeed(p.militiaVolunteer) / 100f;
             if (p.wound > 0) speed *= 0.8f;
             Vector2 destination = back ? point : OrderedDestination(f, p, task, point);
             f.arrived = Walk(f, destination, speed, dt);
@@ -694,11 +704,12 @@ namespace ColonyPrototype
         private int Protection(ColonyFighter f)
         {
             if (f.attacker) return 0;
+            int armor = state.army.Armor;
             foreach (ColonyBuilding site in state.buildings)
                 if (site.IsComplete && site.kind == BuildingKind.Stronghold &&
                     Vector2.DistanceSquared(f.Position, Door(site)) <= 12.25f)
-                    return state.HasResearch(ResearchKind.FortifiedPositions) ? 10 : 6;
-            return 0;
+                    return armor + (state.HasResearch(ResearchKind.FortifiedPositions) ? 10 : 6);
+            return armor;
         }
 
         private readonly Dictionary<int, int> damage = new Dictionary<int, int>();

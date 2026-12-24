@@ -18,7 +18,7 @@ namespace ColonyPrototype
         };
         internal static readonly string[] Programs = { "Восстановить растительность", "Поддержать семьи", "Организовать дежурства", "Выделить транспорт" };
         internal static readonly string[] ProgramText = { "+6 к восстановлению флоры в каждом районе за сутки. Нужна полевая биология.",
-            "+2 к довольству ежедневно.", "Боевой дух восстанавливается быстрее.", "Скорость грузовиков и автобусов +25%." };
+            "+2 к довольству ежедневно.", "Боевой дух восстанавливается быстрее. Риск погрома ниже на 10 п. п.", "Скорость грузовиков и автобусов +25%." };
         internal static readonly string[] Branches = { "Администрация", "Гарнизон" };
         internal static int Until(FrontierState f, int program) => program == 0 ? f.civicUntil :
             program == 1 ? f.reliefUntil : program == 2 ? f.guardUntil : f.logisticsUntil;
