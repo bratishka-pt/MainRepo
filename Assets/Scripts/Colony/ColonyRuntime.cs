@@ -87,8 +87,17 @@ namespace ColonyPrototype
         internal bool InternetWaiting => onlineInvite != null && !internetReady;
         internal bool InternetHost => onlineInvite != null && mode == Mode.Host;
         internal bool InternetFinished { get; private set; }
+        internal bool RoomRegistered { get; private set; }
+        internal string NetworkName => PublicRoom.Code != null ? "Интернет открыт" : onlineInvite?.LocalRoom == true ? "Комната" : "Интернет";
         internal bool InternetSyncing => peerId != 0 && !internetReady && onlineInvite != null;
         internal ColonyInvite OnlineInvite => onlineInvite;
+        internal ColonyPublicRoom PublicRoom { get; } = new ColonyPublicRoom();
+
+        internal void OpenPublicRoom()
+        {
+            if (InternetHost && RoomRegistered && InternetWaiting && onlineInvite.LocalRoom)
+                PublicRoom.Open(onlineInvite);
+        }
         public bool IsPlacing { get; private set; }
         public bool IsDemolishing { get; private set; }
         public TerraformMode ActiveTerraform { get; private set; }
@@ -175,6 +184,18 @@ namespace ColonyPrototype
             }
         }
 
+        internal void HostRoom(string address, ColonyRole hostRole)
+        {
+            try
+            {
+                HostSession(ColonyRoom.Port, hostRole, ColonyRoom.Create(address));
+            }
+            catch (Exception error) when (error is ArgumentException || error is System.Security.Cryptography.CryptographicException)
+            {
+                Status = "Не удалось создать комнату. " + error.Message;
+            }
+        }
+
         private void HostSession(int port, ColonyRole hostRole, ColonyInvite invite)
         {
             if (hostRole != ColonyRole.Civilian && hostRole != ColonyRole.Military) return;
@@ -184,7 +205,8 @@ namespace ColonyPrototype
                 onlineInvite = invite;
                 lan = ColonyLanSession.Host(port, invite);
                 CreateSimulation();
-                Status = invite == null ? $"Ожидаем второго игрока на порту {port}." : "Ожидаем второго игрока.";
+                Status = invite == null ? $"Ожидаем второго игрока на порту {port}." :
+                    invite.LocalRoom ? "Регистрация на локальном сервере…" : "Ожидаем второго игрока.";
             }
             catch (Exception error) when (error is SocketException || error is ArgumentException ||
                                           error is InvalidOperationException || error is NotSupportedException)
@@ -221,6 +243,7 @@ namespace ColonyPrototype
 
         public void Leave()
         {
+            PublicRoom.Dispose();
             NetworkLayer = -1;
             StopOrders();
             hud.CancelLookup();
@@ -231,6 +254,7 @@ namespace ColonyPrototype
             peerId = 0;
             onlineInvite = null;
             InternetFinished = false;
+            RoomRegistered = false;
             internetReady = false;
             syncDeadline = 0;
             worldRevision = 0;
@@ -705,6 +729,7 @@ namespace ColonyPrototype
         private void Update()
         {
             hud.PollLookup();
+            PublicRoom.Poll(onlineInvite);
             PollSession();
             if (InternetWaiting && !IsEscapeMenuOpen)
             {
@@ -824,6 +849,7 @@ namespace ColonyPrototype
             if (onlineInvite != null)
             {
                 InternetFinished = lan.Finished;
+                RoomRegistered = lan.RoomRegistered;
                 int current = lan.ActiveConnection;
                 if (peerId != current)
                 {
@@ -1147,6 +1173,7 @@ namespace ColonyPrototype
 
         private void OnDestroy()
         {
+            PublicRoom.Dispose();
             hud.CancelLookup();
             lan?.Dispose();
             glassweavers?.Reset();

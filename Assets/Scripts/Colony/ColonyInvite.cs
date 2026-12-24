@@ -16,16 +16,22 @@ namespace ColonyPrototype
         internal readonly int Port;
         internal readonly byte[] Key;
         internal readonly bool Tailscale;
+        internal readonly string RoomCode;
+        internal bool LocalRoom => RoomCode != null;
+        internal readonly byte[] PortalTicket;
+        internal bool ViaPortal => PortalTicket != null;
         internal readonly IPAddress BindAddress;
         internal AddressFamily Family => BindAddress.AddressFamily;
         internal string Endpoint => Family == AddressFamily.InterNetworkV6 ? $"[{Host}]:{Port}" : $"{Host}:{Port}";
 
-        private ColonyInvite(string host, int port, byte[] key, bool tailscale)
+        private ColonyInvite(string host, int port, byte[] key, bool tailscale, string roomCode = null, byte[] portalTicket = null)
         {
             Host = host;
             Port = port;
             Key = key;
             Tailscale = tailscale;
+            RoomCode = roomCode;
+            PortalTicket = portalTicket;
             IPAddress.TryParse(host, out IPAddress ip);
             BindAddress = tailscale ? ip : ip?.AddressFamily == AddressFamily.InterNetworkV6 ?
                 IPAddress.IPv6Any : IPAddress.Any;
@@ -73,8 +79,55 @@ namespace ColonyPrototype
             return new ColonyInvite(host, port, key, tailscale);
         }
 
+        internal static ColonyInvite Local(string host, byte[] key, string roomCode) =>
+            new ColonyInvite(host, ColonyRoom.Port, key, false, roomCode);
+
+        internal static bool ValidSlug(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length < 2 || name.Length > 63 ||
+                name[0] == '-' || name[name.Length - 1] == '-') return false;
+            foreach (char c in name)
+                if (c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) return false;
+            return true;
+        }
+
+        // The temporary address and the access ticket are replaced on every opening.
+        // Never send the invitation itself in a URL, a log, or the portal control pipe.
+        internal static string PortalCode(string slug, byte[] roomKey, byte[] ticket)
+        {
+            if (!ValidSlug(slug)) return null;
+            byte[] data = new byte[48];
+            Buffer.BlockCopy(roomKey, 0, data, 0, 32);
+            Buffer.BlockCopy(ticket, 0, data, 32, 16);
+            return "ARG2." + slug + "." + Convert.ToBase64String(data).Replace('+', '-').Replace('/', '_');
+        }
+
+        internal static bool TryPortal(string code, out ColonyInvite invite)
+        {
+            invite = null;
+            if (string.IsNullOrWhiteSpace(code) || code.Length > MaxLength) return false;
+            string[] fields = code.Trim().Split('.');
+            if (fields.Length != 3 || fields[0] != "ARG2" || !ValidSlug(fields[1]) || fields[2].Length != 64)
+                return false;
+            try
+            {
+                byte[] data = Convert.FromBase64String(fields[2].Replace('-', '+').Replace('_', '/'));
+                if (data.Length != 48) return false;
+                var key = new byte[32];
+                var ticket = new byte[16];
+                Buffer.BlockCopy(data, 0, key, 0, 32);
+                Buffer.BlockCopy(data, 32, ticket, 0, 16);
+                if (PortalCode(fields[1], key, ticket) != code.Trim()) return false;
+                invite = new ColonyInvite(fields[1] + ".trycloudflare.com", 443, key, false, null, ticket);
+                return true;
+            }
+            catch (FormatException) { return false; }
+        }
+
         internal string Encode()
         {
+            if (LocalRoom) return RoomCode;
+            if (ViaPortal) return PortalCode(Host.Split('.')[0], Key, PortalTicket);
             string token = Convert.ToBase64String(Key).TrimEnd('=').Replace('+', '-').Replace('/', '_');
             return string.Join("|", Prefix, Tailscale ? "T" : "D", Host, Port.ToString(CultureInfo.InvariantCulture), token);
         }
@@ -83,6 +136,7 @@ namespace ColonyPrototype
         {
             invite = null;
             if (string.IsNullOrWhiteSpace(code) || code.Length > MaxLength) return false;
+            if (TryPortal(code, out invite)) return true;
             string[] fields = code.Trim().Split('|');
             if (fields.Length != 5 || fields[0] != Prefix || (fields[1] != "T" && fields[1] != "D") ||
                 !ValidHost(fields[2], fields[1] == "T") || fields[4].Length != 43 ||

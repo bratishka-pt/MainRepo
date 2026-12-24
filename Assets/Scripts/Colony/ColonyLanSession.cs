@@ -28,6 +28,16 @@ namespace ColonyPrototype
         {
             public readonly TcpClient Client;
             public readonly Socket Socket;
+            public readonly ColonyTunnelStream Tunnel;
+            public Stream Channel => Tunnel != null ? (Stream)Tunnel : Client.GetStream();
+            public bool Readable => Tunnel != null ? Tunnel.HasData() : Socket.Poll(0, SelectMode.SelectRead);
+            public void Close()
+            {
+                if (Tunnel != null) Tunnel.Dispose();
+                else Client.Close();
+            }
+
+            public Peer(ColonyTunnelStream tunnel) { Tunnel = tunnel; }
             public readonly Queue<string> Incoming = new Queue<string>();
             public readonly Queue<byte[]> Outgoing = new Queue<byte[]>();
             public byte[] NextSnapshot;
@@ -44,19 +54,25 @@ namespace ColonyPrototype
         private readonly Queue<string> status = new Queue<string>();
         private readonly TcpListener listener;
         private readonly ColonyInvite invitation;
+        private readonly bool roomHost;
+        private volatile bool registered;
+        internal bool RoomRegistered => registered;
+        private bool ActingAsHost => roomHost || listener != null;
         private readonly HashSet<TcpClient> handshakes = new HashSet<TcpClient>();
         private volatile bool finished;
         internal bool Finished => finished;
         private Peer peer;
         private TcpClient connecting;
+        private ColonyTunnelStream openingTunnel;
         private int connectionId;
         private bool listenerStopped;
         private volatile bool disposed;
 
-        private ColonyLanSession(TcpListener listener, ColonyInvite invite)
+        private ColonyLanSession(TcpListener listener, ColonyInvite invite, bool roomHost = false)
         {
             this.listener = listener;
             invitation = invite;
+            this.roomHost = roomHost;
         }
 
         public bool IsConnected
@@ -78,6 +94,12 @@ namespace ColonyPrototype
 
         internal static ColonyLanSession Host(int port, ColonyInvite invite)
         {
+            if (invite?.LocalRoom == true)
+            {
+                var room = new ColonyLanSession(null, invite, true);
+                StartWorker(room.RoomLoop);
+                return room;
+            }
             var listener = new TcpListener(invite?.BindAddress ?? IPAddress.Any, port);
             try
             {
@@ -99,6 +121,16 @@ namespace ColonyPrototype
         internal static ColonyLanSession Join(string address, int port, ColonyInvite invite)
         {
             var session = new ColonyLanSession(null, invite);
+            if (invite?.ViaPortal == true)
+            {
+                StartWorker(session.JoinPortal);
+                return session;
+            }
+            if (invite?.LocalRoom == true)
+            {
+                StartWorker(session.RoomLoop);
+                return session;
+            }
             var client = new TcpClient(invite?.Family ?? AddressFamily.InterNetwork);
             session.connecting = client;
             StartWorker(() => session.Connect(client, address, port));
@@ -189,6 +221,7 @@ namespace ColonyPrototype
         {
             Peer active;
             TcpClient pending;
+            ColonyTunnelStream pendingTunnel;
             TcpClient[] waiting;
             lock (gate)
             {
@@ -198,6 +231,8 @@ namespace ColonyPrototype
                 disposed = true;
                 active = peer;
                 pending = connecting;
+                pendingTunnel = openingTunnel;
+                openingTunnel = null;
                 waiting = new TcpClient[handshakes.Count];
                 handshakes.CopyTo(waiting);
                 peer = null;
@@ -207,7 +242,8 @@ namespace ColonyPrototype
             StopListener();
             foreach (TcpClient client in waiting) client.Close();
             pending?.Close();
-            active?.Client.Close();
+            pendingTunnel?.Dispose();
+            active?.Close();
         }
 
         private static void StartWorker(ThreadStart work)
@@ -256,30 +292,81 @@ namespace ColonyPrototype
             }
         }
 
+        private static void OpenSocket(TcpClient client, string address, int port, int timeout, bool allowDns)
+        {
+            string host = address?.Trim();
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)) host = "127.0.0.1";
+            bool numeric = IPAddress.TryParse(host, out IPAddress ip);
+            if (!allowDns && (!numeric || ip.AddressFamily != AddressFamily.InterNetwork))
+                throw new ArgumentException("Введите IPv4-адрес хоста.");
+            Task connect = numeric ? client.ConnectAsync(ip, port) : client.ConnectAsync(host, port);
+            Task completed = Task.WhenAny(connect, Task.Delay(timeout)).GetAwaiter().GetResult();
+            if (completed != connect)
+            {
+                client.Close();
+                _ = connect.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                throw new IOException("Сервер не ответил вовремя.");
+            }
+            connect.GetAwaiter().GetResult();
+        }
+
+        // Both game instances dial the local service. A returning guest gets a fresh socket,
+        // new packet keys and a new connection ID, while the host keeps the original world.
+        private void RoomLoop()
+        {
+            try
+            {
+                while (!disposed)
+                {
+                    bool paired = false;
+                    try
+                    {
+                        using var client = new TcpClient(AddressFamily.InterNetwork);
+                        lock (gate)
+                        {
+                            if (disposed) return;
+                            connecting = client;
+                        }
+                        OpenSocket(client, roomHost ? "127.0.0.1" : invitation.Host, ColonyRoom.Port, ConnectTimeoutMs, false);
+                        client.NoDelay = true;
+                        NetworkStream stream = client.GetStream();
+                        ColonyRoom.Register(stream, invitation, roomHost);
+                        do
+                        {
+                            paired = ColonyRoom.Paired(stream, roomHost);
+                            if (roomHost && !registered)
+                            {
+                                registered = true;
+                                AddStatus("Комната открыта. Ожидаем второго игрока.");
+                            }
+                        } while (!paired && !disposed);
+                        if (!disposed) Communicate(client);
+                    }
+                    catch (Exception error) when (IsConnectionError(error) || error is ArgumentException ||
+                        error is NotSupportedException || error is CryptographicException)
+                    {
+                        string message = error is SocketException ?
+                            (roomHost ? "Запустите локальный сервер на этом ПК. Подключение повторится автоматически."
+                                : "Нет связи с сервером. Проверьте, что оба ПК в одной сети и сервер запущен.") : error.Message;
+                        AddStatus(message);
+                    }
+                    finally
+                    {
+                        registered = false;
+                        lock (gate) connecting = null;
+                    }
+                    if (!roomHost) break;
+                    if (!disposed) Thread.Sleep(paired ? 350 : 2500);
+                }
+            }
+            finally { finished = true; }
+        }
+
         private void Connect(TcpClient client, string address, int port)
         {
             try
             {
-                string host = address?.Trim();
-                if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
-                    host = "127.0.0.1";
-
-                bool numeric = IPAddress.TryParse(host, out IPAddress ip);
-                if (invitation == null && (!numeric || ip.AddressFamily != AddressFamily.InterNetwork))
-                    throw new ArgumentException("Введите IPv4-адрес хоста.");
-
-                Task connect = numeric ? client.ConnectAsync(ip, port) : client.ConnectAsync(host, port);
-                int timeout = invitation == null ? ConnectTimeoutMs : OnlineTimeoutMs;
-                Task completed = Task.WhenAny(connect, Task.Delay(timeout)).GetAwaiter().GetResult();
-                if (completed != connect)
-                {
-                    client.Close();
-                    // Closing a pending socket can fault its connection task after the deadline.
-                    _ = connect.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                    throw new IOException("Хост не ответил вовремя.");
-                }
-
-                connect.GetAwaiter().GetResult();
+                OpenSocket(client, address, port, invitation == null ? ConnectTimeoutMs : OnlineTimeoutMs, invitation != null);
                 Communicate(client);
             }
             catch (Exception error) when (IsConnectionError(error) || error is ArgumentException)
@@ -295,21 +382,53 @@ namespace ColonyPrototype
             }
         }
 
-        private void Communicate(TcpClient client)
+        private void JoinPortal()
         {
-            var connection = new Peer(client);
             try
             {
-                client.NoDelay = true;
-                client.SendTimeout = invitation == null ? IoTimeoutMs : OnlineTimeoutMs;
+                using var tunnel = new ColonyTunnelStream();
+                lock (gate)
+                {
+                    if (disposed) return;
+                    openingTunnel = tunnel;
+                }
+                AddStatus("Соединяемся с интернет-комнатой…");
+                tunnel.Connect(invitation);
+                Communicate(new Peer(tunnel));
+            }
+            catch (Exception error)
+            {
+                AddStatus(error is IOException
+                    ? error.Message : "Нет связи с интернет-комнатой. Проверьте свежий код и доступ хоста через Cloudflare.");
+            }
+            finally
+            {
+                lock (gate) openingTunnel = null;
+                finished = true;
+            }
+        }
+
+        private void Communicate(TcpClient client) => Communicate(new Peer(client));
+
+        private void Communicate(Peer connection)
+        {
+            try
+            {
+                TcpClient client = connection.Client;
+                if (client != null)
+                {
+                    client.NoDelay = true;
+                    client.SendTimeout = invitation == null ? IoTimeoutMs : OnlineTimeoutMs;
+                }
                 ColonyInternetWire wire = invitation == null ? null :
-                    ColonyInternetWire.Authenticate(client.GetStream(), invitation, listener != null);
+                    ColonyInternetWire.Authenticate(connection.Channel, invitation, ActingAsHost);
                 lock (gate)
                 {
                     if (disposed || peer != null)
                         return;
 
-                    handshakes.Remove(client);
+                    if (client != null) handshakes.Remove(client);
+                    else openingTunnel = null;
                     peer = connection;
                     connecting = null;
                     connectionId++;
@@ -320,9 +439,10 @@ namespace ColonyPrototype
                 Disconnect(connection, "Соединение закрыто.");
             }
             catch (Exception error) when (IsConnectionError(error) || error is DecoderFallbackException ||
-                error is CryptographicException || error is NotSupportedException || error is InvalidDataException)
+                error is CryptographicException || error is NotSupportedException || error is InvalidDataException ||
+                connection.Tunnel != null)
             {
-                if (invitation != null && listener == null && !IsConnected)
+                if (invitation != null && !ActingAsHost && !IsConnected)
                     AddStatus("Нет подтверждения от хоста. Проверьте приглашение, версию игры и свободное место.");
                 if (error is CryptographicException || error is NotSupportedException)
                     AddStatus("Платформа не поддерживает защиту интернет-сессии. " + error.Message);
@@ -339,22 +459,22 @@ namespace ColonyPrototype
 
         private void Pump(Peer connection, ColonyInternetWire wire)
         {
-            NetworkStream stream = connection.Client.GetStream();
+            Stream stream = connection.Channel;
             var header = new byte[HeaderSize];
             var timer = Stopwatch.StartNew();
             long lastSend = 0, lastRead = 0;
             int timeout = wire == null ? IoTimeoutMs : OnlineTimeoutMs;
             int limit = wire == null ? MaxFrameBytes :
-                listener != null ? ColonyInternetWire.MaxCommand + 128 : ColonyInternetWire.MaxPacket;
+                ActingAsHost ? ColonyInternetWire.MaxCommand + 128 : ColonyInternetWire.MaxPacket;
             while (!disposed)
             {
                 if (wire == null && listener != null && listener.Pending())
                     listener.AcceptTcpClient().Close();
 
                 bool received = false;
-                if (connection.Socket.Poll(0, SelectMode.SelectRead))
+                if (connection.Readable)
                 {
-                    if (connection.Socket.Available == 0) return;
+                    if (connection.Socket != null && connection.Socket.Available == 0) return;
                     byte[] data = ReadFrame(stream, header, limit, timeout);
                     bool snapshot = false;
                     if (wire != null) data = wire.Unpack(data, out snapshot);
@@ -401,7 +521,7 @@ namespace ColonyPrototype
             }
         }
 
-        private static byte[] ReadFrame(NetworkStream stream, byte[] header, int limit, int timeout)
+        private static byte[] ReadFrame(Stream stream, byte[] header, int limit, int timeout)
         {
             Stopwatch deadline = Stopwatch.StartNew();
             ReadExactly(stream, header, deadline, timeout);
@@ -413,7 +533,7 @@ namespace ColonyPrototype
             return data;
         }
 
-        internal static void ReadExactly(NetworkStream stream, byte[] data, Stopwatch deadline, int timeout)
+        internal static void ReadExactly(Stream stream, byte[] data, Stopwatch deadline, int timeout)
         {
             int offset = 0;
             while (offset < data.Length)
@@ -427,7 +547,7 @@ namespace ColonyPrototype
             }
         }
 
-        private static void WriteFrame(NetworkStream stream, byte[] header, byte[] data)
+        private static void WriteFrame(Stream stream, byte[] header, byte[] data)
         {
             header[0] = (byte)(data.Length >> 24);
             header[1] = (byte)(data.Length >> 16);
@@ -448,7 +568,7 @@ namespace ColonyPrototype
                 }
             }
 
-            connection.Client.Close();
+            connection.Close();
         }
 
         private void AddStatus(string message)

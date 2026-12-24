@@ -288,7 +288,8 @@ namespace ColonyPrototype
             }
 
             float width = Mathf.Min(530f, Screen.width - 2f * Margin);
-            float height = Mathf.Min(game.InternetWaiting ? 405f : creating && internetTab ? 590f : 495f,
+            float height = Mathf.Min(game.InternetWaiting ? (game.InternetHost && game.OnlineInvite.LocalRoom ? 635f : 440f) :
+                creating && networkPage == NetworkPage.Internet ? 590f : 505f,
                 Screen.height - 2f * Margin);
             var menu = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             Frame(menu);
@@ -319,12 +320,15 @@ namespace ColonyPrototype
                     };
                 GUILayout.Space(8f);
                 GUILayout.BeginHorizontal();
-                if (GUILayout.Button((internetTab ? "• " : "") + "Интернет", button))
-                    pendingAction = () => SwitchNetwork(true);
-                if (GUILayout.Button((internetTab ? "" : "• ") + "Локальная сеть", button))
-                    pendingAction = () => SwitchNetwork(false);
+                if (GUILayout.Button((networkPage == NetworkPage.Room ? "• " : "") + "Комната по коду", button))
+                    pendingAction = () => SwitchNetwork(NetworkPage.Room);
+                if (GUILayout.Button((networkPage == NetworkPage.Internet ? "• " : "") + "Интернет", button))
+                    pendingAction = () => SwitchNetwork(NetworkPage.Internet);
+                if (GUILayout.Button((networkPage == NetworkPage.Lan ? "• " : "") + "Локальная сеть", button))
+                    pendingAction = () => SwitchNetwork(NetworkPage.Lan);
                 GUILayout.EndHorizontal();
-                if (internetTab) DrawOnlineMenu(game);
+                if (networkPage == NetworkPage.Room) DrawRoomMenu(game);
+                else if (networkPage == NetworkPage.Internet) DrawOnlineMenu(game);
                 else DrawLanMenu(game);
             }
 
@@ -355,7 +359,7 @@ namespace ColonyPrototype
             if (game.OnlineInvite != null)
                 Fill(new Rect(clock.x, clock.yMax - 3, clock.width, 3), game.IsConnected ? Green : Amber);
             GUI.Label(clock, new GUIContent($"День {state.tick / ticks + 1}  ·  такт {state.tick % ticks + 1}/{ticks}",
-                (game.OnlineInvite != null ? (game.InternetHost ? "Интернет · хост · 2/2\n" : "Интернет · второй игрок · 2/2\n") : "") +
+                (game.OnlineInvite != null ? game.NetworkName + (game.InternetHost ? " · хост · 2/2\n" : " · второй игрок · 2/2\n") : "") +
                 "Пробел ставит игру на паузу и возобновляет её."), actionText);
             bool wasEnabled = GUI.enabled;
             float resumeLock = game.ResumeLockedSeconds;
@@ -1283,7 +1287,7 @@ namespace ColonyPrototype
                 ? Mathf.Min(410f, Screen.width - 2f * Margin)
                 : Mathf.Min(560f, Screen.width - 2f * Margin);
             float height = escapePage == EscapeMenuPage.Main
-                ? Mathf.Min(390f, Screen.height - 2f * Margin)
+                ? Mathf.Min(game.PublicRoom.Running ? 505f : 390f, Screen.height - 2f * Margin)
                 : Mathf.Min(520f, Screen.height - 2f * Margin);
             var area = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             Frame(area);
@@ -1299,7 +1303,7 @@ namespace ColonyPrototype
         private void DrawEscapeMainPage(ColonyRuntime game, ColonyState state)
         {
             GUILayout.Label(game.OnlineInvite == null ? "Пауза" :
-                game.InternetWaiting ? "Ожидание игрока" : game.InternetHost ? "Интернет · хост · 2/2" : "Интернет · игрок · 2/2", number);
+                game.InternetWaiting ? "Ожидание игрока" : game.NetworkName + (game.InternetHost ? " · хост · 2/2" : " · игрок · 2/2"), number);
             int ticks = ColonySimulation.TicksPerDay;
             string seedInfo = game.TerrainSystem != null ? $" · зерно {game.TerrainSystem.Seed}" : "";
             GUILayout.Label($"День {state.tick / ticks + 1} · такт {state.tick % ticks + 1}/{ticks}{seedInfo}", centered);
@@ -1326,6 +1330,8 @@ namespace ColonyPrototype
                     escapePage = EscapeMenuPage.LoadSlots;
                 };
             GUI.enabled = wasEnabled;
+
+            if (game.InternetHost && game.PublicRoom.Running) DrawPortalControls(game, true);
 
             if (game.WorldSettings != null)
             {

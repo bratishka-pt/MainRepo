@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.IO.Compression;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -33,7 +32,7 @@ namespace ColonyPrototype
 
         // Prove possession of the invitation before attaching a peer or sending a save.
         // Each connection gets independent keys even on a reconnect to the same colony.
-        internal static ColonyInternetWire Authenticate(NetworkStream stream, ColonyInvite invite, bool host)
+        internal static ColonyInternetWire Authenticate(Stream stream, ColonyInvite invite, bool host)
         {
             byte[] hello = Encoding.ASCII.GetBytes("ARG1/" + ColonyRuntime.ProtocolVersion.ToString("D4",
                 System.Globalization.CultureInfo.InvariantCulture));
@@ -70,7 +69,7 @@ namespace ColonyPrototype
             return new ColonyInternetWire(host, master);
         }
 
-        private static byte[] Read(NetworkStream stream, int count)
+        private static byte[] Read(Stream stream, int count)
         {
             var bytes = new byte[count];
             ColonyLanSession.ReadExactly(stream, bytes, System.Diagnostics.Stopwatch.StartNew(), 6500);
