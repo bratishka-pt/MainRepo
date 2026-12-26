@@ -40,6 +40,7 @@ namespace ColonyPrototype
         }
 
         private readonly ColonyHud hud = new ColonyHud();
+        private Range.DestructionRange range;
         private ColonyTerrainSystem terrainSystem;
         private ColonyMapView map;
         private CameraMovement cameraMovement;
@@ -142,6 +143,12 @@ namespace ColonyPrototype
             terrainSystem.SetParallaxEnabled(!terrainSystem.Settings.enableParallaxOcclusion);
         }
 
+        public void StartRange()
+        {
+            if (mode != Mode.Menu || range != null) return;
+            range = new Range.DestructionRange(mapCamera);
+        }
+
         public void StartSolo(int? customSeed = null)
         {
             Begin(Mode.Solo, ColonyRole.Solo);
@@ -185,6 +192,8 @@ namespace ColonyPrototype
 
         public void Leave()
         {
+            range?.Dispose();
+            range = null;
             lan?.Dispose();
             lan = null;
             simulation = null;
@@ -633,6 +642,11 @@ namespace ColonyPrototype
 
         private void Update()
         {
+            if (range != null)
+            {
+                if (!range.Step()) Leave();
+                return;
+            }
             PollSession();
             if (State == null)
                 return;
@@ -966,6 +980,11 @@ namespace ColonyPrototype
 
         private void OnGUI()
         {
+            if (range != null)
+            {
+                range.Draw();
+                return;
+            }
             hud.Draw(this);
             // Ctrl selects rows in a roster and otherwise adjusts camera height.
             if (cameraMovement != null)
@@ -974,6 +993,7 @@ namespace ColonyPrototype
 
         private void OnDestroy()
         {
+            range?.Dispose();
             lan?.Dispose();
             map?.Dispose();
             terrainSystem?.Dispose();

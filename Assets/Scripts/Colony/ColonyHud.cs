@@ -278,7 +278,8 @@ namespace ColonyPrototype
             }
 
             float width = Mathf.Min(456f, Screen.width - 2f * Margin);
-            var menu = new Rect((Screen.width - width) * 0.5f, Mathf.Max(Margin, (Screen.height - 446f) * 0.5f), width, Mathf.Min(446f, Screen.height - 2f * Margin));
+            float menuHeight = Mathf.Min(486f, Screen.height - 2f * Margin);
+            var menu = new Rect((Screen.width - width) * 0.5f, Mathf.Max(Margin, (Screen.height - menuHeight) * 0.5f), width, menuHeight);
             Frame(menu);
             GUILayout.BeginArea(Inset(menu, 12f));
             GUILayout.Label("Колония", number);
@@ -293,6 +294,8 @@ namespace ColonyPrototype
             {
                 if (GUILayout.Button("Играть одному", button))
                     pendingAction = () => { creating = false; menuLoadOpen = false; game.StartSolo(); };
+                if (GUILayout.Button("Тестовый мир  ·  Полигон разрушений", button))
+                    pendingAction = () => { creating = false; game.StartRange(); };
                 if (GUILayout.Button("Загрузить игру", button))
                     pendingAction = () =>
                     {
