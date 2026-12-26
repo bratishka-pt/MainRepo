@@ -54,6 +54,9 @@ namespace ColonyPrototype.Range
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.backgroundColor = new Color(.75f, .82f, .87f);
             var rendering = camera.GetUniversalAdditionalCameraData();
+            camera.allowHDR = false;
+            rendering.volumeLayerMask = 0;
+            rendering.stopNaN = true;
             rendering.renderPostProcessing = true;
             rendering.antialiasing = AntialiasingMode.FastApproximateAntialiasing;
             foreach (var light in Object.FindObjectsByType<Light>())
@@ -83,7 +86,7 @@ namespace ColonyPrototype.Range
             ghost.GetComponent<MeshRenderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             ghost.gameObject.SetActive(false);
 
-            var trail = NewMaterial(2, new Color(1.7f, .95f, .38f));
+            var trail = NewMaterial(2, new Color(1f, .83f, .32f));
             for (int i = 0; i < shots.Length; i++)
             {
                 var obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -95,7 +98,10 @@ namespace ColonyPrototype.Range
             }
             var dust = new Material(Resources.Load<Shader>("Range/Dust"));
             materials.Add(dust);
-            debris = new RangeDebris(root, NewMaterial(3, new Color(.62f, .54f, .44f)), dust);
+            var fragments = new Material(houseMat) { enableInstancing = true };
+            fragments.EnableKeyword("RANGE_RUBBLE");
+            materials.Add(fragments);
+            debris = new RangeDebris(root, fragments, dust);
             Reset();
             map.enabled = false;
         }
@@ -247,7 +253,7 @@ namespace ColonyPrototype.Range
             elapsed += Time.unscaledDeltaTime;
             if (elapsed >= .4f)
             {
-                stats = $"{frames / elapsed:0} FPS     Домов  {houses.Count}     В движении  {debris.Active} / {RangeDebris.Limit}     Потеряно деталей  {lastLoss}";
+                stats = $"{frames / elapsed:0} FPS    Домов  {houses.Count}    Отделилось  {lastLoss}    Обломков  {debris.Parts}    Лежит  {debris.Settled}";
                 elapsed = 0;
                 frames = 0;
             }

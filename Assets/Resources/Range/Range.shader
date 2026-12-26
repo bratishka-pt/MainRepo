@@ -22,10 +22,10 @@ Shader "Colony/Range"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local _ RANGE_RUBBLE
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
-            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
-            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+            #include "RangeGeometry.hlsl"
 
             sampler2D _Brick, _Slabs, _Concrete, _Roof, _Metal, _Glass;
             CBUFFER_START(UnityPerMaterial)
@@ -40,14 +40,15 @@ Shader "Colony/Range"
                 float3 uv : TEXCOORD2;
                 half4 tint : COLOR;
             };
-            Varyings Vert(float3 position : POSITION, float3 normal : NORMAL, float3 uv : TEXCOORD0, half4 color : COLOR)
+            Varyings Vert(InputVertex input)
             {
+                SurfacePoint p = ReadPoint(input);
                 Varyings o;
-                o.pos = TransformObjectToWorld(position);
+                o.pos = p.pos;
                 o.clipPos = TransformWorldToHClip(o.pos);
-                o.normal = TransformObjectToWorldNormal(normal);
-                o.uv = uv;
-                o.tint = color;
+                o.normal = p.normal;
+                o.uv = p.uv;
+                o.tint = p.tint;
                 return o;
             }
 
@@ -62,7 +63,7 @@ Shader "Colony/Range"
             half4 Frag(Varyings i) : SV_Target
             {
                 float2 uv = i.uv.xy;
-                float3 n = normalize(i.normal);
+                float3 n = SafeNormalize(i.normal);
                 float d = distance(i.pos, _WorldSpaceCameraPos);
                 half3 col = _Tint.rgb;
                 int mat = (int)round(i.uv.z);
@@ -76,15 +77,11 @@ Shader "Colony/Range"
                     float edge = max(abs(p.x),abs(p.y));
                     col = lerp(col, half3(.67,.35,.095), (1-smoothstep(.04,.09,abs(edge-54)))*step(.45,frac((p.x+p.y)*.5)));
                 }
-                else if (_Mode == 2) return half4(col,1);
+                else if (_Mode == 2) return half4(saturate(col),1);
                 else if (_Mode == 4)
                 {
                     if (frac((floor(i.clipPos.x)+floor(i.clipPos.y))*.5)<.25) discard;
                     return half4(col*(.66+.34*abs(n.y)),1);
-                }
-                else if (_Mode == 3)
-                {
-                    col *= .65 + tex2D(_Concrete,uv).r*1.65;
                 }
                 else
                 {
@@ -99,30 +96,83 @@ Shader "Colony/Range"
                         float a = min(bevel.x,bevel.y);
                         float aa = max(.01, max(fwidth(uv.x)*4, fwidth(uv.y)));
                         float seam = saturate((.045-a)/aa+.5)*saturate(.22/aa);
-                        col *= 1 - .57*seam;
-                        col += .035*saturate(1-abs(a-.06)*65)*saturate(.08/aa);
+                        col *= 1 - .63*seam;
+                        col += .024*saturate(1-abs(a-.06)*65)*saturate(.08/aa);
                     }
                     else if (mat == 1) col *= tex2D(_Slabs,uv).rgb;
                     else if (mat == 2) col *= tex2D(_Concrete,uv).rgb;
                     else if (mat == 3) col *= tex2D(_Roof,uv).rgb;
                     else if (mat == 4) col *= tex2D(_Metal,uv).rgb;
                     else if (mat == 5) col *= tex2D(_Glass,uv).rgb;
+                    else if (mat == 6)
+                    {
+                        // The shed's procedural wood and rust share the concrete noise.
+                        bool wood = col.r > col.b;
+                        half grain = tex2D(_Concrete,uv*(wood ? float2(3,.18) : float2(.45,1.8))).r;
+                        half3 base = wood ? half3(.28,.155,.069) : half3(.33,.102,.036);
+                        col = lerp(col,base,smoothstep(.115,.30,grain));
+                    }
                     else if (mat == 7) col *= tex2D(_Brick,uv).rgb;
+                    if (mat == 0 || mat == 7 || mat == 8)
+                    {
+                        // Recover the painted brick texture's local contrast after tinting.
+                        float luma = dot(col, float3(.2126,.7152,.0722));
+                        col = max(0,lerp(luma.xxx,col,1.55)*1.32-.043);
+                    }
                 }
                 Light sun = GetMainLight(TransformWorldToShadowCoord(i.pos));
-                half3 ambient = lerp(half3(.17,.14,.12),half3(.49,.59,.72), n.y*.5+.5);
-                half3 rgb = col*(ambient + half3(1.09,.97,.78)*saturate(dot(n,sun.direction))*sun.shadowAttenuation);
+                float3 ambient = lerp(float3(.21,.19,.17),float3(.64,.74,.87), n.y*.5+.5);
+                float3 rgb = col*(ambient + float3(1.39,1.245,1.025)*saturate(dot(n,sun.direction))*saturate(sun.shadowAttenuation));
                 if (_Mode == 0 && mat == 5)
                 {
-                    float3 refl = reflect(normalize(i.pos-_WorldSpaceCameraPos),n);
-                    rgb += half3(.12,.21,.29)*saturate(refl.y*2+.32);
+                    float3 refl = reflect(SafeNormalize(i.pos-_WorldSpaceCameraPos),n);
+                    rgb += float3(.055,.122,.177)*smoothstep(-.26,.55,refl.y);
+                    rgb *= .68+.32*smoothstep(.0,.08,min(min(uv.x,1-uv.x),min(uv.y,1-uv.y)));
                 }
-                if (_Mode == 0) rgb *= .73+.27*saturate((i.pos.y-500)*1.7);
-                return half4(lerp(rgb,half3(.53,.65,.73),smoothstep(42,155,d)),1);
+                // Compress highlights without washing out midtones or clipping individual channels.
+                float peak = max(rgb.x,max(rgb.y,rgb.z));
+                if (peak > .67) rgb *= (.67+.28*(1-exp(-3.57*(peak-.67)))) / peak;
+                return half4(saturate(lerp(rgb,float3(.53,.65,.73),smoothstep(42,155,d))),1);
             }
             ENDHLSL
         }
-        UsePass "Colony/PropAridFog/ShadowCaster"
-        UsePass "Colony/PropAridFog/DepthOnly"
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode"="ShadowCaster" }
+            ColorMask 0
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Shadow
+            #pragma fragment Depth
+            #pragma multi_compile_local _ RANGE_RUBBLE
+            #include "RangeGeometry.hlsl"
+            float3 _LightDirection;
+            float4 Shadow(InputVertex input) : SV_POSITION
+            {
+                SurfacePoint p = ReadPoint(input);
+                return ApplyShadowClamping(TransformWorldToHClip(ApplyShadowBias(p.pos,p.normal,_LightDirection)));
+            }
+            half4 Depth() : SV_Target { return 0; }
+            ENDHLSL
+        }
+        Pass
+        {
+            Name "DepthOnly"
+            Tags { "LightMode"="DepthOnly" }
+            ColorMask 0
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex DepthVertex
+            #pragma fragment Depth
+            #pragma multi_compile_local _ RANGE_RUBBLE
+            #include "RangeGeometry.hlsl"
+            float4 DepthVertex(InputVertex input) : SV_POSITION
+            {
+                return TransformWorldToHClip(ReadPoint(input).pos);
+            }
+            half4 Depth() : SV_Target { return 0; }
+            ENDHLSL
+        }
     }
 }

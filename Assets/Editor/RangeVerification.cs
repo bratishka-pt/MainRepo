@@ -18,6 +18,12 @@ public static class RangeVerification
     private static double deadline;
     private static bool failed;
     private static double shotTime;
+    private static int expected;
+    private static int Count(string name)
+    {
+        var debris = Field(range, "debris");
+        return (int)debris.GetType().GetProperty(name).GetValue(debris);
+    }
 
     private static void Capture(string name)
     {
@@ -32,6 +38,10 @@ public static class RangeVerification
         var tex = new Texture2D(target.width, target.height, TextureFormat.RGB24, false);
         tex.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
         File.WriteAllBytes("Builds/" + name + ".jpg", tex.EncodeToJPG(94));
+        int clipped = 0;
+        foreach (var px in tex.GetPixels32())
+            if (px.r >= 253 && px.g >= 253 && px.b >= 253) clipped++;
+        Check(clipped == 0, name + " clipped whites " + clipped);
         Object.Destroy(tex);
         RenderTexture.active = previous;
         cam.targetTexture = null;
@@ -95,6 +105,16 @@ public static class RangeVerification
             else if (stage == 1)
             {
                 Capture("HM10-intact");
+                var cam = (Camera)Field(range, "camera");
+                Vector3 start = cam.transform.position;
+                Quaternion rotation = cam.transform.rotation;
+                for (int i = 0; i < 5; i++)
+                {
+                    cam.transform.position = origin + new Vector3(i - 2, 2.5f, -7);
+                    cam.transform.LookAt(origin + new Vector3(.3f, 2.8f, -4));
+                    Capture("HM10-near-" + i);
+                }
+                cam.transform.SetPositionAndRotation(start, rotation);
                 Call("NextModel");
                 Call("Place", origin, Quaternion.identity);
                 Call("Place", origin + 18 * Vector3.right, Quaternion.Euler(0, 90, 0));
@@ -111,6 +131,7 @@ public static class RangeVerification
                 Call("Fire", new Ray(origin + new Vector3(3.12f, 2.43f, -12), Vector3.forward));
                 Call("AdvanceShots", .5f);
                 int lost = (int)Field(range, "lastLoss");
+                Check(Count("Parts") == lost, "all parts transferred");
                 Debug.Log($"HM10 shot time {timer.Elapsed.TotalMilliseconds:F2} ms");
                 Check(lost > 0 && (weapon != 0 || lost < 12), $"weapon {weapon} removed {lost}");
                 if (weapon < 3) Call("Reset");
@@ -127,7 +148,9 @@ public static class RangeVerification
             {
                 if (Time.realtimeSinceStartup - shotTime < 3) return;
                 Capture("HM10-ruins");
+                Check(Count("Bricks") > 7000 && Count("Plates") > 0, "brick and slab retention");
                 Call("Clear");
+                Check(Count("Parts") == 0, "manual reset clears rubble");
                 for (int i = -2; i <= 2; i++)
                     for (int j = -2; j <= 2; j++)
                         Call("Place", origin + new Vector3(i * 19, 0, j * 16), Quaternion.identity);
@@ -139,6 +162,7 @@ public static class RangeVerification
                     Call("Fire", new Ray(origin + new Vector3(i * 19 + 3.12f, 2.43f, -11), Vector3.forward));
                     Call("AdvanceShots", .5f);
                     Check((int)Field(range, "lastLoss") > 1000, "stress impact");
+                    expected += (int)Field(range, "lastLoss");
                 }
                 shotTime = Time.realtimeSinceStartup;
             }
@@ -147,6 +171,7 @@ public static class RangeVerification
                 var debris = Field(range, "debris");
                 int active = (int)debris.GetType().GetProperty("Active").GetValue(debris);
                 Check(active <= 128, $"stress budget {active}");
+                Check(Count("Parts") == expected, $"stress transferred {expected}");
             }
             else if (stage == 9)
             {
@@ -154,11 +179,33 @@ public static class RangeVerification
                 var debris = Field(range, "debris");
                 int active = (int)debris.GetType().GetProperty("Active").GetValue(debris);
                 Check(active == 0, $"settled {active}");
+                Check(Count("Settled") == expected && Count("Moving") == 0,
+                    $"resting {Count("Settled")} / {expected}, bricks {Count("Bricks")}, panels {Count("Plates")}");
+                Capture("HM10-stress");
+                var houses = (IList)Field(range, "houses");
+                object center = houses[12];
+                int bricksPerImpact = Count("Bricks") / 5;
+                // Remove every remaining support in one house, including those
+                // beneath already settled fragments. Also exercises buffer growth.
+                int last = (int)center.GetType().GetMethod("Hit").Invoke(center, new object[] {
+                    origin + 3*Vector3.up, Vector3.forward, 20f, debris, Field(range, "support")
+                });
+                expected += last;
+                Check(Count("DroppedAgain") > 0, $"lost support {Count("DroppedAgain")}");
+                Check(Count("Bricks") == 21099 + 4*bricksPerImpact, $"complete house and four craters {Count("Bricks")}");
+                Check(Count("Parts") == expected, "second impact retains earlier rubble");
+                shotTime = Time.realtimeSinceStartup;
+            }
+            else if (stage == 10)
+            {
+                if (Time.realtimeSinceStartup - shotTime < 10) return;
+                Capture("HM10-total");
+                Check(Count("Settled") == expected, $"all resting {Count("Settled")} / {expected}");
                 Call("Clear");
                 Check(((IList)Field(range, "houses")).Count == 0, "clear");
                 game.Leave();
             }
-            else if (stage == 10)
+            else if (stage == 11)
             {
                 Check(Field(game, "range") == null && ((Camera)Field(game, "mapCamera")).enabled, "menu restored");
                 game.StartRange();
