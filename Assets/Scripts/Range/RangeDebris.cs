@@ -88,13 +88,14 @@ namespace ColonyPrototype.Range
             renderer.shadowCastingMode = ShadowCastingMode.Off;
         }
 
-        public void Scatter(Transform house, RangeModel model, List<int> removed, int direct,
+        public void Scatter(RangeHouse source, RangeModel model, List<int> removed, int direct,
             Vector3 point, Vector3 direction, float radius)
         {
+            Transform house = source.root;
             CheckSupports(house.position);
             if (!piles.TryGetValue(house, out var batch))
             {
-                batch = new RubbleBatch(material, house.position);
+                batch = new RubbleBatch(material, house.position, source.weather);
                 piles.Add(house, batch);
             }
             int start = batch.Parts, bricks = batch.Bricks, plates = batch.Plates;
@@ -118,7 +119,7 @@ namespace ColonyPrototype.Range
                     if (blast && (house.TransformPoint(part.box.center) - point).sqrMagnitude < .64f)
                         target = Random.Range(1, 4);
                     Bounds bounds = Gather(model, index, target);
-                    int group = batch.AddGroup();
+                    int group = batch.AddGroup(bounds.center);
                     foreach (int id in members) batch.AddPart(model, id, group, bounds.center);
                     Vector3 center = house.TransformPoint(bounds.center);
                     Vector3 outward = (center - point).normalized;

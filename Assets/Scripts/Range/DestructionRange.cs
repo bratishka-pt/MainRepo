@@ -12,12 +12,13 @@ namespace ColonyPrototype.Range
         {
             public Transform tracer;
             public Vector3 origin, direction;
-            public float remaining, speed, radius;
+            public float remaining, speed, radius, power;
         }
 
         // Separate stage outside the colony camera frustum and terrain colliders.
         private static readonly Vector3 Origin = new(0, 500, 0);
         private static readonly float[] Radii = { .028f, .65f, 2.25f, 5.4f };
+        private static readonly float[] Powers = { 1.12f, 1.95f, 3.6f, 6.1f };
         private static readonly float[] Speeds = { 145, 95, 62, 42 };
         private readonly Camera map, camera;
         private readonly Light sun;
@@ -30,6 +31,7 @@ namespace ColonyPrototype.Range
         private readonly List<RangeHouse> houses = new();
         private readonly List<Material> materials = new();
         private readonly Material houseMat, preview;
+        private readonly Texture2D grime;
         private readonly RangeDebris debris;
         private readonly Shot[] shots = new Shot[16];
         private int weapon = 2, variant, turns;
@@ -69,6 +71,18 @@ namespace ColonyPrototype.Range
             }
 
             houseMat = NewMaterial(0, Color.white);
+            var mask = Resources.Load<TextAsset>("Range/Grime");
+            var bytes = mask.bytes;
+            grime = new Texture2D(BitConverter.ToUInt16(bytes, 0), BitConverter.ToUInt16(bytes, 2),
+                TextureFormat.R8, true, true)
+            {
+                name = "HM10 Weather", wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Trilinear, anisoLevel = 4
+            };
+            grime.SetPixelData(bytes, 0, 4);
+            grime.Apply(true, true);
+            Resources.UnloadAsset(mask);
+            houseMat.SetTexture("_Grime", grime);
             houseMat.SetTexture("_Brick", Resources.Load<Texture2D>("Range/Brick"));
             foreach (string key in new[] { "Slabs", "Concrete", "Roof", "Metal", "Glass" })
                 houseMat.SetTexture("_" + key, Resources.Load<Texture2D>("Range/HM10_" + key));
@@ -277,6 +291,7 @@ namespace ColonyPrototype.Range
                 shot.remaining = 165;
                 shot.speed = Speeds[weapon];
                 shot.radius = Radii[weapon];
+                shot.power = Powers[weapon];
                 shot.tracer.rotation = Quaternion.LookRotation(ray.direction);
                 float width = .016f + .022f * weapon;
                 shot.tracer.localScale = new Vector3(width, width, .44f + weapon * .24f);
@@ -298,7 +313,7 @@ namespace ColonyPrototype.Range
                 {
                     lastLoss = 0;
                     foreach (var house in houses)
-                        lastLoss += house.Hit(hit.point, s.direction, s.radius, debris, support);
+                        lastLoss += house.Hit(hit.point, s.direction, s.radius, s.power, debris, support);
                     debris.Puff(hit.point, s.radius);
                     s.remaining = 0;
                 }
@@ -321,6 +336,7 @@ namespace ColonyPrototype.Range
             foreach (var model in models) model?.Dispose();
             debris.Dispose();
             foreach (var mat in materials) Object.Destroy(mat);
+            Object.Destroy(grime);
             Object.Destroy(root.gameObject);
             if (sun != null) sun.transform.rotation = originalLight;
             if (map != null) map.enabled = true;

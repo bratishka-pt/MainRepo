@@ -6,6 +6,7 @@
 struct SurfacePoint
 {
     float3 pos;
+    float3 source;
     float3 normal;
     float3 uv;
     float4 tint;
@@ -19,7 +20,7 @@ struct Shape
     float4 color;
     float2 uv; float2 padding;
 };
-struct Pose { float3 position; float padding; float4 rotation; };
+struct Pose { float3 position; float padding; float4 rotation; float3 originalPivot; float reserved; };
 StructuredBuffer<Shape> _Boxes, _Details;
 StructuredBuffer<Pose> _Poses;
 int _BoxVertices;
@@ -54,6 +55,7 @@ SurfacePoint ReadPoint(InputVertex input)
     else s = _Details[id - (uint)_BoxVertices];
 
     Pose pose = _Poses[s.group];
+    o.source = pose.originalPivot + s.offset;
     o.pos = pose.position + RotatePoint(s.offset,pose.rotation);
     o.normal = RotatePoint(s.sizeOrNormal,pose.rotation);
     o.uv = float3(s.uv,s.material);
@@ -72,6 +74,7 @@ struct InputVertex
 SurfacePoint ReadPoint(InputVertex input)
 {
     SurfacePoint o;
+    o.source = input.position;
     o.pos = TransformObjectToWorld(input.position);
     o.normal = TransformObjectToWorldNormal(input.normal);
     o.uv = input.uv;
@@ -79,4 +82,24 @@ SurfacePoint ReadPoint(InputVertex input)
     return o;
 }
 #endif
+
+// Blender's second UV layer is projected in undeformed house space. Rebuild
+// it on the simplified mesh as well as on faces exposed by a fracture.
+float2 WeatherUV(float3 p, int chart)
+{
+    float2 coord = p.xy;
+    if (chart == 2) coord.x = -.82*p.x;
+    else if (chart == 3) coord.x = p.z + 9.75;
+    else if (chart == 4) coord.x = p.z - .86;
+    else if (chart == 5) coord.x += .73*(p.z + 3.375);
+    else if (chart == 6) coord.y = .72*p.z + 3.45;
+    else if (chart == 7) coord.x += sign(p.x)*.19*(p.z+4.75);
+    else if (chart == 8)
+    {
+        if (abs(p.x)>5.86 && abs(p.z)<3.76)
+            coord.x = p.x>0 ? p.z+9.75 : p.z-.86;
+        else if (p.z>3.76) coord.x = -.82*p.x;
+    }
+    return (coord + float2(7,0)) / float2(21,7);
+}
 #endif

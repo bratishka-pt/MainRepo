@@ -8,6 +8,8 @@ Shader "Colony/Range"
         _Roof ("Roof", 2D) = "white" {}
         _Metal ("Metal", 2D) = "white" {}
         _Glass ("Glass", 2D) = "white" {}
+        _Grime ("Weather mask", 2D) = "black" {}
+        _Weather ("Intensity, variation, phase, mirror", Vector) = (1,0,0,1)
         _Tint ("Tint", Color) = (1,1,1,1)
         _Mode ("Surface mode", Float) = 0
     }
@@ -27,9 +29,10 @@ Shader "Colony/Range"
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #include "RangeGeometry.hlsl"
 
-            sampler2D _Brick, _Slabs, _Concrete, _Roof, _Metal, _Glass;
+            sampler2D _Brick, _Slabs, _Concrete, _Roof, _Metal, _Glass, _Grime;
             CBUFFER_START(UnityPerMaterial)
                 half4 _Tint;
+                float4 _Weather;
                 half _Mode;
             CBUFFER_END
             struct Varyings
@@ -38,6 +41,7 @@ Shader "Colony/Range"
                 float3 pos : TEXCOORD0;
                 float3 normal : TEXCOORD1;
                 float3 uv : TEXCOORD2;
+                float2 weather : TEXCOORD3;
                 half4 tint : COLOR;
             };
             Varyings Vert(InputVertex input)
@@ -49,6 +53,10 @@ Shader "Colony/Range"
                 o.normal = p.normal;
                 o.uv = p.uv;
                 o.tint = p.tint;
+                int chart = (int)round(p.tint.a*255);
+                o.weather = WeatherUV(p.source,chart);
+                if (chart == 1 || chart == 2 || chart == 7)
+                    o.weather.x = (o.weather.x - 1.0/3.0)*_Weather.w + 1.0/3.0;
                 return o;
             }
 
@@ -118,6 +126,19 @@ Shader "Colony/Range"
                         // Recover the painted brick texture's local contrast after tinting.
                         float luma = dot(col, float3(.2126,.7152,.0722));
                         col = max(0,lerp(luma.xxx,col,1.55)*1.32-.043);
+                    }
+                    if (i.tint.a > 0 && mat != 5 && mat != 6)
+                    {
+                        // Keep the drips aligned with the sills. Variation is
+                        // continuous across mortar, independent of brick IDs.
+                        float2 w = i.weather;
+                        float variation = saturate(_Weather.y*5);
+                        float streak = sin(w.x*67 + w.y*3 + _Weather.z*19);
+                        float patch = sin(w.x*21 - w.y*9 + _Weather.y*16);
+                        w.x += variation*.0014*patch;
+                        float dirt = tex2D(_Grime,w).r * _Weather.x;
+                        dirt *= 1 + variation*(.32*streak+.18*patch);
+                        col *= lerp(1.0, float3(.105,.084,.057), saturate(dirt));
                     }
                 }
                 Light sun = GetMainLight(TransformWorldToShadowCoord(i.pos));

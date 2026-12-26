@@ -19,7 +19,12 @@ if worn:
     width, height = mask.size
     grime = np.empty(width * height * 4, "f")
     mask.pixels.foreach_get(grime)
-    grime = grime.reshape(height, width, 4)[:, :, 0]
+    # Keep Blender's linear red channel and bottom-up row order for Texture2D.
+    # One R8 image serves every house, including its detached parts.
+    red = grime.reshape(height, width, 4)[:, :, 0]
+    with (out / "Grime.bytes").open("wb") as stream:
+        stream.write(struct.pack("<HH", width, height))
+        stream.write(np.rint(red.clip(0, 1) * 255).astype("uint8").tobytes())
 
 # Piece records carry original brick IDs. All points below use Unity's Y-up frame.
 sections = defaultdict(list)
@@ -37,9 +42,32 @@ def pack_color(rgb):
     return bytes(np.clip(np.round(rgb * 255), 0, 255).astype("uint8"))
 
 
+def weather_projection(obj):
+    # IDs match WeatherUV in RangeGeometry.hlsl. The house's Weather UVs
+    # are piecewise planar, so simplified walls can use the same mapping.
+    name = obj.name
+    if "Weather" not in obj.data.uv_layers or name.startswith(("Перегородка", "Плита", "Потолок", "Перекрытие")):
+        return 0
+    if "North" in name:
+        return 2
+    if "East" in name:
+        return 3
+    if "West" in name:
+        return 4
+    if name.startswith(("Сарай", "Кирпичи на кровле")):
+        return 5
+    if name.startswith(("Кровля", "Парапет")):
+        return 6
+    if "Выступ" in name:
+        return 7
+    if name.startswith("Цоколь"):
+        return 8
+    return 1
+
+
 def add(section, lo, hi, mat, rgb, bid=0, axis=0, tris=b""):
     # axis is 1 for courses along X and 3 along Z, zero for non-wall pieces.
-    sections[section].append((lo, hi, mat, pack_color(rgb), bid, axis, tris))
+    sections[section].append((lo, hi, mat, pack_color(rgb), bid, axis, tris, projection, role))
 
 
 def components(mesh):
@@ -84,6 +112,15 @@ for obj in objects:
     if obj.type != "MESH":
         continue
     m = obj.data
+    projection = weather_projection(obj)
+    # RangeModel.Role describes construction, independently of appearance.
+    role = 0
+    if obj.name.startswith("Перегородка"):
+        role = 1
+    elif obj.name.startswith(("Сарай", "Кирпичи на кровле")):
+        role = 2
+    elif obj.name.startswith(("Цоколь", "Пол ")):
+        role = 3
     xyz = array(m.vertices, "co", 3)
     matrix = np.array(obj.matrix_world)
     xyz = (xyz @ matrix[:3, :3].T + matrix[:3, 3])[:, [0, 2, 1]]
@@ -93,10 +130,6 @@ for obj in objects:
         ids = array(m.attributes["brick_id"].data, "value", 1, "i").reshape(count, -1)[:, 0]
         colors = array(m.color_attributes["Firing"].data, "color", 4).reshape(count, -1, 4)
         tones = colors[:, :, :3].max(axis=1)
-        if "Weather" in m.uv_layers:
-            u, v = array(m.uv_layers["Weather"].data, "uv", 2).reshape(count, -1, 2).mean(axis=1).T
-            dirt = grime[np.clip((v*height).astype(int), 0, height-1), np.clip((u*width).astype(int), 0, width-1)]
-            tones *= 1 - dirt[:, None] * np.array([.895, .916, .943])
         verts = xyz.reshape(count, -1, 3)
         axis = 1 if np.ptp(xyz[:, 0]) > np.ptp(xyz[:, 2]) else 3
         by_brick = defaultdict(list)
@@ -160,11 +193,12 @@ for i in range(n):
 
 path = out / ("Worn.bytes" if worn else "Standard.bytes")
 with path.open("wb") as f:
-    f.write(struct.pack("<4sHH", b"HM10", n, len(sections)))
+    f.write(struct.pack("<4sHH", b"HM11", n, len(sections)))
     for group in sections.values():
         f.write(struct.pack("<H", len(group)))
-    for i, (a, b, mat, color, bid, axis, triangles_data) in enumerate(pieces):
-        f.write(struct.pack("<6fBB3sHHH", *a, *b, mat, axis, color, bid, len(triangles_data)//60, len(adj[i])))
+    for i, (a, b, mat, color, bid, axis, triangles_data, projection, role) in enumerate(pieces):
+        f.write(struct.pack("<6fBB3sBBHHH", *a, *b, mat, axis, color, projection, role, bid,
+                            len(triangles_data)//60, len(adj[i])))
         f.write(triangles_data)
         f.write(struct.pack("<%dH" % len(adj[i]), *adj[i]))
 print(path, "pieces", n, "bricks", len(brick_ids), "details", sum(bool(p[6]) for p in pieces), "contacts", sum(map(len,adj))//2)

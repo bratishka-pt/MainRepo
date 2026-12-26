@@ -30,6 +30,8 @@ namespace ColonyPrototype.Range
             public Vector3 position;
             public float padding;
             public Quaternion rotation;
+            public Vector3 originalPivot;
+            public float reserved;
         }
 
         private sealed class Stream<T> : IDisposable where T : struct
@@ -68,9 +70,10 @@ namespace ColonyPrototype.Range
         public int Bricks { get; private set; }
         public int Plates { get; private set; }
 
-        public RubbleBatch(Material mat, Vector3 origin)
+        public RubbleBatch(Material mat, Vector3 origin, Vector4 weather)
         {
             bounds = new Bounds(origin, Vector3.one * 6);
+            properties.SetVector("_Weather", weather);
             render = new RenderParams(mat)
             {
                 matProps = properties,
@@ -79,15 +82,18 @@ namespace ColonyPrototype.Range
             };
         }
 
-        public int AddGroup()
+        public int AddGroup(Vector3 pivot)
         {
-            poses.items.Add(default);
+            poses.items.Add(new Pose { originalPivot = pivot });
             return poses.items.Count - 1;
         }
 
         public void SetPose(int group, Vector3 position, Quaternion rotation)
         {
-            poses.items[group] = new Pose { position = position, rotation = rotation };
+            Pose pose = poses.items[group];
+            pose.position = position;
+            pose.rotation = rotation;
+            poses.items[group] = pose;
             bounds.Encapsulate(position);
             dirty = true;
         }

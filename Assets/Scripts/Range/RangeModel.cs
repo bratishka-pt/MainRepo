@@ -10,12 +10,34 @@ namespace ColonyPrototype.Range
     // One immutable template per Blender export, shared by every placement.
     internal sealed class RangeModel : IDisposable
     {
+        internal enum Role : byte { Regular, InteriorSupport, Annex, Foundation }
+
         internal struct Part
         {
             public Bounds box;
             public Color32 tint;
+            public Role role;
             public int material, axis, brickId, firstVertex, vertexCount, firstLink, links;
             public bool Structural => axis >= 0 || material is 1 or 2 or 3;
+
+            // Relative to one outer brick. Strength governs fracture, while
+            // the contact graph independently decides what can stay aloft.
+            public float Resistance => role switch
+            {
+                Role.InteriorSupport => 2.4f,
+                Role.Foundation => 3.9f,
+                Role.Annex when material == 0 => .78f,
+                _ => material switch
+                {
+                    1 => 3.2f, // concrete panels
+                    2 => 2.8f, // stone
+                    3 => .75f, // roof covering
+                    4 => 1.55f, // steel
+                    5 => .25f, // glass
+                    6 => .55f, // timber and light fittings
+                    _ => 1f
+                }
+            };
         }
 
         internal struct Section
@@ -40,7 +62,7 @@ namespace ColonyPrototype.Range
             this.builder = builder;
             var data = Resources.Load<TextAsset>("Range/" + name);
             using var reader = new BinaryReader(new MemoryStream(data.bytes));
-            if (reader.ReadUInt32() != 0x30314D48) throw new InvalidDataException(name);
+            if (reader.ReadUInt32() != 0x31314D48) throw new InvalidDataException(name);
             parts = new Part[reader.ReadUInt16()];
             sections = new Section[reader.ReadUInt16()];
             int first = 0;
@@ -59,7 +81,9 @@ namespace ColonyPrototype.Range
                 p.box.SetMinMax(ReadVector(reader), ReadVector(reader));
                 p.material = reader.ReadByte();
                 p.axis = reader.ReadByte() - 1;
-                p.tint = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), 255);
+                // The opaque material uses the spare color byte for its Weather projection.
+                p.tint = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte());
+                p.role = (Role)reader.ReadByte();
                 p.brickId = reader.ReadUInt16();
                 if (p.brickId != 0) bricks++;
                 p.firstVertex = vertices.Count;
@@ -182,7 +206,8 @@ namespace ColonyPrototype.Range
                     span.Encapsulate(above);
                     spans[j] = default;
                 }
-                Box(span, 8, new Color32(163, 173, 180, 255), far ? 7 : 7 ^ (1 << (2 - axis)));
+                Box(span, 8, new Color32(163, 173, 180, model.parts[section.first].tint.a),
+                    far ? 7 : 7 ^ (1 << (2 - axis)));
             }
             mesh ??= new Mesh { name = "HM10 section" };
             mesh.Clear();

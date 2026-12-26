@@ -14,10 +14,12 @@ namespace ColonyPrototype.Range
             public Mesh near, far;
             public bool owned;
 
-            public Surface(GameObject obj, Material material, Mesh near, Mesh far)
+            public Surface(GameObject obj, Material material, Mesh near, Mesh far, MaterialPropertyBlock properties)
             {
                 view = obj.AddComponent<MeshFilter>();
-                obj.AddComponent<MeshRenderer>().sharedMaterial = material;
+                var renderer = obj.AddComponent<MeshRenderer>();
+                renderer.sharedMaterial = material;
+                renderer.SetPropertyBlock(properties);
                 collider = obj.AddComponent<MeshCollider>();
                 this.near = near;
                 this.far = far;
@@ -35,12 +37,15 @@ namespace ColonyPrototype.Range
 
         public readonly Bounds footprint;
         public readonly Transform root;
+        public readonly Vector4 weather;
+        private readonly MaterialPropertyBlock properties = new();
         public int Lost { get; private set; }
         private readonly RangeModel model;
         private readonly Material material;
         private readonly Surface intact;
         private Surface[] surfaces;
         private bool[] gone, dirty;
+        private byte[] wear;
         private bool distant;
 
         public RangeHouse(Transform parent, RangeModel model, Material material, Vector3 position, Quaternion rotation)
@@ -51,7 +56,14 @@ namespace ColonyPrototype.Range
             root.SetParent(parent, false);
             root.SetPositionAndRotation(position, rotation);
             footprint = Footprint(model, position, rotation);
-            intact = new Surface(root.gameObject, material, model.near, model.far);
+            // Same variation for all LODs, replacement sections and fallen pieces.
+            int seed = Mathf.RoundToInt(position.x * 2) * 73856093 ^ Mathf.RoundToInt(position.z * 2) * 19349663;
+            var random = new System.Random(seed ^ 0x5EED);
+            weather = seed == 0 ? new Vector4(1, 0, 0, 1) :
+                new Vector4(.84f + .3f * (float)random.NextDouble(), (float)random.NextDouble(),
+                    (float)random.NextDouble(), random.Next(2) == 0 ? 1 : -1);
+            properties.SetVector("_Weather", weather);
+            intact = new Surface(root.gameObject, material, model.near, model.far, properties);
         }
 
         public static Bounds Footprint(RangeModel model, Vector3 pos, Quaternion rot)
@@ -82,7 +94,7 @@ namespace ColonyPrototype.Range
                 var obj = new GameObject("Section");
                 obj.transform.SetParent(root, false);
                 var section = model.sections[i];
-                surfaces[i] = new Surface(obj, material, section.near, section.far);
+                surfaces[i] = new Surface(obj, material, section.near, section.far, properties);
                 if (distant) surfaces[i].view.sharedMesh = section.far;
             }
         }
@@ -104,9 +116,24 @@ namespace ColonyPrototype.Range
             }
         }
 
-        public int Hit(Vector3 impact, Vector3 direction, float radius, RangeDebris pool, RangeSupport support)
+        // At the nominal radius pressure equals the strength of a facade brick.
+        // A sufficiently strong near miss weakens a part for subsequent shots.
+        private bool Fracture(int index, float pressure)
         {
-            if (footprint.SqrDistance(impact) > radius * radius) return 0;
+            float ratio = pressure / model.parts[index].Resistance;
+            if (ratio < .5f) return false;
+            float prior = wear == null ? 0 : wear[index] / 255f;
+            if (ratio + prior >= 1f) return true;
+            wear ??= new byte[model.parts.Length];
+            wear[index] = (byte)Mathf.RoundToInt((prior + ratio * .35f) * 255);
+            return false;
+        }
+
+        public int Hit(Vector3 impact, Vector3 direction, float radius, float power, RangeDebris pool, RangeSupport support)
+        {
+            float falloff = (power - 1f) / (radius * radius);
+            float maxDistanceSq = power / falloff;
+            if (footprint.SqrDistance(impact) > maxDistanceSq) return 0;
             Vector3 point = root.InverseTransformPoint(impact);
             gone ??= new bool[model.parts.Length];
             dirty ??= new bool[model.sections.Length];
@@ -115,14 +142,13 @@ namespace ColonyPrototype.Range
             for (int s = 0; s < model.sections.Length; s++)
             {
                 ref var section = ref model.sections[s];
-                if (section.bounds.SqrDistance(point) > radius * radius) continue;
+                if (section.bounds.SqrDistance(point) > maxDistanceSq) continue;
                 for (int j = section.first; j < section.end; j++)
                 {
                     if (gone[j]) continue;
                     ref var p = ref model.parts[j];
-                    // Stone facing and floor slabs absorb more of the blast.
-                    float reach = radius * (p.material is 1 or 2 ? .77f : 1f);
-                    if (p.box.SqrDistance(point) > reach * reach) continue;
+                    float pressure = power - falloff * p.box.SqrDistance(point);
+                    if (pressure <= 0 || !Fracture(j, pressure)) continue;
                     removed.Add(j);
                     gone[j] = dirty[s] = true;
                 }
@@ -132,7 +158,7 @@ namespace ColonyPrototype.Range
             support.Collapse(model, gone, dirty);
             Lost += removed.Count;
             Refresh();
-            pool.Scatter(root, model, removed, direct, impact, direction, radius);
+            pool.Scatter(this, model, removed, direct, impact, direction, radius);
             return removed.Count;
         }
 

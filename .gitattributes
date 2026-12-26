@@ -169,3 +169,6 @@ Packages/packages-lock.json linguist-generated
 
 # Exceptions for .asset files such as lightning pre-baking
 LightingData.asset     binary
+
+# HM10 geometry and raw R8 mask must retain their exact byte layout.
+Assets/Resources/Range/*.bytes binary

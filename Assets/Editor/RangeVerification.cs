@@ -19,6 +19,31 @@ public static class RangeVerification
     private static bool failed;
     private static double shotTime;
     private static int expected;
+
+    private static void VerifyStrength(object house)
+    {
+        var parts = (Array)Field(Field(house, "model"), "parts");
+        int outer = -1, support = -1, glass = -1, foundation = -1, panel = -1;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            object part = parts.GetValue(i);
+            int mat = (int)Field(part, "material");
+            string role = Field(part, "role").ToString();
+            if (mat == 0 && role == "Regular") outer = i;
+            if (role == "InteriorSupport") support = i;
+            if (mat == 5) glass = i;
+            if (role == "Foundation") foundation = i;
+            if (mat == 1 && role == "Regular") panel = i;
+        }
+        var fracture = house.GetType().GetMethod("Fracture", Flags);
+        bool Breaks(int i, float pressure) => (bool)fracture.Invoke(house, new object[] { i, pressure });
+        Check(Breaks(glass, .4f) && !Breaks(outer, .4f), "window weaker than masonry");
+        Check(Breaks(outer, 1.12f) && !Breaks(support, 1.12f), "bullet vs facade and core");
+        Check(!Breaks(support, 1.95f) && Breaks(support, 1.95f), "repeated damage weakens support");
+        Check(Breaks(panel, 3.6f) && !Breaks(foundation, 3.6f), "concrete vs foundation");
+        Check(Breaks(foundation, 6.1f), "heavy impact breaks foundation");
+    }
+
     private static int Count(string name)
     {
         var debris = Field(range, "debris");
@@ -96,6 +121,8 @@ public static class RangeVerification
                 game.StartRange();
                 range = Field(game, "range");
                 Check(game.State == null && !game.IsInGame, "isolated");
+                var grime = (Texture2D)Field(range, "grime");
+                Check(grime.width == 2688 && grime.height == 896 && grime.format == TextureFormat.R8, "weather mask");
                 var models = (Array)Field(range, "models");
                 var model = models.GetValue(0);
                 Check((int)Field(model, "bricks") == 21099, "worn model");
@@ -122,6 +149,13 @@ public static class RangeVerification
                 var model = ((Array)Field(range, "models")).GetValue(1);
                 Check((int)Field(model, "bricks") == 20153, "original model");
                 Call("NextModel");
+                Call("Place", origin - 18 * Vector3.right, Quaternion.identity);
+                var houses = (IList)Field(range, "houses");
+                Check((Vector4)Field(houses[0], "weather") != (Vector4)Field(houses[2], "weather"), "house variation");
+                VerifyStrength(houses[2]);
+                cam.transform.position = start - 18 * Vector3.right;
+                Capture("HM10-variation");
+                cam.transform.SetPositionAndRotation(start, rotation);
             }
             else if (stage >= 2 && stage <= 5)
             {
@@ -188,7 +222,7 @@ public static class RangeVerification
                 // Remove every remaining support in one house, including those
                 // beneath already settled fragments. Also exercises buffer growth.
                 int last = (int)center.GetType().GetMethod("Hit").Invoke(center, new object[] {
-                    origin + 3*Vector3.up, Vector3.forward, 20f, debris, Field(range, "support")
+                    origin + 3*Vector3.up, Vector3.forward, 20f, 6.1f, debris, Field(range, "support")
                 });
                 expected += last;
                 Check(Count("DroppedAgain") > 0, $"lost support {Count("DroppedAgain")}");
