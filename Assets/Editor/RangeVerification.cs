@@ -64,9 +64,27 @@ public static class RangeVerification
         tex.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
         File.WriteAllBytes("Builds/" + name + ".jpg", tex.EncodeToJPG(94));
         int clipped = 0;
-        foreach (var px in tex.GetPixels32())
+        Color32[] pixels = tex.GetPixels32();
+        foreach (var px in pixels)
             if (px.r >= 253 && px.g >= 253 && px.b >= 253) clipped++;
         Check(clipped == 0, name + " clipped whites " + clipped);
+        if (name == "HM10-closeup-rubble")
+        {
+            int warmBrick = 0, texturedBrickSteps = 0;
+            for (int idx = 0; idx < pixels.Length - 1; idx++)
+            {
+                Color32 px = pixels[idx];
+                if (px.r > px.g + 10 && px.g > px.b + 22 && px.r > 115)
+                {
+                    warmBrick++;
+                    Color32 nx = pixels[idx + 1];
+                    if (Mathf.Abs(px.r - nx.r) + Mathf.Abs(px.g - nx.g) >= 8)
+                        texturedBrickSteps++;
+                }
+            }
+            Check(warmBrick > 12000 && texturedBrickSteps > 2500,
+                $"closeup rubble preserves warm textured bricks (warm={warmBrick}, detail={texturedBrickSteps})");
+        }
         Object.Destroy(tex);
         RenderTexture.active = previous;
         cam.targetTexture = null;
@@ -180,9 +198,28 @@ public static class RangeVerification
             }
             else if (stage == 7)
             {
-                if (Time.realtimeSinceStartup - shotTime < 3) return;
+                if (Time.realtimeSinceStartup - shotTime < 3.2) return;
                 Capture("HM10-ruins");
+                // Also capture a 2.4m close-up macro view of fallen bricks & concrete slabs to verify crisp textures!
+                var cam = (Camera)Field(range, "camera");
+                Vector3 savedPos = cam.transform.position;
+                Quaternion savedRot = cam.transform.rotation;
+                cam.transform.position = origin + new Vector3(1.8f, 1.55f, -6.2f);
+                cam.transform.LookAt(origin + new Vector3(2.4f, .25f, -3.9f));
+                Capture("HM10-closeup-rubble");
+                cam.transform.SetPositionAndRotation(savedPos, savedRot);
                 Check(Count("Bricks") > 6500 && Count("Plates") > 0, "brick and slab retention");
+                Check(Count("SecondaryShatters") > 0, $"macro wall secondary shatter {Count("SecondaryShatters")}");
+                var singleHouses = (IList)Field(range, "houses");
+                int activeRenderers = (int)singleHouses[0].GetType().GetProperty("ActiveRenderers", Flags).GetValue(singleHouses[0]);
+                int impactCount = (int)singleHouses[0].GetType().GetProperty("ImpactCount", Flags).GetValue(singleHouses[0]);
+                Check(activeRenderers == 1, $"cold section recombine to 1 draw call ({activeRenderers})");
+                Check(impactCount > 0, $"crack and scorch impacts recorded ({impactCount})");
+                var piles = (IDictionary)Field(Field(range, "debris"), "piles");
+                int culledFaces = 0;
+                foreach (object batch in piles.Values)
+                    culledFaces += (int)batch.GetType().GetProperty("CulledFaces", Flags).GetValue(batch);
+                Check(culledFaces > 0, $"hidden cluster interior faces stripped ({culledFaces})");
                 Call("Clear");
                 Check(Count("Parts") == 0, "manual reset clears rubble");
                 for (int i = -2; i <= 2; i++)
@@ -235,6 +272,30 @@ public static class RangeVerification
                 if (Time.realtimeSinceStartup - shotTime < 10) return;
                 Capture("HM10-total");
                 Check(Count("Settled") == expected, $"all resting {Count("Settled")} / {expected}");
+                // Verify rapid-fire concurrent shots never tunnel through brick wall sections mid-split!
+                Call("Reset");
+                Call("SetTool", 0);
+                Vector2[] brickTargets =
+                {
+                    new Vector2(2.65f, 1.75f), new Vector2(3.05f, 1.75f), new Vector2(3.42f, 1.75f),
+                    new Vector2(2.65f, 2.43f), new Vector2(3.12f, 2.43f), new Vector2(3.42f, 2.43f)
+                };
+                for (int v = 0; v < brickTargets.Length; v++)
+                    Call("Fire", new Ray(origin + new Vector3(brickTargets[v].x, brickTargets[v].y, -12f), Vector3.forward));
+                Call("AdvanceShots", .25f);
+                var shotsArr = (Array)Field(range, "shots");
+                int flyingShots = 0;
+                for (int sIdx = 0; sIdx < shotsArr.Length; sIdx++)
+                    if ((float)Field(shotsArr.GetValue(sIdx), "remaining") > 0f) flyingShots++;
+                Check(flyingShots == 0 && Count("Parts") >= 6,
+                    $"rapid-fire brick volley zero tunneling (flying={flyingShots}, detached={Count("Parts")})");
+                // Verify Weapon 4 ("5 Бомба" — 50x power) obliterates a fresh intact house in one hit!
+                Call("Reset");
+                Call("SetTool", 4);
+                Call("Fire", new Ray(origin + new Vector3(.5f, 2.4f, -14f), Vector3.forward));
+                Call("AdvanceShots", .7f);
+                int bombLoss = (int)Field(range, "lastLoss");
+                Check(bombLoss >= 20153, $"bomb 50x weapon obliterates entire house ({bombLoss})");
                 Call("Clear");
                 Check(((IList)Field(range, "houses")).Count == 0, "clear");
                 game.Leave();

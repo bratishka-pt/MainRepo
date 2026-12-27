@@ -1,0 +1,48 @@
+#pragma kernel ClearVisBits
+#pragma kernel CullPoses
+
+struct PackedPose
+{
+    float3 position;
+    uint rotXY;
+    uint rotZW;
+    uint pivotXY;
+    uint pivotZ_radius;
+    uint flagsAndGround;
+};
+
+StructuredBuffer<PackedPose> _PosesRO;
+RWStructuredBuffer<uint> _PoseVisBitsRW;
+
+int _PoseCount;
+int _VisWordCount;
+float4 _FrustumPlanes[6];
+
+[numthreads(64, 1, 1)]
+void ClearVisBits(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x < _VisWordCount)
+        _PoseVisBitsRW[id.x] = 0u;
+}
+
+[numthreads(64, 1, 1)]
+void CullPoses(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if ((int)idx >= _PoseCount) return;
+
+    PackedPose p = _PosesRO[idx];
+    // Bit 16 = PoseFlagBuried (covered deep underneath subsequent rubble layers)
+    if ((p.flagsAndGround & (1u << 16)) != 0u) return;
+
+    float radius = f16tof32(p.pivotZ_radius >> 16) + 0.65;
+    [unroll]
+    for (int plane = 0; plane < 6; plane++)
+    {
+        float4 pl = _FrustumPlanes[plane];
+        if (dot(pl.xyz, p.position) + pl.w < -radius)
+            return;
+    }
+
+    InterlockedOr(_PoseVisBitsRW[idx >> 5], 1u << (idx & 31u));
+}

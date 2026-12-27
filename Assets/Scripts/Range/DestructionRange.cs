@@ -16,10 +16,11 @@ namespace ColonyPrototype.Range
         }
 
         // Separate stage outside the colony camera frustum and terrain colliders.
-        private static readonly Vector3 Origin = new(0, 500, 0);
-        private static readonly float[] Radii = { .028f, .65f, 2.25f, 5.4f };
-        private static readonly float[] Powers = { 1.12f, 1.95f, 3.6f, 6.1f };
-        private static readonly float[] Speeds = { 145, 95, 62, 42 };
+        // Weapon 4 ("5 Бомба") delivers 50x the peak destructive power of Weapon 3 ("4 Тяжёлый").
+        private static readonly Vector3 Origin = new Vector3(0, 500, 0);
+        private static readonly float[] Radii = { .028f, .65f, 2.25f, 5.4f, 32f };
+        private static readonly float[] Powers = { 1.12f, 1.95f, 3.6f, 6.1f, 305f };
+        private static readonly float[] Speeds = { 145, 95, 62, 42, 34 };
         private readonly Camera map, camera;
         private readonly CameraMovement cameraMovement;
         private readonly Light sun;
@@ -27,10 +28,10 @@ namespace ColonyPrototype.Range
         private readonly Transform root, ghost;
         private readonly MeshFilter ghostMesh;
         private readonly RangeModel[] models = new RangeModel[2];
-        private readonly RangeMesh builder = new();
-        private readonly RangeSupport support = new();
-        private readonly List<RangeHouse> houses = new();
-        private readonly List<Material> materials = new();
+        private readonly RangeMesh builder = new RangeMesh();
+        private readonly RangeSupport support = new RangeSupport();
+        private readonly List<RangeHouse> houses = new List<RangeHouse>();
+        private readonly List<Material> materials = new List<Material>();
         private readonly Material houseMat, preview;
         private readonly Texture2D grime;
         private readonly RangeDebris debris;
@@ -64,6 +65,7 @@ namespace ColonyPrototype.Range
             rendering.volumeLayerMask = 0;
             rendering.stopNaN = true;
             rendering.renderPostProcessing = true;
+            rendering.requiresDepthTexture = true;
             rendering.antialiasing = AntialiasingMode.FastApproximateAntialiasing;
             foreach (var light in Object.FindObjectsByType<Light>())
             {
@@ -75,6 +77,7 @@ namespace ColonyPrototype.Range
             }
 
             houseMat = NewMaterial(0, Color.white);
+            houseMat.SetFloat("_GroundY", Origin.y);
             var mask = Resources.Load<TextAsset>("Range/Grime");
             var bytes = mask.bytes;
             grime = new Texture2D(BitConverter.ToUInt16(bytes, 0), BitConverter.ToUInt16(bytes, 2),
@@ -90,6 +93,7 @@ namespace ColonyPrototype.Range
             houseMat.SetTexture("_Brick", Resources.Load<Texture2D>("Range/Brick"));
             foreach (string key in new[] { "Slabs", "Concrete", "Roof", "Metal", "Glass" })
                 houseMat.SetTexture("_" + key, Resources.Load<Texture2D>("Range/HM10_" + key));
+
             var floor = NewMaterial(1, Color.white);
             var ground = GameObject.CreatePrimitive(PrimitiveType.Cube);
             ground.name = "Range floor";
@@ -97,6 +101,7 @@ namespace ColonyPrototype.Range
             ground.transform.localScale = new Vector3(380, .5f, 380);
             ground.transform.localPosition = Vector3.down * .25f;
             ground.GetComponent<Renderer>().sharedMaterial = floor;
+
             preview = NewMaterial(4, Color.white);
             ghost = Child("Placement").transform;
             ghostMesh = ghost.gameObject.AddComponent<MeshFilter>();
@@ -114,14 +119,22 @@ namespace ColonyPrototype.Range
                 obj.SetActive(false);
                 shots[i].tracer = obj.transform;
             }
-            var dust = new Material(Resources.Load<Shader>("Range/Dust"));
-            materials.Add(dust);
+
+            var dustShader = Resources.Load<Shader>("Range/Dust");
+            var dustMat = NewEffectMaterial(dustShader, 0, Color.white);
+            var sparkMat = NewEffectMaterial(dustShader, 1, Color.white);
+            var gritMat = NewEffectMaterial(dustShader, 2, Color.white);
+            var shockMat = NewEffectMaterial(dustShader, 3, Color.white);
+
             var fragments = new Material(houseMat) { enableInstancing = true };
             fragments.EnableKeyword("RANGE_RUBBLE");
             materials.Add(fragments);
-            debris = new RangeDebris(root, fragments, dust);
+
+            var cullCompute = Resources.Load<ComputeShader>("Range/RangeRubbleCull");
+            debris = new RangeDebris(root, fragments, houseMat, floor, dustMat, sparkMat, gritMat, shockMat,
+                cullCompute, houses);
             Reset();
-            map.enabled = false;
+            if (map != null) map.enabled = false;
         }
 
         private Material NewMaterial(int mode, Color color)
@@ -132,6 +145,15 @@ namespace ColonyPrototype.Range
             material.SetTexture("_Concrete", Resources.Load<Texture2D>("Range/HM10_Concrete"));
             materials.Add(material);
             return material;
+        }
+
+        private Material NewEffectMaterial(Shader shader, int effectMode, Color tint)
+        {
+            var mat = new Material(shader);
+            mat.SetFloat("_EffectMode", effectMode);
+            mat.SetColor("_Tint", tint);
+            materials.Add(mat);
+            return mat;
         }
 
         private GameObject Child(string name)
@@ -182,7 +204,10 @@ namespace ColonyPrototype.Range
         private void Place(Vector3 position, Quaternion rotation)
         {
             if (Fits(position, rotation))
+            {
                 houses.Add(new RangeHouse(root, Selected, houseMat, position, rotation));
+                Physics.SyncTransforms();
+            }
         }
 
         private void SetTool(int index)
@@ -238,8 +263,11 @@ namespace ColonyPrototype.Range
                 Fire(ray);
 
             AdvanceShots(dt);
-            foreach (var h in houses) h.UpdateLOD(camera.transform.position);
-            debris.Step(dt);
+            Vector3 camPos = camera.transform.position;
+            foreach (var h in houses) h.Step(dt, camPos, debris);
+            Vector3 sunDir = sun != null ? sun.transform.forward : new Vector3(-.4f, -.78f, -.47f);
+            debris.Step(dt, camera, sunDir);
+
             frames++;
             elapsed += Time.unscaledDeltaTime;
             if (elapsed >= .4f)
@@ -265,44 +293,55 @@ namespace ColonyPrototype.Range
                 if (shot.remaining > 0) continue;
                 shot.origin = ray.origin;
                 shot.direction = ray.direction;
-                shot.remaining = 165;
+                shot.remaining = 220;
                 shot.speed = Speeds[weapon];
                 shot.radius = Radii[weapon];
                 shot.power = Powers[weapon];
                 shot.tracer.rotation = Quaternion.LookRotation(ray.direction);
-                float width = .016f + .022f * weapon;
-                shot.tracer.localScale = new Vector3(width, width, .44f + weapon * .24f);
-                cooldown = .085f + .06f * weapon;
+                float width = weapon == 4 ? .16f : (.016f + .022f * weapon);
+                float length = weapon == 4 ? 1.55f : (.44f + weapon * .24f);
+                shot.tracer.localScale = new Vector3(width, width, length);
+                cooldown = weapon == 4 ? .42f : (.085f + .06f * weapon);
                 return;
             }
         }
 
         private void AdvanceShots(float dt)
         {
-            for (int i = 0; i < shots.Length; i++)
+            bool prevBackfaces = Physics.queriesHitBackfaces;
+            Physics.queriesHitBackfaces = true;
+            try
             {
-                ref Shot s = ref shots[i];
-                if (s.remaining <= 0) continue;
-                float step = Mathf.Min(s.speed * dt, s.remaining);
-                // Sweep the whole segment, so even a fast round can't skip a thin wall.
-                if (Physics.Raycast(s.origin, s.direction, out var hit, step, Physics.DefaultRaycastLayers,
-                    QueryTriggerInteraction.Ignore))
+                for (int i = 0; i < shots.Length; i++)
                 {
-                    lastLoss = 0;
-                    foreach (var house in houses)
-                        lastLoss += house.Hit(hit.point, s.direction, s.radius, s.power, debris, support);
-                    debris.Puff(hit.point, s.radius);
-                    s.remaining = 0;
+                    ref Shot s = ref shots[i];
+                    if (s.remaining <= 0) continue;
+                    float step = Mathf.Min(s.speed * dt, s.remaining);
+                    // Sweep the whole segment with backface hits enabled and colliders kept synced,
+                    // so even rapid-fire rounds or interior shots never tunnel through brick sections.
+                    if (Physics.Raycast(s.origin, s.direction, out var hit, step, Physics.DefaultRaycastLayers,
+                        QueryTriggerInteraction.Ignore))
+                    {
+                        lastLoss = 0;
+                        foreach (var house in houses)
+                            lastLoss += house.Hit(hit.point, s.direction, s.radius, s.power, debris, support);
+                        debris.Puff(hit.point, s.radius, hit.normal, s.direction);
+                        s.remaining = 0;
+                    }
+                    else
+                    {
+                        s.origin += s.direction * step;
+                        s.remaining -= step;
+                        // Offset the visible tracer toward the muzzle, converging at the cursor.
+                        s.tracer.position = s.origin + (camera.transform.right * .24f - camera.transform.up * .32f)
+                            * Mathf.Clamp01(1 - (220 - s.remaining) / 18);
+                    }
+                    s.tracer.gameObject.SetActive(s.remaining > 0);
                 }
-                else
-                {
-                    s.origin += s.direction * step;
-                    s.remaining -= step;
-                    // Offset the visible tracer toward the muzzle, converging at the cursor.
-                    s.tracer.position = s.origin + (camera.transform.right * .24f - camera.transform.up * .32f)
-                        * Mathf.Clamp01(1 - (165 - s.remaining) / 18);
-                }
-                s.tracer.gameObject.SetActive(s.remaining > 0);
+            }
+            finally
+            {
+                Physics.queriesHitBackfaces = prevBackfaces;
             }
         }
 

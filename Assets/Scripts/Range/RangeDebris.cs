@@ -1,51 +1,189 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
 using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
 using Random = UnityEngine.Random;
 
 namespace ColonyPrototype.Range
 {
+#if UNITY_2021_2_OR_NEWER
+    [Unity.Burst.BurstCompile]
+#endif
+    internal struct BallisticKinematicsJob : IJobParallelFor
+    {
+        public float dt;
+        public Vector3 gravity;
+        public int layerMask;
+        public NativeArray<Vector3> positions;
+        public NativeArray<Vector3> velocities;
+        [ReadOnly] public NativeArray<Vector3> spins;
+        [ReadOnly] public NativeArray<Vector3> extents;
+        public NativeArray<Quaternion> rotations;
+        [ReadOnly] public NativeArray<byte> materials;
+        [ReadOnly] public NativeArray<float> ages;
+        public NativeArray<float> halfHeights;
+        public NativeArray<RaycastCommand> commands;
+
+        public void Execute(int i)
+        {
+            Vector3 vel = velocities[i] + gravity * dt;
+            Quaternion rot = rotations[i];
+            byte mat = materials[i];
+
+            // Sheet metal and roof panels experience aerodynamic normal drag & flutter torque in flight.
+            if (mat == 3 || mat == 4)
+            {
+                Vector3 plateNormal = rot * Vector3.up;
+                float normalVel = Vector3.Dot(vel, plateNormal);
+                vel -= plateNormal * (normalVel * Mathf.Min(.85f, dt * 3.4f));
+                float flutter = Mathf.Sin(ages[i] * 17f + i * 1.7f) * 1.35f;
+                vel += (rot * Vector3.right) * (flutter * dt);
+            }
+
+            Vector3 spin = spins[i];
+            rot = Quaternion.Euler(spin * (dt * Mathf.Rad2Deg)) * rot;
+            rotations[i] = rot;
+            velocities[i] = vel;
+
+            Vector3 up = Quaternion.Inverse(rot) * Vector3.up;
+            Vector3 ext = extents[i];
+            float hh = Mathf.Abs(up.x) * ext.x + Mathf.Abs(up.y) * ext.y + Mathf.Abs(up.z) * ext.z;
+            halfHeights[i] = hh;
+
+            Vector3 pos = positions[i];
+            Vector3 delta = vel * dt;
+            float len = delta.magnitude;
+            if (len > .0001f)
+            {
+                var qp = new QueryParameters(layerMask, false, QueryTriggerInteraction.Ignore, false);
+                commands[i] = new RaycastCommand(pos, delta / len, qp, len);
+            }
+            else
+            {
+                var qp = new QueryParameters(0, false, QueryTriggerInteraction.Ignore, false);
+                commands[i] = new RaycastCommand(pos, Vector3.down, qp, 0f);
+            }
+        }
+    }
+
     internal sealed class RangeDebris : IDisposable
     {
         public const int Limit = 128;
+        private const int MaxGroundMarks = 32;
 
         private struct Flight
         {
             public RubbleBatch batch;
             public int group, count;
+            public byte material;
             public Rigidbody body;
-            public Vector3 position, velocity, spin, extents;
+            public Vector3 basePosition, position, velocity, spin, extents;
             public Quaternion rotation, restRotation;
-            public float age, quiet, contactTime, support;
-            public bool landed;
+            public float age, releaseDelay, quiet, contactTime, support;
+            public bool released, landed;
         }
 
-        private readonly Stack<Rigidbody> available = new(Limit);
-        private readonly List<Flight> flying = new(512);
-        private readonly List<Flight> perched = new();
-        private readonly Dictionary<Transform, RubbleBatch> piles = new();
-        private readonly Dictionary<Vector3Int, float> heights = new();
-        private readonly List<int> members = new(48);
+        private struct MicroSlice
+        {
+            public int group, count;
+            public byte material;
+            public Vector3 localOffset, extents;
+        }
+
+        private struct MacroFlight
+        {
+            public RubbleBatch batch;
+            public Rigidbody body;
+            public Vector3 basePosition, position, velocity, spin, extents, outward;
+            public Quaternion rotation;
+            public float age, releaseDelay, prevVelY;
+            public int sliceStart, sliceCount, totalParts;
+            public bool released;
+        }
+
+        private struct BuriedCandidate
+        {
+            public RubbleBatch batch;
+            public int group;
+            public float topY;
+            public bool buried;
+        }
+
+        private struct FlashLight
+        {
+            public Light light;
+            public float age, duration, peakIntensity;
+        }
+
+        private struct ShockwaveRing
+        {
+            public Transform transform;
+            public MeshRenderer renderer;
+            public MaterialPropertyBlock props;
+            public float age, duration, maxRadius;
+        }
+
+        private readonly Stack<Rigidbody> available = new Stack<Rigidbody>(Limit);
+        private readonly List<Flight> flying = new List<Flight>(1024);
+        private readonly List<MacroFlight> macroFlying = new List<MacroFlight>(64);
+        private readonly List<MicroSlice> macroSlices = new List<MicroSlice>(512);
+        private readonly List<Flight> perched = new List<Flight>(256);
+        private readonly Dictionary<Transform, RubbleBatch> piles = new Dictionary<Transform, RubbleBatch>();
+        private readonly Dictionary<Vector3Int, float> heights = new Dictionary<Vector3Int, float>();
+        private readonly Dictionary<Vector3Int, List<BuriedCandidate>> cellBurials = new Dictionary<Vector3Int, List<BuriedCandidate>>();
+
+        private readonly List<int> members = new List<int>(160);
+        private readonly List<int> subMembers = new List<int>(32);
         private byte[] pending = Array.Empty<byte>();
+        private bool[] inCluster = Array.Empty<bool>();
+
+        private readonly Transform root;
         private readonly float ground;
-        private readonly Material material;
+        private readonly Material rubbleMaterial;
+        private readonly Material houseMaterial;
+        private readonly Material floorMaterial;
+        private readonly ComputeShader cullCompute;
+        private readonly List<RangeHouse> activeHouses;
+
+        // 4-Layer VFX: Volumetric Lit Dust, Hot Sparks, Directional Masonry Grit, Flash Lights & Shockwaves.
         private readonly ParticleSystem dust;
+        private readonly ParticleSystem sparks;
+        private readonly ParticleSystem grit;
+        private readonly FlashLight[] flashes = new FlashLight[4];
+        private int flashCursor;
+        private readonly ShockwaveRing[] rings = new ShockwaveRing[4];
+        private int ringCursor;
+
+        // Ground blast scorch craters & dust blanket halos passed to the Range floor shader.
+        private readonly Vector4[] groundMarks = new Vector4[MaxGroundMarks];
+        private readonly Vector4[] groundMarkMeta = new Vector4[MaxGroundMarks];
+        private int groundMarkCount, groundMarkCursor;
 
         public int Active => Limit - available.Count;
-        public int Moving => flying.Count;
+        public int Moving => flying.Count + macroFlying.Count;
         public int Settled { get; private set; }
         public int Parts { get; private set; }
         public int Bricks { get; private set; }
         public int Plates { get; private set; }
         public int DroppedAgain { get; private set; }
+        public int SecondaryShatters { get; private set; }
 
-        public RangeDebris(Transform root, Material material, Material dustMaterial)
+        public RangeDebris(Transform root, Material rubbleMat, Material houseMat, Material floorMat,
+            Material dustMat, Material sparkMat, Material gritMat, Material shockMat,
+            ComputeShader cullCompute = null, List<RangeHouse> houses = null)
         {
+            this.root = root;
             ground = root.position.y;
-            this.material = material;
-            // Colliders only. All visible pieces use the same persistent GPU batch
-            // from the instant they detach until the player resets the range.
+            rubbleMaterial = rubbleMat;
+            houseMaterial = houseMat;
+            floorMaterial = floorMat;
+            this.cullCompute = cullCompute;
+            activeHouses = houses;
+
+            // Colliders only. All visible pieces use the persistent indexed GPU batch.
             for (int i = 0; i < Limit; i++)
             {
                 var obj = new GameObject("Fragment physics") { layer = 2 };
@@ -60,32 +198,125 @@ namespace ColonyPrototype.Range
                 obj.SetActive(false);
                 available.Push(body);
             }
-            var particles = new GameObject("Masonry dust");
-            particles.transform.SetParent(root, false);
-            dust = particles.AddComponent<ParticleSystem>();
-            dust.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-            var main = dust.main;
+
+            dust = CreateParticleLayer("Masonry dust", dustMat, 1400, .018f,
+                new GradientAlphaKey[] { new GradientAlphaKey(.54f, 0f), new GradientAlphaKey(.31f, .38f), new GradientAlphaKey(0f, 1f) },
+                AnimationCurve.EaseInOut(0f, .24f, 1f, 1.08f), true);
+
+            sparks = CreateParticleLayer("Impact sparks", sparkMat, 320, .82f,
+                new GradientAlphaKey[] { new GradientAlphaKey(.95f, 0f), new GradientAlphaKey(.75f, .5f), new GradientAlphaKey(0f, 1f) },
+                AnimationCurve.Linear(0f, 1f, 1f, .18f), false, true);
+
+            grit = CreateParticleLayer("Ballistic grit", gritMat, 650, 1.0f,
+                new GradientAlphaKey[] { new GradientAlphaKey(.96f, 0f), new GradientAlphaKey(.88f, .75f), new GradientAlphaKey(0f, 1f) },
+                AnimationCurve.Linear(0f, 1f, 1f, .72f), false);
+
+            for (int i = 0; i < flashes.Length; i++)
+            {
+                var obj = new GameObject("Blast flash");
+                obj.transform.SetParent(root, false);
+                var l = obj.AddComponent<Light>();
+                l.type = LightType.Point;
+                l.color = new Color(1f, .72f, .36f);
+                l.shadows = LightShadows.None;
+                l.enabled = false;
+                flashes[i].light = l;
+            }
+
+            for (int i = 0; i < rings.Length; i++)
+            {
+                var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                sphere.name = "Blast shockwave";
+                Object.Destroy(sphere.GetComponent<Collider>());
+                sphere.transform.SetParent(root, false);
+                var mr = sphere.GetComponent<MeshRenderer>();
+                mr.sharedMaterial = shockMat;
+                mr.shadowCastingMode = ShadowCastingMode.Off;
+                mr.receiveShadows = false;
+                sphere.SetActive(false);
+                rings[i] = new ShockwaveRing
+                {
+                    transform = sphere.transform,
+                    renderer = mr,
+                    props = new MaterialPropertyBlock()
+                };
+            }
+        }
+
+        private ParticleSystem CreateParticleLayer(string name, Material mat, int maxCount, float gravityMod,
+            GradientAlphaKey[] alphaKeys, AnimationCurve sizeCurve, bool windDrift, bool stretched = false)
+        {
+            var obj = new GameObject(name);
+            obj.transform.SetParent(root, false);
+            var ps = obj.AddComponent<ParticleSystem>();
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var main = ps.main;
             main.loop = false;
             main.playOnAwake = false;
             main.simulationSpace = ParticleSystemSimulationSpace.World;
-            main.maxParticles = 450;
-            main.gravityModifier = .025f;
-            var emission = dust.emission;
+            main.maxParticles = maxCount;
+            main.gravityModifier = gravityMod;
+
+            var emission = ps.emission;
             emission.enabled = false;
-            var shape = dust.shape;
+            var shape = ps.shape;
             shape.enabled = false;
-            var color = dust.colorOverLifetime;
+
+            var color = ps.colorOverLifetime;
             color.enabled = true;
             var ramp = new Gradient();
-            ramp.SetKeys(new[] { new GradientColorKey(Color.white, 0), new GradientColorKey(Color.white, 1) },
-                new[] { new GradientAlphaKey(.47f, 0), new GradientAlphaKey(.24f, .35f), new GradientAlphaKey(0, 1) });
+            ramp.SetKeys(
+                new[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) },
+                alphaKeys);
             color.color = ramp;
-            var size = dust.sizeOverLifetime;
+
+            var size = ps.sizeOverLifetime;
             size.enabled = true;
-            size.size = new ParticleSystem.MinMaxCurve(1, AnimationCurve.Linear(0, .28f, 1, 1));
-            var renderer = dust.GetComponent<ParticleSystemRenderer>();
-            renderer.sharedMaterial = dustMaterial;
+            size.size = new ParticleSystem.MinMaxCurve(1f, sizeCurve);
+
+            if (windDrift)
+            {
+                var vel = ps.velocityOverLifetime;
+                vel.enabled = true;
+                vel.space = ParticleSystemSimulationSpace.World;
+                vel.x = new ParticleSystem.MinMaxCurve(.42f);
+                vel.y = new ParticleSystem.MinMaxCurve(.14f);
+                vel.z = new ParticleSystem.MinMaxCurve(.21f);
+                var rot = ps.rotationOverLifetime;
+                rot.enabled = true;
+                rot.z = new ParticleSystem.MinMaxCurve(-.45f, .45f);
+            }
+
+            var renderer = ps.GetComponent<ParticleSystemRenderer>();
+            renderer.sharedMaterial = mat;
             renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            if (stretched)
+            {
+                renderer.renderMode = ParticleSystemRenderMode.Stretch;
+                renderer.velocityScale = .045f;
+                renderer.lengthScale = 1.6f;
+            }
+            return ps;
+        }
+
+        public void SyncHouseImpacts(RangeHouse source)
+        {
+            if (source == null || !piles.TryGetValue(source.root, out var batch)) return;
+            batch.SyncImpacts(source.ImpactSpheres, source.ImpactMeta, source.ImpactCount);
+        }
+
+        private RubbleBatch GetOrCreateBatch(RangeHouse source)
+        {
+            Transform house = source.root;
+            if (!piles.TryGetValue(house, out var batch))
+            {
+                batch = new RubbleBatch(root, rubbleMaterial, houseMaterial, cullCompute,
+                    house.position, ground, source.weather);
+                batch.SyncImpacts(source.ImpactSpheres, source.ImpactMeta, source.ImpactCount);
+                piles.Add(house, batch);
+            }
+            return batch;
         }
 
         public void Scatter(RangeHouse source, RangeModel model, List<int> removed, int direct,
@@ -93,82 +324,275 @@ namespace ColonyPrototype.Range
         {
             Transform house = source.root;
             CheckSupports(house.position);
-            if (!piles.TryGetValue(house, out var batch))
-            {
-                batch = new RubbleBatch(material, house.position, source.weather);
-                piles.Add(house, batch);
-            }
+            RubbleBatch batch = GetOrCreateBatch(source);
+            batch.SyncImpacts(source.ImpactSpheres, source.ImpactMeta, source.ImpactCount);
+
             int start = batch.Parts, bricks = batch.Bricks, plates = batch.Plates;
             if (pending.Length < model.parts.Length) pending = new byte[model.parts.Length];
-            for (int i = 0; i < removed.Count; i++)
-                pending[removed[i]] = (byte)(i < direct ? 1 : 2);
+            if (inCluster.Length < model.parts.Length) inCluster = new bool[model.parts.Length];
 
-            // Give panels and heavy pieces priority in the PhysX pool. Never
-            // recycle an active body to handle a new explosion.
+            float breachBottomY = float.MaxValue;
+            for (int i = 0; i < removed.Count; i++)
+            {
+                int id = removed[i];
+                pending[id] = (byte)(i < direct ? 1 : 2);
+                if (i < direct)
+                {
+                    float y = model.parts[id].box.min.y;
+                    if (y < breachBottomY) breachBottomY = y;
+                }
+            }
+            if (breachBottomY == float.MaxValue) breachBottomY = 0f;
+
+            int collapsedTotal = removed.Count - direct;
+            Vector3 houseCenterWorld = house.TransformPoint(model.bounds.center);
+            Vector3 localImpact = house.InverseTransformPoint(point);
+            float outerRimSq = (radius * .62f) * (radius * .62f);
+
+            // Pass 0: Structural collapses AND outer-rim blast wall sections detach as coherent
+            // 1.8–3.4m macro-monoliths that shudder with wave delay, topple outward, and shatter on ground impact!
+            if (removed.Count >= 48)
+            {
+                for (int r = 0; r < removed.Count; r++)
+                {
+                    int seed = removed[r];
+                    byte kind = pending[seed];
+                    if (kind == 0) continue;
+                    ref var p = ref model.parts[seed];
+                    if (p.axis < 0) continue;
+                    if (kind == 1 && (p.box.center - localImpact).sqrMagnitude < outerRimSq) continue;
+
+                    Bounds macroBounds = GatherWithKind(model, seed, kind, removed.Count > 1200 ? 84 : 48, 3.2f, 2.25f, members);
+                    if (members.Count < 12)
+                    {
+                        for (int m = 0; m < members.Count; m++) pending[members[m]] = kind;
+                        continue;
+                    }
+
+                    SpawnMacroWallMonolith(house, model, batch, macroBounds, point, houseCenterWorld, breachBottomY, kind == 1);
+                }
+            }
+
+            // Give panels and heavy pieces priority in the PhysX pool. Never recycle an active body.
             for (int pass = 0; pass < 3; pass++)
             {
-                foreach (int index in removed)
+                for (int r = 0; r < removed.Count; r++)
                 {
+                    int index = removed[r];
                     if (pending[index] == 0) continue;
                     ref var part = ref model.parts[index];
-                    if ((part.material is 1 or 2 or 3 ? 0 : part.axis >= 0 ? 1 : 2) != pass) continue;
+                    int partPass = (part.material == 1 || part.material == 2 || part.material == 3) ? 0 : (part.axis >= 0 ? 1 : 2);
+                    if (partPass != pass) continue;
 
                     bool blast = pending[index] == 1;
+                    bool megaBomb = radius >= 15f;
                     int target = removed.Count < 60 ? 1 :
-                        removed.Count < 700 ? Random.Range(1, 8) : Random.Range(4, blast ? 24 : 44);
-                    if (blast && (house.TransformPoint(part.box.center) - point).sqrMagnitude < .64f)
+                        removed.Count < 700 ? Random.Range(1, 8) :
+                        megaBomb ? Random.Range(10, 56) : Random.Range(4, blast ? 22 : 38);
+                    if (blast && !megaBomb && (house.TransformPoint(part.box.center) - point).sqrMagnitude < .64f)
                         target = Random.Range(1, 4);
-                    Bounds bounds = Gather(model, index, target);
-                    int group = batch.AddGroup(bounds.center);
-                    foreach (int id in members) batch.AddPart(model, id, group, bounds.center);
+
+                    Bounds bounds = Gather(model, index, target, megaBomb ? 1.85f : 1.15f, megaBomb ? 1.35f : .85f);
+                    int group = AddClusterToBatch(model, batch, members, bounds);
+
                     Vector3 center = house.TransformPoint(bounds.center);
-                    Vector3 outward = (center - point).normalized;
-                    float speed = blast ? Mathf.Min(8, 2.4f + radius * 1.6f) : .85f;
-                    Vector3 velocity = (outward * .6f + direction * .22f + Random.insideUnitSphere * .68f
-                        + Vector3.up * .32f) * speed;
+                    Vector3 outward = (center - point);
+                    float distFromPoint = outward.magnitude;
+                    outward = distFromPoint > 1e-4f ? outward / distFromPoint : Vector3.up;
+
+                    byte mat = (byte)part.material;
+                    float speed = blast
+                        ? (megaBomb ? Mathf.Min(16.5f, 6.5f + Mathf.Max(0f, 1f - distFromPoint / (radius * 1.15f)) * 11f)
+                                    : Mathf.Min(9.5f, 2.5f + radius * 1.65f))
+                        : .95f;
+                    if (mat == 5) speed *= 1.85f; // Shattered glass bursts outward fast
+                    else if (mat == 6) speed *= 1.25f;
+
+                    // Directional spalling jet pushes debris along projectile vector near epicenter.
+                    // Clamp excessive vertical launch on heavy masonry so bricks arc realistically instead of shooting into the sky.
+                    float spallWeight = blast ? Mathf.Lerp(.55f, .2f, Mathf.Clamp01(distFromPoint / Mathf.Max(.4f, radius))) : .12f;
+                    Vector3 velocity = (outward * .68f + direction * (megaBomb ? .12f : spallWeight) + Random.insideUnitSphere * .52f
+                        + Vector3.up * .24f) * speed;
+                    float maxUpVel = megaBomb ? 6.8f : ((mat == 5 || mat == 6) ? 6.2f : 3.6f);
+                    if (velocity.y > maxUpVel) velocity.y = maxUpVel;
+
+                    float spinScale = mat == 5 ? 16f : (blast ? 8.5f : 3.2f);
+                    float delay = 0f;
+                    if (!blast)
+                    {
+                        float hAbove = Mathf.Max(0f, bounds.min.y - breachBottomY);
+                        delay = Mathf.Clamp(.03f + hAbove * .038f + Random.Range(0f, .035f), .03f, .25f);
+                    }
 
                     var f = new Flight
                     {
-                        batch = batch, group = group, count = members.Count,
-                        position = center, rotation = house.rotation, extents = bounds.extents,
-                        velocity = velocity, spin = Random.insideUnitSphere * (blast ? 8 : 3)
+                        batch = batch,
+                        group = group,
+                        count = members.Count,
+                        material = mat,
+                        basePosition = center,
+                        position = center,
+                        rotation = house.rotation,
+                        extents = bounds.extents,
+                        velocity = velocity,
+                        spin = Random.insideUnitSphere * spinScale,
+                        releaseDelay = delay,
+                        released = delay <= 0f
                     };
-                    if (available.Count > 0 && (pass != 2 || bounds.size.sqrMagnitude > .025f))
+
+                    if (f.released && available.Count > 0 && mat != 5 && (pass != 2 || bounds.size.sqrMagnitude > .025f))
                         EnableBody(ref f);
+
                     batch.SetPose(group, center, house.rotation);
                     flying.Add(f);
                 }
             }
+
+            // Record scorch & dust halo on ground below heavy blasts/collapses.
+            if (radius >= .55f || removed.Count >= 40)
+            {
+                Vector3 groundPos = new Vector3(point.x, ground, point.z);
+                float heightAboveFloor = point.y - ground;
+                float scorch = heightAboveFloor < radius * 1.4f + 1.2f ? Mathf.Clamp01(radius * .28f) : 0f;
+                float dustHalo = Mathf.Clamp01(removed.Count / 450f + radius * .15f);
+                AddGroundMark(groundPos, Mathf.Clamp(radius * 1.35f + 1.1f, 1.4f, 26f), scorch, dustHalo);
+            }
+
             Parts += batch.Parts - start;
             Bricks += batch.Bricks - bricks;
             Plates += batch.Plates - plates;
             Debug.Assert(batch.Parts - start == removed.Count, "Every detached part must enter the rubble batch.");
         }
 
+        private void SpawnMacroWallMonolith(Transform house, RangeModel model, RubbleBatch batch, Bounds macroBounds,
+            Vector3 impactWorld, Vector3 houseCenterWorld, float breachBottomY, bool outerBlastRim = false)
+        {
+            // Partition the macro wall slab into micro-clusters (4..14 bricks each) inside RubbleBatch
+            // so ground-impact shattering requires zero geometry copying!
+            int sliceStart = macroSlices.Count;
+            int totalParts = members.Count;
+
+            for (int i = 0; i < members.Count; i++)
+                pending[members[i]] = 3; // Mark as belonging to this macro slab
+
+            for (int i = 0; i < members.Count; i++)
+            {
+                int seed = members[i];
+                if (pending[seed] != 3) continue;
+                int subTarget = Random.Range(4, 13);
+                Bounds subBounds = GatherWithKind(model, seed, 3, subTarget, .95f, .72f, subMembers);
+                int subGroup = AddClusterToBatch(model, batch, subMembers, subBounds);
+                Vector3 worldSub = house.TransformPoint(subBounds.center);
+                batch.SetPose(subGroup, worldSub, house.rotation);
+
+                macroSlices.Add(new MicroSlice
+                {
+                    group = subGroup,
+                    count = subMembers.Count,
+                    material = (byte)model.parts[seed].material,
+                    localOffset = subBounds.center - macroBounds.center,
+                    extents = subBounds.extents
+                });
+            }
+
+            Vector3 macroWorld = house.TransformPoint(macroBounds.center);
+            Vector3 outward = macroWorld - houseCenterWorld;
+            outward.y = 0f;
+            if (outward.sqrMagnitude < .01f) outward = macroWorld - impactWorld;
+            outward.y = 0f;
+            outward = outward.sqrMagnitude > 1e-4f ? outward.normalized : Vector3.forward;
+
+            // Outward toppling hinge torque around the wall's base!
+            Vector3 toppleAxis = Vector3.Cross(Vector3.up, outward).normalized;
+            float toppleSpeed = Random.Range(1.45f, 2.55f);
+            float hAbove = Mathf.Max(0f, macroBounds.min.y - breachBottomY);
+            float delay = outerBlastRim
+                ? Random.Range(.015f, .075f)
+                : Mathf.Clamp(.045f + hAbove * .040f + Random.Range(0f, .035f), .045f, .24f);
+
+            macroFlying.Add(new MacroFlight
+            {
+                batch = batch,
+                basePosition = macroWorld,
+                position = macroWorld,
+                rotation = house.rotation,
+                extents = macroBounds.extents,
+                outward = outward,
+                velocity = outward * Random.Range(.95f, 2.15f) + Vector3.down * .25f,
+                spin = toppleAxis * toppleSpeed + Random.insideUnitSphere * .35f,
+                releaseDelay = delay,
+                sliceStart = sliceStart,
+                sliceCount = macroSlices.Count - sliceStart,
+                totalParts = totalParts,
+                released = false
+            });
+        }
+
+        // Adds a cluster of parts to RubbleBatch while stripping hidden interior faces shared inside the cluster!
+        private int AddClusterToBatch(RangeModel model, RubbleBatch batch, List<int> cluster, Bounds bounds)
+        {
+            int group = batch.AddGroup(bounds.center, bounds.extents.magnitude);
+            if (cluster.Count == 1)
+            {
+                int id = cluster[0];
+                ref var single = ref model.parts[id];
+                batch.AddPart(model, id, group, bounds.center, 63, single.intactFaces, 0);
+                return group;
+            }
+
+            for (int i = 0; i < cluster.Count; i++) inCluster[cluster[i]] = true;
+            for (int i = 0; i < cluster.Count; i++)
+            {
+                int id = cluster[i];
+                ref var a = ref model.parts[id];
+                byte sharedInterior = 0;
+                Vector3 aMin = a.box.min, aMax = a.box.max;
+                for (int k = a.firstLink; k < a.firstLink + a.links; k++)
+                {
+                    int nb = model.contacts[k];
+                    if (!inCluster[nb]) continue;
+                    ref var b = ref model.parts[nb];
+                    if (b.vertexCount == 0 && b.material == a.material)
+                        sharedInterior |= RangeModel.ClassifyContactFace(aMin, aMax, b.box.min, b.box.max);
+                }
+                byte visibleFaces = (byte)(63 & ~sharedInterior);
+                if (visibleFaces == 0) visibleFaces = 4; // Keep at least 1 cap if completely enclosed
+                byte fractureFaces = (byte)(a.intactFaces & ~sharedInterior);
+                batch.AddPart(model, id, group, bounds.center, visibleFaces, fractureFaces, 0);
+            }
+            for (int i = 0; i < cluster.Count; i++) inCluster[cluster[i]] = false;
+            return group;
+        }
+
+        private Bounds GatherMacroWall(RangeModel model, int seed, int target) =>
+            GatherWithKind(model, seed, 2, target, 3.4f, 2.35f, members);
+
+        private Bounds Gather(RangeModel model, int seed, int target, float maxLen, float maxHeight) =>
+            GatherWithKind(model, seed, pending[seed], target, maxLen, maxHeight, members);
+
         // Grow connected fragments only within a single wall and damage class.
-        // Holes and independent panels remain separate even during a large blast.
-        private Bounds Gather(RangeModel model, int seed, int target)
+        private Bounds GatherWithKind(RangeModel model, int seed, byte kind, int target,
+            float maxLen, float maxHeight, List<int> list)
         {
             int axis = model.parts[seed].axis;
-            byte kind = pending[seed];
             Bounds bounds = model.parts[seed].box;
-            members.Clear();
-            members.Add(seed);
+            list.Clear();
+            list.Add(seed);
             pending[seed] = 0;
             if (axis < 0) return bounds;
-            for (int i = 0; i < members.Count && members.Count < target; i++)
+            for (int i = 0; i < list.Count && list.Count < target; i++)
             {
-                ref var p = ref model.parts[members[i]];
-                for (int k = p.firstLink; k < p.firstLink + p.links && members.Count < target; k++)
+                ref var p = ref model.parts[list[i]];
+                for (int k = p.firstLink; k < p.firstLink + p.links && list.Count < target; k++)
                 {
                     int j = model.contacts[k];
                     if (pending[j] != kind || model.parts[j].axis != axis) continue;
                     Bounds extended = bounds;
                     extended.Encapsulate(model.parts[j].box);
-                    if (extended.size[2-axis] > .16f || extended.size.y > .85f || extended.size[axis] > 1.15f)
+                    if (extended.size[2 - axis] > .18f || extended.size.y > maxHeight || extended.size[axis] > maxLen)
                         continue;
                     pending[j] = 0;
-                    members.Add(j);
+                    list.Add(j);
                     bounds = extended;
                 }
             }
@@ -178,15 +602,31 @@ namespace ColonyPrototype.Range
         private void EnableBody(ref Flight f)
         {
             var body = f.body = available.Pop();
-            Vector3 size = Vector3.Max(f.extents * 1.88f, Vector3.one * .028f);
+            ConfigureRigidbody(body, f.position, f.rotation, f.extents, f.velocity, f.spin, f.material);
+        }
+
+        private Rigidbody PopMacroBody(in MacroFlight m)
+        {
+            if (available.Count == 0) return null;
+            var body = available.Pop();
+            ConfigureRigidbody(body, m.position, m.rotation, m.extents, m.velocity, m.spin, 0);
+            return body;
+        }
+
+        private static void ConfigureRigidbody(Rigidbody body, Vector3 pos, Quaternion rot, Vector3 extents,
+            Vector3 vel, Vector3 spin, byte material)
+        {
+            Vector3 size = Vector3.Max(extents * 1.88f, Vector3.one * .028f);
             body.transform.localScale = size;
-            body.transform.SetPositionAndRotation(f.position, f.rotation);
+            body.transform.SetPositionAndRotation(pos, rot);
             body.gameObject.SetActive(true);
-            body.position = f.position;
-            body.rotation = f.rotation;
-            body.mass = Mathf.Clamp(size.x * size.y * size.z * 1700, .35f, 180);
-            body.linearVelocity = f.velocity;
-            body.angularVelocity = f.spin;
+            body.position = pos;
+            body.rotation = rot;
+            float density = material == 1 ? 2300f : material == 6 ? 650f : 1700f;
+            body.mass = Mathf.Clamp(size.x * size.y * size.z * density, .35f, 340f);
+            body.linearDamping = (material == 3 || material == 4) ? .62f : .16f;
+            body.linearVelocity = vel;
+            body.angularVelocity = spin;
         }
 
         private void Release(ref Flight f)
@@ -197,42 +637,204 @@ namespace ColonyPrototype.Range
             f.body = null;
         }
 
-        public void Puff(Vector3 point, float radius)
+        private void ReleaseBody(ref Rigidbody body)
         {
-            float scale = Mathf.Clamp(radius, .25f, 3.5f);
-            Emit(point, scale, Mathf.CeilToInt(5 + scale * 10), .62f);
+            if (body == null) return;
+            body.gameObject.SetActive(false);
+            available.Push(body);
+            body = null;
         }
 
-        private void Emit(Vector3 point, float scale, int count, float opacity)
+        public void Puff(Vector3 point, float radius, Vector3 normal = default, Vector3 shotDir = default)
+        {
+            if (normal.sqrMagnitude < .01f) normal = Vector3.up;
+            bool megaBomb = radius >= 15f;
+            float scale = megaBomb ? 7.5f : Mathf.Clamp(radius, .22f, 3.8f);
+
+            // 1. Volumetric billowing dust & lingering smoke plume (massive multi-tier plume for 50x Bomb!)
+            EmitDust(point, scale, megaBomb ? 140 : Mathf.CeilToInt(6 + scale * 13f), .66f,
+                normal * (.35f + scale * (megaBomb ? .55f : .25f)));
+            if (megaBomb)
+                EmitDust(point + Vector3.up * 2.4f, 11.5f, 65, .58f, Vector3.up * 4.8f);
+
+            // 2. Fast directional ballistic grit & masonry chips cone
+            Vector3 ejectDir = (normal * .72f - shotDir * .28f + Vector3.up * .22f).normalized;
+            int gritCount = megaBomb ? 160 : Mathf.Clamp(Mathf.CeilToInt(4 + radius * 16f), 4, 48);
+            EmitGrit(point, ejectDir, scale, gritCount);
+
+            // 3. Hot ricochet sparks
+            int sparkCount = megaBomb ? 110 : (radius < .15f ? 5 : Mathf.Clamp(Mathf.CeilToInt(6 + radius * 9f), 6, 36));
+            EmitSparks(point, ejectDir, scale, sparkCount);
+
+            // 4. Transient warm blast point-light flash & expanding shockwave ring (no camera shake)
+            if (radius >= .45f)
+                TriggerFlash(point + normal * .28f, megaBomb ? 18f : radius);
+            if (radius >= 1.5f)
+                TriggerShockwaveRing(point, megaBomb ? 24f : radius * 1.15f);
+        }
+
+        public void EmitTrickle(Vector3 worldPos)
+        {
+            var dp = new ParticleSystem.EmitParams
+            {
+                position = worldPos + Random.insideUnitSphere * .08f,
+                velocity = Vector3.down * Random.Range(.35f, .95f) + Random.insideUnitSphere * .12f,
+                startSize = Random.Range(.28f, .58f),
+                startLifetime = Random.Range(.75f, 1.35f),
+                startColor = new Color(.79f, .73f, .64f, .32f),
+                rotation = Random.value * 360f
+            };
+            dust.Emit(dp, 1);
+
+            if (Random.value < .55f)
+            {
+                var gp = new ParticleSystem.EmitParams
+                {
+                    position = worldPos + Random.insideUnitSphere * .06f,
+                    velocity = Vector3.down * Random.Range(.6f, 1.5f) + Random.insideUnitSphere * .22f,
+                    startSize = Random.Range(.025f, .055f),
+                    startLifetime = Random.Range(.45f, .85f),
+                    startColor = new Color(.74f, .62f, .48f, .9f),
+                    rotation = Random.value * 360f
+                };
+                grit.Emit(gp, 1);
+            }
+        }
+
+        private void EmitDust(Vector3 point, float scale, int count, float opacity, Vector3 biasVel = default)
         {
             for (int i = 0; i < count; i++)
             {
                 Vector3 spread = Random.insideUnitSphere;
-                spread.y = Mathf.Abs(spread.y) * .55f;
+                spread.y = Mathf.Abs(spread.y) * .62f;
+                bool lingering = i % 3 == 0 && scale > 1.0f;
                 var p = new ParticleSystem.EmitParams
                 {
-                    position = point + spread * scale * .52f,
-                    velocity = (spread + Vector3.up * .31f) * (.55f + scale * .52f),
-                    startSize = scale * Random.Range(1.3f, 2.45f),
-                    startLifetime = Random.Range(.55f, 1.12f) + scale * .39f,
-                    startColor = new Color(.78f, .7f, .59f, opacity),
-                    rotation = Random.value * 360
+                    position = point + spread * (scale * .52f),
+                    velocity = biasVel + (spread + Vector3.up * (lingering ? .48f : .31f)) * (.55f + scale * .56f),
+                    startSize = scale * (lingering ? Random.Range(1.8f, 3.1f) : Random.Range(1.15f, 2.3f)),
+                    startLifetime = (lingering ? Random.Range(1.6f, 2.9f) : Random.Range(.6f, 1.25f)) + scale * .38f,
+                    startColor = new Color(.79f, .72f, .62f, lingering ? opacity * .72f : opacity),
+                    rotation = Random.value * 360f
                 };
                 dust.Emit(p, 1);
             }
         }
 
-        private static float HalfHeight(in Flight f)
+        private void EmitSparks(Vector3 point, Vector3 dir, float scale, int count)
         {
-            Vector3 up = Quaternion.Inverse(f.rotation) * Vector3.up;
-            return Mathf.Abs(up.x) * f.extents.x + Mathf.Abs(up.y) * f.extents.y + Mathf.Abs(up.z) * f.extents.z;
+            float speedBase = 4.5f + Mathf.Min(11f, scale * 2.8f);
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 v = (dir * .65f + Random.onUnitSphere * .75f + Vector3.up * .25f).normalized
+                    * (speedBase * Random.Range(.55f, 1.35f));
+                var p = new ParticleSystem.EmitParams
+                {
+                    position = point + Random.insideUnitSphere * Mathf.Min(.35f, scale * .18f),
+                    velocity = v,
+                    startSize = Random.Range(.032f, .072f),
+                    startLifetime = Random.Range(.14f, .38f),
+                    startColor = new Color(.94f, .68f, .28f, .95f)
+                };
+                sparks.Emit(p, 1);
+            }
         }
 
-        // Excess fragments use swept ballistic motion against the house and
-        // floor. A sparse height field keeps successive deposits from sinking
-        // into one another without adding thousands of static colliders.
+        private void EmitGrit(Vector3 point, Vector3 dir, float scale, int count)
+        {
+            float speedBase = 2.6f + Mathf.Min(8.5f, scale * 1.9f);
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 v = (dir * .58f + Random.insideUnitSphere * .82f + Vector3.up * .34f)
+                    * (speedBase * Random.Range(.45f, 1.25f));
+                bool warmBrick = (i & 1) == 0;
+                var p = new ParticleSystem.EmitParams
+                {
+                    position = point + Random.insideUnitSphere * Mathf.Min(.45f, scale * .24f),
+                    velocity = v,
+                    startSize = Random.Range(.035f, .095f) * Mathf.Clamp(scale * .7f, .75f, 1.65f),
+                    startLifetime = Random.Range(.35f, .82f),
+                    startColor = warmBrick ? new Color(.78f, .61f, .42f, .95f) : new Color(.68f, .69f, .68f, .95f),
+                    rotation = Random.value * 360f
+                };
+                grit.Emit(p, 1);
+            }
+        }
+
+        private void TriggerFlash(Vector3 pos, float radius)
+        {
+            ref FlashLight f = ref flashes[flashCursor];
+            flashCursor = (flashCursor + 1) % flashes.Length;
+            f.age = 0f;
+            f.duration = Mathf.Clamp(.08f + radius * .016f, .08f, .16f);
+            f.peakIntensity = Mathf.Clamp(1.8f + radius * 1.1f, 1.8f, 6.5f);
+            f.light.transform.position = pos;
+            f.light.range = Mathf.Clamp(3.5f + radius * 3.1f, 4f, 20f);
+            f.light.intensity = f.peakIntensity;
+            f.light.enabled = true;
+        }
+
+        private void TriggerShockwaveRing(Vector3 pos, float maxRadius)
+        {
+            ref ShockwaveRing r = ref rings[ringCursor];
+            ringCursor = (ringCursor + 1) % rings.Length;
+            r.age = 0f;
+            r.duration = maxRadius > 10f ? .24f : .095f;
+            r.maxRadius = Mathf.Clamp(maxRadius, 1.8f, 26f);
+            r.transform.position = pos;
+            r.transform.localScale = Vector3.one * .35f;
+            r.props.SetColor("_Tint", new Color(.92f, .88f, .80f, .26f));
+            r.renderer.SetPropertyBlock(r.props);
+            r.transform.gameObject.SetActive(true);
+        }
+
+        private void AddGroundMark(Vector3 worldPos, float radius, float scorch, float dustAmount)
+        {
+            if (floorMaterial == null) return;
+            // Merge into an existing nearby mark if close, preventing slot churn during rapid fire.
+            for (int i = 0; i < groundMarkCount; i++)
+            {
+                Vector4 existing = groundMarks[i];
+                float dx = existing.x - worldPos.x, dz = existing.z - worldPos.z;
+                if (dx * dx + dz * dz < 1.8f * 1.8f)
+                {
+                    existing.w = Mathf.Max(existing.w, radius);
+                    groundMarks[i] = existing;
+                    Vector4 meta = groundMarkMeta[i];
+                    meta.x = Mathf.Clamp01(Mathf.Max(meta.x, scorch));
+                    meta.y = Mathf.Clamp01(meta.y + dustAmount * .45f);
+                    groundMarkMeta[i] = meta;
+                    SyncGroundMarks();
+                    return;
+                }
+            }
+
+            groundMarks[groundMarkCursor] = new Vector4(worldPos.x, ground, worldPos.z, radius);
+            groundMarkMeta[groundMarkCursor] = new Vector4(scorch, dustAmount, 0f, 0f);
+            groundMarkCursor = (groundMarkCursor + 1) % MaxGroundMarks;
+            if (groundMarkCount < MaxGroundMarks) groundMarkCount++;
+            SyncGroundMarks();
+        }
+
+        private void SyncGroundMarks()
+        {
+            if (floorMaterial == null) return;
+            floorMaterial.SetFloat("_GroundMarkCount", groundMarkCount);
+            if (groundMarkCount > 0)
+            {
+                floorMaterial.SetVectorArray("_GroundMarks", groundMarks);
+                floorMaterial.SetVectorArray("_GroundMarkMeta", groundMarkMeta);
+            }
+        }
+
+        private static float HalfHeight(in Quaternion rotation, in Vector3 extents)
+        {
+            Vector3 up = Quaternion.Inverse(rotation) * Vector3.up;
+            return Mathf.Abs(up.x) * extents.x + Mathf.Abs(up.y) * extents.y + Mathf.Abs(up.z) * extents.z;
+        }
+
         private static Vector3Int Cell(Vector3 p, float support) =>
-            new(Mathf.FloorToInt(p.x * 3), Mathf.RoundToInt(support * 4), Mathf.FloorToInt(p.z * 3));
+            new Vector3Int(Mathf.FloorToInt(p.x * 3f), Mathf.RoundToInt(support * 4f), Mathf.FloorToInt(p.z * 3f));
 
         private float Floor(Vector3 p, float support) =>
             heights.TryGetValue(Cell(p, support), out float h) ? Mathf.Max(support, h) : support;
@@ -244,19 +846,85 @@ namespace ColonyPrototype.Range
                 Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) ? Mathf.Max(ground, hit.point.y) : ground;
         }
 
-        // A subsequent hit may remove the roof or floor that held a pile. Reuse
-        // the original geometry and pose index rather than duplicating the pile.
+        private bool IsBlockedByStandingWall(Vector3 worldPos)
+        {
+            if (activeHouses == null) return false;
+            for (int i = 0; i < activeHouses.Count; i++)
+            {
+                var h = activeHouses[i];
+                if (!h.footprint.Contains(worldPos)) continue;
+                if (h.IsSolidAtWorld(worldPos + Vector3.up * .22f)) return true;
+            }
+            return false;
+        }
+
+        // Natural angle-of-repose (~34°) scree avalanching: prevents narrow vertical towers in 1/3m cells
+        // and spreads fallen bricks into organic conical talus slopes around wall bases.
+        private void SlumpDownTalus(ref Flight f)
+        {
+            const float invCell = 1f / 3f;
+            const float reposeStep = .19f; // ~30-34 deg over 0.333m cell
+            int supportLayer = Mathf.RoundToInt(f.support * 4f);
+
+            for (int iter = 0; iter < 2; iter++)
+            {
+                Vector3Int curCell = new Vector3Int(Mathf.FloorToInt(f.position.x * 3f), supportLayer, Mathf.FloorToInt(f.position.z * 3f));
+                float curH = heights.TryGetValue(curCell, out float ch) ? Mathf.Max(f.support, ch) : f.support;
+                if (curH <= f.support + reposeStep) break;
+
+                float bestH = curH;
+                int bestDx = 0, bestDz = 0;
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dz == 0) continue;
+                        float threshold = (dx != 0 && dz != 0) ? reposeStep * 1.41f : reposeStep;
+                        var nbCell = new Vector3Int(curCell.x + dx, supportLayer, curCell.z + dz);
+                        float nbH = heights.TryGetValue(nbCell, out float nh) ? Mathf.Max(f.support, nh) : f.support;
+                        if (curH - nbH <= threshold || nbH >= bestH) continue;
+
+                        Vector3 candidateWorld = new Vector3((nbCell.x + .5f) * invCell, nbH, (nbCell.z + .5f) * invCell);
+                        if (IsBlockedByStandingWall(candidateWorld)) continue;
+                        bestH = nbH;
+                        bestDx = dx;
+                        bestDz = dz;
+                    }
+                }
+
+                if (bestDx == 0 && bestDz == 0) break;
+                Vector3 slideDir = new Vector3(bestDx, 0f, bestDz).normalized;
+                f.position += slideDir * (invCell * .88f);
+                // Subtle rest tilt matching the scree slope
+                Vector3 slopeAxis = Vector3.Cross(Vector3.up, slideDir);
+                f.rotation = Quaternion.AngleAxis(11f, slopeAxis) * f.rotation;
+            }
+        }
+
+        // Subsequent hits may remove the roof or floor holding a settled pile.
         private void CheckSupports(Vector3 house)
         {
             for (int i = perched.Count - 1; i >= 0; i--)
             {
                 var f = perched[i];
-                if ((f.position-house).sqrMagnitude > 16*16 || Surface(f.position) >= f.support - .06f) continue;
-                heights.Remove(Cell(f.position, f.support));
-                f.age = f.quiet = f.contactTime = 0;
+                if ((f.position - house).sqrMagnitude > 16f * 16f || Surface(f.position) >= f.support - .06f) continue;
+                Vector3Int cell = Cell(f.position, f.support);
+                heights.Remove(cell);
+                if (cellBurials.TryGetValue(cell, out var buriedList))
+                {
+                    for (int b = 0; b < buriedList.Count; b++)
+                        if (buriedList[b].buried) buriedList[b].batch.SetBuried(buriedList[b].group, false);
+                    buriedList.Clear();
+                }
+
+                f.age = f.quiet = f.contactTime = 0f;
+                f.releaseDelay = 0f;
+                f.released = true;
                 f.landed = false;
                 f.velocity = Vector3.zero;
-                f.spin = Random.insideUnitSphere * 2;
+                f.spin = Random.insideUnitSphere * 2.2f;
+                f.batch.SetBuried(f.group, false);
+                f.batch.SetPose(f.group, f.position, f.rotation, false, 90);
                 flying.Add(f);
                 DroppedAgain += f.count;
                 Settled -= f.count;
@@ -267,103 +935,330 @@ namespace ColonyPrototype.Range
 
         private void Land(ref Flight f, float support)
         {
-            // Tip the fragment onto its wide face instead of freezing its
-            // arbitrary mid-flight orientation on first contact.
             Vector3 e = f.extents;
-            Vector3 axis = e.y <= e.x && e.y <= e.z ? Vector3.up : e.x < e.z ? Vector3.right : Vector3.forward;
+            Vector3 axis = e.y <= e.x && e.y <= e.z ? Vector3.up : (e.x < e.z ? Vector3.right : Vector3.forward);
             Vector3 n = f.rotation * axis;
-            if (n.y < 0) n = -n;
+            if (n.y < 0f) n = -n;
             f.restRotation = Quaternion.FromToRotation(n, Vector3.up) * f.rotation;
             f.contactTime = .001f;
             f.support = support;
-            f.position.y = Floor(f.position, support) + HalfHeight(f);
-        }
-
-        private bool Ballistic(ref Flight f, float dt)
-        {
-            if (f.contactTime > 0)
-            {
-                f.contactTime += dt;
-                f.rotation = Quaternion.Slerp(f.rotation, f.restRotation, Mathf.Min(1, dt * 13));
-                f.position.y = Floor(f.position, f.support) + HalfHeight(f);
-                return f.contactTime > .32f;
-            }
-            f.velocity += Physics.gravity * dt;
-            f.rotation = Quaternion.Euler(f.spin * (dt * Mathf.Rad2Deg)) * f.rotation;
-            Vector3 delta = f.velocity * dt;
-            float length = delta.magnitude;
-            float bottom = HalfHeight(f);
-            if (length > .0001f && Physics.Raycast(f.position, delta / length, out var hit, length,
-                Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
-            {
-                f.position = hit.point + hit.normal * (hit.normal.y > .65f ? bottom : .025f);
-                if (hit.normal.y > .65f && f.velocity.y <= 0)
-                {
-                    Land(ref f, hit.point.y);
-                    return false;
-                }
-                f.velocity = Vector3.Reflect(f.velocity, hit.normal) * .32f;
-            }
-            else f.position += delta;
-            if (f.velocity.y <= 0 && f.position.y <= Floor(f.position, ground) + bottom)
-                Land(ref f, ground);
-            return false;
+            f.position.y = Floor(f.position, support) + HalfHeight(in f.rotation, in f.extents);
         }
 
         private bool Settle(ref Flight f)
         {
             Release(ref f);
-            float half = HalfHeight(f);
             f.support = Surface(f.position);
+            if (f.support <= ground + .04f)
+                SlumpDownTalus(ref f);
+
+            float half = HalfHeight(in f.rotation, in f.extents);
             float floor = Floor(f.position, f.support);
-            if (f.position.y - half > floor + .12f)
+            if (f.position.y - half > floor + .14f && f.age < 5.2f)
             {
-                f.contactTime = 0;
+                f.contactTime = 0f;
                 f.velocity = Vector3.zero;
                 return false;
             }
+
             f.position.y = floor + half;
-            float volume = 8 * f.extents.x * f.extents.y * f.extents.z;
-            heights[Cell(f.position, f.support)] = floor + Mathf.Min(half * 1.4f, volume * 9);
+            Vector3Int cell = Cell(f.position, f.support);
+            float volume = 8f * f.extents.x * f.extents.y * f.extents.z;
+            float newTop = floor + Mathf.Min(half * 1.38f, volume * 8.6f);
+            heights[cell] = newTop;
+
+            byte settledDust = (byte)Mathf.Clamp(Mathf.RoundToInt(42f + (1f - Mathf.Clamp01((f.position.y - ground) * .45f)) * 48f), 24, 105);
+            f.batch.SetPose(f.group, f.position, f.rotation, true, settledDust);
+
+            // Track small fragments so deep piles automatically cull covered bottom bricks and build a talus mound!
+            if (f.support <= ground + .04f)
+            {
+                f.batch.RecordMoundDeposit(f.position, newTop, f.extents.magnitude);
+                if (!cellBurials.TryGetValue(cell, out var list))
+                {
+                    list = new List<BuriedCandidate>(6);
+                    cellBurials[cell] = list;
+                }
+                for (int b = 0; b < list.Count; b++)
+                {
+                    var cand = list[b];
+                    if (!cand.buried && newTop - cand.topY > .30f)
+                    {
+                        cand.buried = true;
+                        cand.batch.SetBuried(cand.group, true);
+                        list[b] = cand;
+                    }
+                }
+                float maxExt = Mathf.Max(f.extents.x, Mathf.Max(f.extents.y, f.extents.z));
+                if (maxExt < .18f && list.Count < 10)
+                    list.Add(new BuriedCandidate { batch = f.batch, group = f.group, topY = f.position.y + half, buried = false });
+            }
+
             if (f.support > ground + .03f) perched.Add(f);
             Settled += f.count;
             return true;
         }
 
-        public void Step(float dt)
+        private void StepMacroMonoliths(float dt)
         {
-            for (int i = flying.Count - 1; i >= 0; i--)
+            for (int i = macroFlying.Count - 1; i >= 0; i--)
+            {
+                MacroFlight m = macroFlying[i];
+                m.age += dt;
+
+                if (!m.released)
+                {
+                    if (m.age < m.releaseDelay)
+                    {
+                        // Pre-collapse structural groan: slight downward sag + micro-tremor along the fracture seam.
+                        float t = m.age / Mathf.Max(.01f, m.releaseDelay);
+                        float sag = t * t * .024f;
+                        Vector3 tremor = Random.insideUnitSphere * (.0045f * t);
+                        m.position = m.basePosition + Vector3.down * sag + tremor;
+                        UpdateMacroSlicePoses(in m);
+                        macroFlying[i] = m;
+                        continue;
+                    }
+                    m.released = true;
+                    m.position = m.basePosition + Vector3.down * .024f;
+                    m.body = PopMacroBody(in m);
+                    EmitTrickle(m.position - Vector3.up * (m.extents.y * .85f));
+                }
+
+                bool shatterNow = false;
+                if (m.body != null)
+                {
+                    m.position = m.body.transform.position;
+                    m.rotation = m.body.transform.rotation;
+                    Vector3 vel = m.body.linearVelocity;
+                    m.spin = m.body.angularVelocity;
+                    float hh = HalfHeight(in m.rotation, in m.extents);
+                    float floorY = Floor(m.position, ground);
+                    // Detect hard impact against ground or lower slab
+                    bool hitFloor = m.position.y - hh <= floorY + .16f && m.age > m.releaseDelay + .12f;
+                    bool sharpDecel = m.prevVelY < -2.1f && vel.y > m.prevVelY * .52f;
+                    m.prevVelY = vel.y;
+                    m.velocity = vel;
+                    shatterNow = hitFloor || sharpDecel || m.body.IsSleeping() || m.age > 3.2f;
+                }
+                else
+                {
+                    m.velocity += Physics.gravity * dt;
+                    m.rotation = Quaternion.Euler(m.spin * (dt * Mathf.Rad2Deg)) * m.rotation;
+                    Vector3 delta = m.velocity * dt;
+                    float len = delta.magnitude;
+                    float hh = HalfHeight(in m.rotation, in m.extents);
+                    if (len > .0001f && Physics.Raycast(m.position, delta / len, out var hit, len,
+                        Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                    {
+                        m.position = hit.point + hit.normal * .08f;
+                        shatterNow = true;
+                    }
+                    else
+                    {
+                        m.position += delta;
+                        if (m.position.y - hh <= Floor(m.position, ground) + .08f || m.age > 3.2f)
+                            shatterNow = true;
+                    }
+                }
+
+                if (shatterNow)
+                {
+                    ShatterMacroMonolith(ref m);
+                    macroFlying[i] = macroFlying[macroFlying.Count - 1];
+                    macroFlying.RemoveAt(macroFlying.Count - 1);
+                }
+                else
+                {
+                    UpdateMacroSlicePoses(in m);
+                    macroFlying[i] = m;
+                }
+            }
+        }
+
+        private void UpdateMacroSlicePoses(in MacroFlight m)
+        {
+            int end = m.sliceStart + m.sliceCount;
+            for (int s = m.sliceStart; s < end; s++)
+            {
+                MicroSlice slice = macroSlices[s];
+                m.batch.SetPose(slice.group, m.position + m.rotation * slice.localOffset, m.rotation);
+            }
+        }
+
+        private void ShatterMacroMonolith(ref MacroFlight m)
+        {
+            ReleaseBody(ref m.body);
+            SecondaryShatters++;
+
+            float impactSpeed = Mathf.Clamp(Mathf.Abs(m.velocity.y) + m.velocity.magnitude * .4f, 1.2f, 8.5f);
+            EmitDust(m.position, Mathf.Clamp(m.extents.magnitude * 1.15f, .9f, 2.8f),
+                Mathf.Clamp(m.sliceCount * 2, 8, 28), .52f, Vector3.up * .4f);
+            EmitGrit(m.position, Vector3.up, Mathf.Clamp(m.extents.magnitude, .7f, 2.0f), Mathf.Clamp(m.sliceCount * 2, 6, 24));
+            AddGroundMark(new Vector3(m.position.x, ground, m.position.z), Mathf.Clamp(m.extents.magnitude * 1.4f, 1.5f, 5.5f), 0f, .42f);
+
+            int end = m.sliceStart + m.sliceCount;
+            int physBudget = Mathf.Min(2, available.Count > 24 ? 2 : 0);
+            for (int s = m.sliceStart; s < end; s++)
+            {
+                MicroSlice slice = macroSlices[s];
+                Vector3 worldPos = m.position + m.rotation * slice.localOffset;
+                worldPos.y = Mathf.Max(worldPos.y, ground + slice.extents.y + .03f);
+                Vector3 radial = worldPos - m.position;
+                radial.y = Mathf.Abs(radial.y) * .25f + .18f;
+                radial = radial.sqrMagnitude > 1e-4f ? radial.normalized : Random.onUnitSphere;
+
+                Vector3 subVel = new Vector3(m.velocity.x * .45f, Mathf.Abs(m.velocity.y) * .16f, m.velocity.z * .45f)
+                    + (radial + m.outward * .35f + Random.insideUnitSphere * .35f) * (impactSpeed * Random.Range(.28f, .62f));
+
+                var sub = new Flight
+                {
+                    batch = m.batch,
+                    group = slice.group,
+                    count = slice.count,
+                    material = slice.material,
+                    basePosition = worldPos,
+                    position = worldPos,
+                    rotation = m.rotation,
+                    extents = slice.extents,
+                    velocity = subVel,
+                    spin = m.spin * .5f + Random.insideUnitSphere * (2.5f + impactSpeed * .65f),
+                    releaseDelay = 0f,
+                    released = true
+                };
+
+                if (physBudget > 0 && slice.count >= 6 && available.Count > 16)
+                {
+                    EnableBody(ref sub);
+                    physBudget--;
+                }
+                sub.batch.SetPose(sub.group, sub.position, sub.rotation);
+                flying.Add(sub);
+            }
+        }
+
+        private readonly List<int> ballisticIndices = new List<int>(1024);
+
+        public void Step(float dt, Camera cam = null, Vector3 sunDir = default)
+        {
+            if (sunDir.sqrMagnitude < .01f) sunDir = new Vector3(-.4f, -.78f, -.47f);
+
+            // Update transient flash lights and expanding shockwave shells.
+            for (int i = 0; i < flashes.Length; i++)
+            {
+                if (!flashes[i].light.enabled) continue;
+                flashes[i].age += dt;
+                float t = flashes[i].age / flashes[i].duration;
+                if (t >= 1f) flashes[i].light.enabled = false;
+                else flashes[i].light.intensity = flashes[i].peakIntensity * (1f - t) * (1f - t);
+            }
+            for (int i = 0; i < rings.Length; i++)
+            {
+                if (!rings[i].transform.gameObject.activeSelf) continue;
+                rings[i].age += dt;
+                float t = rings[i].age / rings[i].duration;
+                if (t >= 1f)
+                {
+                    rings[i].transform.gameObject.SetActive(false);
+                }
+                else
+                {
+                    float ease = 1f - (1f - t) * (1f - t);
+                    rings[i].transform.localScale = Vector3.one * (Mathf.Lerp(.5f, rings[i].maxRadius * 2f, ease));
+                    rings[i].props.SetColor("_Tint", new Color(.86f, .83f, .77f, .32f * (1f - t) * (1f - t)));
+                    rings[i].renderer.SetPropertyBlock(rings[i].props);
+                }
+            }
+
+            // 1. Step cascading & toppling macro wall monoliths (releasing & shattering into micro-flights).
+            StepMacroMonoliths(dt);
+            if (macroFlying.Count == 0 && macroSlices.Count > 0)
+                macroSlices.Clear();
+
+            // 2. Gather ballistic fragments for parallel Burst/Job kinematics + batched RaycastCommand.
+            ballisticIndices.Clear();
+            for (int i = 0; i < flying.Count; i++)
             {
                 Flight f = flying[i];
                 f.age += dt;
-                bool done;
+
+                if (!f.released)
+                {
+                    if (f.age < f.releaseDelay)
+                    {
+                        float t = f.age / Mathf.Max(.01f, f.releaseDelay);
+                        f.position = f.basePosition + Vector3.down * (t * t * .018f) + Random.insideUnitSphere * (.003f * t);
+                        f.batch.SetPose(f.group, f.position, f.rotation);
+                        flying[i] = f;
+                        continue;
+                    }
+                    f.released = true;
+                    f.position = f.basePosition + Vector3.down * .018f;
+                    if (available.Count > 0 && f.material != 5 && f.extents.sqrMagnitude > .018f)
+                        EnableBody(ref f);
+                }
+
+                flying[i] = f;
+                if (f.body == null && f.contactTime <= 0f)
+                    ballisticIndices.Add(i);
+            }
+
+            if (ballisticIndices.Count > 0)
+                RunBatchedBallistics(dt);
+
+            // 3. Finalize PhysX bodies, landing Slerp, settling, and landing dust puffs.
+            for (int i = flying.Count - 1; i >= 0; i--)
+            {
+                Flight f = flying[i];
+                if (!f.released) continue;
+
+                bool done = false;
+                float hh;
                 if (f.body != null)
                 {
                     f.position = f.body.transform.position;
                     f.rotation = f.body.transform.rotation;
                     f.velocity = f.body.linearVelocity;
                     f.spin = f.body.angularVelocity;
+                    hh = HalfHeight(in f.rotation, in f.extents);
+
                     bool quiet = f.body.IsSleeping() || (f.velocity.sqrMagnitude < .018f && f.spin.sqrMagnitude < .06f);
-                    f.quiet = quiet ? f.quiet + dt : 0;
-                    done = f.quiet > .65f;
-                    if (!done && (f.position.y < ground - .1f || f.age > 6))
+                    f.quiet = quiet ? f.quiet + dt : 0f;
+                    done = f.quiet > .62f;
+                    if (!done && (f.position.y < ground - .1f || f.age > 4.6f))
                     {
                         Release(ref f);
-                        f.velocity = Vector3.ClampMagnitude(f.velocity, 3);
+                        f.velocity = Vector3.ClampMagnitude(f.velocity, 2.5f);
                     }
                 }
-                else done = Ballistic(ref f, dt);
+                else
+                {
+                    hh = HalfHeight(in f.rotation, in f.extents);
+                    if (f.contactTime > 0f)
+                    {
+                        f.contactTime += dt;
+                        f.rotation = Quaternion.Slerp(f.rotation, f.restRotation, Mathf.Min(1f, dt * 13f));
+                        f.position.y = Floor(f.position, f.support) + HalfHeight(in f.rotation, in f.extents);
+                        done = f.contactTime > .30f;
+                    }
+                    else if (f.age > 5.4f)
+                    {
+                        Land(ref f, Surface(f.position));
+                        done = true;
+                    }
+                }
 
-                float bottom = f.position.y - HalfHeight(f);
-                if (!f.landed && (done || f.contactTime > 0 || bottom < ground + .055f && f.age > .16f))
+                float bottom = f.position.y - hh;
+                if (!f.landed && (done || f.contactTime > 0f || (bottom < ground + .055f && f.age > .16f)))
                 {
                     f.landed = true;
-                    if (f.count > 1 || f.extents.sqrMagnitude > .06f)
-                        Emit(f.position, Mathf.Clamp(f.extents.magnitude * 1.9f, .34f, 1.35f), 2, .28f);
+                    if (f.count > 1 || f.extents.sqrMagnitude > .05f)
+                        EmitDust(f.position, Mathf.Clamp(f.extents.magnitude * 1.9f, .34f, 1.45f), 2, .29f);
                 }
 
                 if (done) done = Settle(ref f);
-                f.batch.SetPose(f.group, f.position, f.rotation);
+                if (!done) f.batch.SetPose(f.group, f.position, f.rotation);
+
                 if (done)
                 {
                     int last = flying.Count - 1;
@@ -372,23 +1267,132 @@ namespace ColonyPrototype.Range
                 }
                 else flying[i] = f;
             }
-            foreach (var pile in piles.Values) pile.Draw();
+
+            foreach (var pile in piles.Values) pile.Draw(cam, sunDir);
+        }
+
+        private void RunBatchedBallistics(float dt)
+        {
+            int count = ballisticIndices.Count;
+            var positions = new NativeArray<Vector3>(count, Allocator.TempJob);
+            var velocities = new NativeArray<Vector3>(count, Allocator.TempJob);
+            var spins = new NativeArray<Vector3>(count, Allocator.TempJob);
+            var extents = new NativeArray<Vector3>(count, Allocator.TempJob);
+            var rotations = new NativeArray<Quaternion>(count, Allocator.TempJob);
+            var materials = new NativeArray<byte>(count, Allocator.TempJob);
+            var ages = new NativeArray<float>(count, Allocator.TempJob);
+            var halfHeights = new NativeArray<float>(count, Allocator.TempJob);
+            var commands = new NativeArray<RaycastCommand>(count, Allocator.TempJob);
+            var hits = new NativeArray<RaycastHit>(count, Allocator.TempJob);
+
+            for (int k = 0; k < count; k++)
+            {
+                Flight f = flying[ballisticIndices[k]];
+                positions[k] = f.position;
+                velocities[k] = f.velocity;
+                spins[k] = f.spin;
+                extents[k] = f.extents;
+                rotations[k] = f.rotation;
+                materials[k] = f.material;
+                ages[k] = f.age;
+            }
+
+            var kinJob = new BallisticKinematicsJob
+            {
+                dt = dt,
+                gravity = Physics.gravity,
+                layerMask = Physics.DefaultRaycastLayers,
+                positions = positions,
+                velocities = velocities,
+                spins = spins,
+                extents = extents,
+                rotations = rotations,
+                materials = materials,
+                ages = ages,
+                halfHeights = halfHeights,
+                commands = commands
+            };
+
+            JobHandle kinHandle = kinJob.Schedule(count, 32);
+            RaycastCommand.ScheduleBatch(commands, hits, 32, kinHandle).Complete();
+
+            for (int k = 0; k < count; k++)
+            {
+                int idx = ballisticIndices[k];
+                Flight f = flying[idx];
+                f.velocity = velocities[k];
+                f.rotation = rotations[k];
+                float bottom = halfHeights[k];
+                RaycastHit hit = hits[k];
+
+                if (hit.collider != null)
+                {
+                    f.position = hit.point + hit.normal * (hit.normal.y > .65f ? bottom : .025f);
+                    if (hit.normal.y > .65f && f.velocity.y <= 0f)
+                    {
+                        Land(ref f, hit.point.y);
+                        flying[idx] = f;
+                        continue;
+                    }
+                    float bounce = f.material == 6 ? .44f : (f.material == 5 ? .22f : .32f);
+                    f.velocity = Vector3.Reflect(f.velocity, hit.normal) * bounce;
+                }
+                else
+                {
+                    f.position += f.velocity * dt;
+                }
+
+                if (f.velocity.y <= 0f && f.position.y <= Floor(f.position, ground) + bottom)
+                    Land(ref f, ground);
+
+                flying[idx] = f;
+            }
+
+            positions.Dispose();
+            velocities.Dispose();
+            spins.Dispose();
+            extents.Dispose();
+            rotations.Dispose();
+            materials.Dispose();
+            ages.Dispose();
+            halfHeights.Dispose();
+            commands.Dispose();
+            hits.Dispose();
         }
 
         public void Clear()
         {
-            foreach (var flight in flying)
+            for (int i = 0; i < flying.Count; i++)
             {
-                var f = flight;
+                var f = flying[i];
                 Release(ref f);
             }
+            for (int i = 0; i < macroFlying.Count; i++)
+            {
+                var m = macroFlying[i];
+                ReleaseBody(ref m.body);
+            }
             flying.Clear();
+            macroFlying.Clear();
+            macroSlices.Clear();
             perched.Clear();
             heights.Clear();
+            cellBurials.Clear();
             foreach (var pile in piles.Values) pile.Dispose();
             piles.Clear();
-            Parts = Bricks = Plates = Settled = DroppedAgain = 0;
+
+            Parts = Bricks = Plates = Settled = DroppedAgain = SecondaryShatters = 0;
             dust.Clear();
+            sparks.Clear();
+            grit.Clear();
+
+            for (int i = 0; i < flashes.Length; i++)
+                if (flashes[i].light != null) flashes[i].light.enabled = false;
+            for (int i = 0; i < rings.Length; i++)
+                if (rings[i].transform != null) rings[i].transform.gameObject.SetActive(false);
+
+            groundMarkCount = groundMarkCursor = 0;
+            if (floorMaterial != null) floorMaterial.SetInt("_GroundMarkCount", 0);
         }
 
         public void Dispose() => Clear();

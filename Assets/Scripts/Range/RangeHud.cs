@@ -4,11 +4,11 @@ namespace ColonyPrototype.Range
 {
     internal sealed partial class DestructionRange
     {
-        private static readonly string[] Tools = { "B   Постройка", "1   Пуля", "2   Снаряд", "3   Артиллерия", "4   Тяжёлый" };
-        private static readonly Color Ink = new(.92f, .95f, .94f);
-        private static readonly Color Mint = new(.54f, .91f, .76f);
-        private static readonly Color Panel = new(.055f, .085f, .103f, .96f);
-        private static readonly Color Muted = new(.70f, .77f, .79f);
+        private static readonly string[] Tools = { "B   Постройка", "1   Пуля", "2   Снаряд", "3   Артиллерия", "4   Тяжёлый", "5   Бомба" };
+        private static readonly Color Ink = new Color(.92f, .95f, .94f);
+        private static readonly Color Mint = new Color(.54f, .91f, .76f);
+        private static readonly Color Panel = new Color(.055f, .085f, .103f, .96f);
+        private static readonly Color Muted = new Color(.70f, .77f, .79f);
         private GUIStyle label, bold;
         private static float Scale => Mathf.Min(1.3f, Screen.width / 1020f, Screen.height / 550f);
 
@@ -53,12 +53,12 @@ namespace ColonyPrototype.Range
             Fill(new Rect(0, h - 96, w, 96), Panel);
             float left = (w - 996) * .5f;
             for (int i = 0; i < Tools.Length; i++)
-                if (Button(new Rect(left + i * 145, h - 84, 138, 40), Tools[i],
+                if (Button(new Rect(left + i * 127, h - 84, 121, 40), Tools[i],
                     i == 0 ? building : !building && weapon == i - 1)) SetTool(i - 1);
-            if (Button(new Rect(left + 727, h - 84, 269, 40),
-                variant == 0 ? "Tab    Пошарпанный дом    ›" : "Tab    Обычный дом    ›")) NextModel();
+            if (Button(new Rect(left + 764, h - 84, 232, 40),
+                variant == 0 ? "Tab   Пошарпанный дом   ›" : "Tab   Обычный дом   ›")) NextModel();
             string help = building ? "ЛКМ  поставить    ·    R  повернуть    ·    Tab  сменить дом" :
-                weapon == 0 ? "ЛКМ  выстрел    ·    Удерживайте для очереди" : "ЛКМ  выстрел по курсору    ·    1–4  мощность";
+                weapon == 0 ? "ЛКМ  выстрел    ·    Удерживайте для очереди" : "ЛКМ  выстрел по курсору    ·    1–5  мощность";
             Text(new Rect(0, h - 41, w, 37), help + "     /     WASD  движение   ·   ПКМ  обзор   ·   Q/E  поворот   ·   Shift/Ctrl  высота   ·   СКМ  сдвиг   ·   Колесо  зум", Muted);
             GUI.matrix = saved;
         }

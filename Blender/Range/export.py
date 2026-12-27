@@ -160,13 +160,27 @@ for obj in objects:
             continue
         mat, tint = material(m.materials[tris[0].material_index])
         lo, hi = xyz[group].min(axis=0), xyz[group].max(axis=0)
-        # Tile large slabs, long copings and fascia into destructible spans.
+        # Tile large slabs, long copings and fascia into staggered irregular spans
+        # so collapsed concrete plates break along varied fracture lines rather than uniform squares.
         if len(group) == 8 and mat in (1, 2, 3):
-            cuts = np.ceil((hi-lo) / [1.50, 2, 1.50]).astype(int).clip(1)
-            step = (hi-lo) / cuts
-            for index in product(*(range(n) for n in cuts)):
-                start = lo + step * index
-                add("slabs", start, start + step, mat, tint)
+            cuts = np.ceil((hi-lo) / [1.35, 2.0, 1.35]).astype(int).clip(1)
+            xs = np.linspace(lo[0], hi[0], cuts[0] + 1)
+            ys = np.linspace(lo[1], hi[1], cuts[1] + 1)
+            zs = np.linspace(lo[2], hi[2], cuts[2] + 1)
+            for iy in range(cuts[1]):
+                for iz in range(cuts[2]):
+                    z0, z1 = zs[iz], zs[iz + 1]
+                    stagger = 0.22 * (hi[0] - lo[0]) / max(1, cuts[0]) if (iz & 1) and cuts[0] > 1 else 0.0
+                    row_xs = xs.copy()
+                    if stagger > 0.0:
+                        for ix in range(1, cuts[0]):
+                            jitter = ((ix * 73 + iz * 37) % 11 - 5) * 0.025
+                            row_xs[ix] = np.clip(xs[ix] + stagger * (1 if ix % 2 else -0.6) + jitter, xs[0] + 0.25, xs[-1] - 0.25)
+                        row_xs.sort()
+                    for ix in range(cuts[0]):
+                        start = np.array([row_xs[ix], ys[iy], z0], dtype="f")
+                        end = np.array([row_xs[ix + 1], ys[iy + 1], z1], dtype="f")
+                        add("slabs", start, end, mat, tint)
         else:
             add("fixtures", lo, hi, mat, tint, tris=triangles(tris, m, xyz, uv))
 
