@@ -56,10 +56,10 @@ namespace ColonyPrototype.Range
                 if (Button(new Rect(left + i * 145, h - 84, 138, 40), Tools[i],
                     i == 0 ? building : !building && weapon == i - 1)) SetTool(i - 1);
             if (Button(new Rect(left + 727, h - 84, 269, 40),
-                variant == 0 ? "Tab    Дом с пристройкой    ›" : "Tab    Обычный дом    ›")) NextModel();
+                variant == 0 ? "Tab    Пошарпанный дом    ›" : "Tab    Обычный дом    ›")) NextModel();
             string help = building ? "ЛКМ  поставить    ·    R  повернуть    ·    Tab  сменить дом" :
                 weapon == 0 ? "ЛКМ  выстрел    ·    Удерживайте для очереди" : "ЛКМ  выстрел по курсору    ·    1–4  мощность";
-            Text(new Rect(0, h - 41, w, 37), help + "       /       WASD  движение    ·    ПКМ  обзор    ·    Колесо  зум    ·    Q / E  высота", Muted);
+            Text(new Rect(0, h - 41, w, 37), help + "     /     WASD  движение   ·   ПКМ  обзор   ·   Q/E  поворот   ·   Shift/Ctrl  высота   ·   СКМ  сдвиг   ·   Колесо  зум", Muted);
             GUI.matrix = saved;
         }
     }

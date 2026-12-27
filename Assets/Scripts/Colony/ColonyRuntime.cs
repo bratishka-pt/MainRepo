@@ -146,7 +146,7 @@ namespace ColonyPrototype
         public void StartRange()
         {
             if (mode != Mode.Menu || range != null) return;
-            range = new Range.DestructionRange(mapCamera);
+            range = new Range.DestructionRange(mapCamera, WorldSettings);
         }
 
         public void StartSolo(int? customSeed = null)

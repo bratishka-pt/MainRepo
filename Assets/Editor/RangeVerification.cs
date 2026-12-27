@@ -125,7 +125,7 @@ public static class RangeVerification
                 Check(grime.width == 2688 && grime.height == 896 && grime.format == TextureFormat.R8, "weather mask");
                 var models = (Array)Field(range, "models");
                 var model = models.GetValue(0);
-                Check((int)Field(model, "bricks") == 21099, "worn model");
+                Check((int)Field(model, "bricks") == 20153, "worn model");
                 foreach (string lod in new[] { "near", "far" })
                     Debug.Log($"HM10 {lod} triangles {((Mesh)Field(model, lod)).triangles.Length / 3}");
             }
@@ -182,7 +182,7 @@ public static class RangeVerification
             {
                 if (Time.realtimeSinceStartup - shotTime < 3) return;
                 Capture("HM10-ruins");
-                Check(Count("Bricks") > 7000 && Count("Plates") > 0, "brick and slab retention");
+                Check(Count("Bricks") > 6500 && Count("Plates") > 0, "brick and slab retention");
                 Call("Clear");
                 Check(Count("Parts") == 0, "manual reset clears rubble");
                 for (int i = -2; i <= 2; i++)
@@ -226,7 +226,7 @@ public static class RangeVerification
                 });
                 expected += last;
                 Check(Count("DroppedAgain") > 0, $"lost support {Count("DroppedAgain")}");
-                Check(Count("Bricks") == 21099 + 4*bricksPerImpact, $"complete house and four craters {Count("Bricks")}");
+                Check(Count("Bricks") == 20153 + 4*bricksPerImpact, $"complete house and four craters {Count("Bricks")}");
                 Check(Count("Parts") == expected, "second impact retains earlier rubble");
                 shotTime = Time.realtimeSinceStartup;
             }

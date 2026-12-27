@@ -21,6 +21,7 @@ namespace ColonyPrototype.Range
         private static readonly float[] Powers = { 1.12f, 1.95f, 3.6f, 6.1f };
         private static readonly float[] Speeds = { 145, 95, 62, 42 };
         private readonly Camera map, camera;
+        private readonly CameraMovement cameraMovement;
         private readonly Light sun;
         private readonly Quaternion originalLight;
         private readonly Transform root, ghost;
@@ -39,22 +40,25 @@ namespace ColonyPrototype.Range
         private bool building, canPlace, exit;
         private float cooldown, elapsed;
         private int frames;
-        private Vector3 pivot;
-        private float distance, yaw, pitch;
         private string stats = "";
         private RangeModel Selected => models[variant] ??= new RangeModel(variant == 0 ? "Worn" : "Standard", builder);
 
-        public DestructionRange(Camera map)
+        public DestructionRange(Camera map, ColonyWorldSettings settings = null)
         {
             this.map = map;
             root = new GameObject("Destruction range").transform;
             root.position = Origin;
             camera = Child("Range camera").AddComponent<Camera>();
             camera.nearClipPlane = .05f;
-            camera.farClipPlane = 175;
+            camera.farClipPlane = map != null ? Mathf.Max(map.farClipPlane, 1200f) : 1200f;
             camera.fieldOfView = 46;
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.backgroundColor = new Color(.75f, .82f, .87f);
+            cameraMovement = camera.gameObject.AddComponent<CameraMovement>();
+            cameraMovement.ApplySettings(settings);
+            cameraMovement.SetBounds(new Vector2(-120f, -120f), new Vector2(120f, 120f), Origin.y + 120f);
+            cameraMovement.SampleGroundHeight = _ => Origin.y;
+            cameraMovement.IsPointerOverInterface = IsPointerOverHud;
             var rendering = camera.GetUniversalAdditionalCameraData();
             camera.allowHDR = false;
             rendering.volumeLayerMask = 0;
@@ -155,14 +159,14 @@ namespace ColonyPrototype.Range
         private void Reset()
         {
             Clear();
-            pivot = Origin + new Vector3(.65f, 2.65f, -.6f);
-            distance = 21;
-            yaw = -26;
-            pitch = 16;
             turns = 0;
             Place(Origin, Quaternion.identity);
             SetTool(weapon);
-            SetCamera();
+            const float startYaw = -26f;
+            const float startPitch = 16f;
+            var rot = Quaternion.Euler(startPitch, startYaw, 0f);
+            Vector3 startPos = Origin + new Vector3(.65f, 2.65f, -.6f) - rot * Vector3.forward * 21f;
+            cameraMovement.SetPose(startPos, startYaw, startPitch);
         }
 
         private bool Fits(Vector3 position, Quaternion rotation)
@@ -189,40 +193,14 @@ namespace ColonyPrototype.Range
             ghost.gameObject.SetActive(false);
         }
 
-        private void SetCamera()
-        {
-            var rot = Quaternion.Euler(pitch, yaw, 0);
-            Vector3 position = pivot - rot * Vector3.forward * distance;
-            position.y = Mathf.Max(Origin.y + .28f, position.y);
-            camera.transform.SetPositionAndRotation(position, rot);
-        }
-
-        private void Navigate(float dt)
-        {
-            if (Input.GetMouseButton(1))
-            {
-                yaw += Input.GetAxisRaw("Mouse X") * 3f;
-                pitch = Mathf.Clamp(pitch - Input.GetAxisRaw("Mouse Y") * 3f, -10, 87);
-            }
-            float x = Input.GetAxisRaw("Horizontal");
-            float z = Input.GetAxisRaw("Vertical");
-            float y = (Input.GetKey(KeyCode.E) ? 1 : 0) - (Input.GetKey(KeyCode.Q) ? 1 : 0);
-            pivot += Quaternion.Euler(0, yaw, 0) * new Vector3(x, y, z) * (dt * (3 + distance * .48f));
-            if (Input.GetMouseButton(2))
-                pivot -= Quaternion.Euler(0, yaw, 0) * new Vector3(Input.GetAxisRaw("Mouse X"), 0,
-                    Input.GetAxisRaw("Mouse Y")) * (.035f * distance);
-            pivot.x = Mathf.Clamp(pivot.x, -58, 58);
-            pivot.z = Mathf.Clamp(pivot.z, -58, 58);
-            pivot.y = Mathf.Clamp(pivot.y, Origin.y + .2f, Origin.y + 13);
-            distance = Mathf.Clamp(distance * Mathf.Pow(.86f, Input.mouseScrollDelta.y), .7f, 90);
-            SetCamera();
-        }
+        private bool IsPointerOverHud(Vector2 pointer) =>
+            pointer.y < 103 * Scale || pointer.y > Screen.height - 65 * Scale ||
+            pointer.x < 0 || pointer.x > Screen.width;
 
         public bool Step()
         {
-            if (exit || Input.GetKeyDown(KeyCode.Escape)) return false;
+            if (exit || (Input.GetKeyDown(KeyCode.Escape) && !cameraMovement.IsFreelyRotating && !cameraMovement.ConsumedEscapeThisFrame)) return false;
             float dt = Mathf.Min(.06f, Time.deltaTime);
-            Navigate(dt);
             if (Input.GetKeyDown(KeyCode.B)) SetTool(-1);
             if (Input.GetKeyDown(KeyCode.R)) turns = (turns + 1) % 4;
             if (Input.GetKeyDown(KeyCode.Tab)) NextModel();
@@ -231,8 +209,7 @@ namespace ColonyPrototype.Range
 
             Vector3 pointer = Input.mousePosition;
             Ray ray = camera.ScreenPointToRay(pointer);
-            bool over = pointer.y < 103 * Scale || pointer.y > Screen.height - 65 * Scale ||
-                pointer.x < 0 || pointer.x > Screen.width || Input.GetMouseButton(1) || Input.GetMouseButton(2);
+            bool over = cameraMovement.IsFreelyRotating || IsPointerOverHud(pointer) || Input.GetMouseButton(2);
             cooldown -= dt;
             if (building)
             {
@@ -331,6 +308,7 @@ namespace ColonyPrototype.Range
 
         public void Dispose()
         {
+            if (cameraMovement != null) cameraMovement.enabled = false;
             root.gameObject.SetActive(false);
             foreach (var h in houses) h.Dispose();
             foreach (var model in models) model?.Dispose();

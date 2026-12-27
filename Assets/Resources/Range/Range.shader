@@ -72,7 +72,6 @@ Shader "Colony/Range"
             {
                 float2 uv = i.uv.xy;
                 float3 n = SafeNormalize(i.normal);
-                float d = distance(i.pos, _WorldSpaceCameraPos);
                 half3 col = _Tint.rgb;
                 int mat = (int)round(i.uv.z);
                 if (_Mode == 1)
@@ -153,7 +152,7 @@ Shader "Colony/Range"
                 // Compress highlights without washing out midtones or clipping individual channels.
                 float peak = max(rgb.x,max(rgb.y,rgb.z));
                 if (peak > .67) rgb *= (.67+.28*(1-exp(-3.57*(peak-.67)))) / peak;
-                return half4(saturate(lerp(rgb,float3(.53,.65,.73),smoothstep(42,155,d))),1);
+                return half4(saturate(rgb),1);
             }
             ENDHLSL
         }

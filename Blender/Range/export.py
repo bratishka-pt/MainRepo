@@ -124,7 +124,11 @@ for obj in objects:
     xyz = array(m.vertices, "co", 3)
     matrix = np.array(obj.matrix_world)
     xyz = (xyz @ matrix[:3, :3].T + matrix[:3, 3])[:, [0, 2, 1]]
-    uv = array(m.uv_layers.active.data, "uv", 2)
+    if m.uv_layers.active and len(m.uv_layers.active.data) == len(m.loops):
+        uv = array(m.uv_layers.active.data, "uv", 2)
+    else:
+        loop_verts = array(m.loops, "vertex_index", 1, "i")[:, 0]
+        uv = xyz[loop_verts][:, [0, 2]] * 1.5
     if "brick_count" in obj:
         count = obj["brick_count"]
         ids = array(m.attributes["brick_id"].data, "value", 1, "i").reshape(count, -1)[:, 0]
