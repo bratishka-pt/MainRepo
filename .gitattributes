@@ -172,3 +172,5 @@ LightingData.asset     binary
 
 # HM10 geometry and raw R8 mask must retain their exact byte layout.
 Assets/Resources/Range/*.bytes binary
+# Keep the small HM10 textures directly in Git so every pull has them without LFS.
+Assets/Resources/Range/*.png -lfs -filter -diff -merge -text
