@@ -207,6 +207,10 @@ public static class RangeVerification
                 cam.transform.position = origin + new Vector3(1.8f, 1.55f, -6.2f);
                 cam.transform.LookAt(origin + new Vector3(2.4f, .25f, -3.9f));
                 Capture("HM10-closeup-rubble");
+                // Low side view across the heap to verify bricks & slabs stack in real 3D layers.
+                cam.transform.position = origin + new Vector3(7.5f, 1.1f, -8.5f);
+                cam.transform.LookAt(origin + new Vector3(2.2f, .45f, -3.6f));
+                Capture("HM10-pile-side");
                 cam.transform.SetPositionAndRotation(savedPos, savedRot);
                 Check(Count("Bricks") > 6500 && Count("Plates") > 0, "brick and slab retention");
                 Check(Count("SecondaryShatters") > 0, $"macro wall secondary shatter {Count("SecondaryShatters")}");
@@ -253,6 +257,11 @@ public static class RangeVerification
                 Check(Count("Settled") == expected && Count("Moving") == 0,
                     $"resting {Count("Settled")} / {expected}, bricks {Count("Bricks")}, panels {Count("Plates")}");
                 Capture("HM10-stress");
+                float pileHeight = (float)debris.GetType().GetProperty("MaxPileHeight").GetValue(debris);
+                float heapVolume = (float)debris.GetType().GetProperty("HeapVolume").GetValue(debris);
+                // ~35k bricks/slabs (~0.002 m3 each) must form real 3D layered heaps instead of sinking into one flat carpet.
+                Check(pileHeight > .45f && heapVolume > 35f,
+                    $"rubble layers keep volume (max pile {pileHeight:F2} m, heap {heapVolume:F1} m3)");
                 var houses = (IList)Field(range, "houses");
                 object center = houses[12];
                 int bricksPerImpact = Count("Bricks") / 5;

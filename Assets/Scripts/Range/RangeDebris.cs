@@ -74,6 +74,20 @@ namespace ColonyPrototype.Range
         public const int Limit = 128;
         private const int MaxGroundMarks = 32;
 
+        // High-resolution 20cm (5 cells/m) 2.5D heightfield for volume-conserving 3D rubble layering.
+        private const float GridStep = .20f;
+        private const float InvGridStep = 1f / GridStep;
+        private const float GridCellArea = GridStep * GridStep;
+        private const int GridHalf = 360; // Covers [-72m .. +72m]
+        private const int GridSize = GridHalf * 2;
+        private const float RubbleBulking = 1.42f; // Natural void/bulking factor of tumbled masonry & slabs
+
+        private struct FootprintSample
+        {
+            public int gx, gz;
+            public float dy, cellH, reqPosY, weight;
+        }
+
         private struct Flight
         {
             public RubbleBatch batch;
@@ -82,7 +96,7 @@ namespace ColonyPrototype.Range
             public Rigidbody body;
             public Vector3 basePosition, position, velocity, spin, extents;
             public Quaternion rotation, restRotation;
-            public float age, releaseDelay, quiet, contactTime, support;
+            public float age, releaseDelay, quiet, contactTime, support, solidVolume;
             public bool released, landed;
         }
 
@@ -90,6 +104,7 @@ namespace ColonyPrototype.Range
         {
             public int group, count;
             public byte material;
+            public float solidVolume;
             public Vector3 localOffset, extents;
         }
 
@@ -130,10 +145,14 @@ namespace ColonyPrototype.Range
         private readonly List<Flight> flying = new List<Flight>(1024);
         private readonly List<MacroFlight> macroFlying = new List<MacroFlight>(64);
         private readonly List<MicroSlice> macroSlices = new List<MicroSlice>(512);
-        private readonly List<Flight> perched = new List<Flight>(256);
+        private readonly List<Flight> perched = new List<Flight>(512);
         private readonly Dictionary<Transform, RubbleBatch> piles = new Dictionary<Transform, RubbleBatch>();
-        private readonly Dictionary<Vector3Int, float> heights = new Dictionary<Vector3Int, float>();
+        private readonly float[] groundHeights = new float[GridSize * GridSize];
+        private int minDirtyGx = GridSize, maxDirtyGx = -1, minDirtyGz = GridSize, maxDirtyGz = -1;
+        private readonly Dictionary<Vector3Int, float> perchedHeights = new Dictionary<Vector3Int, float>();
         private readonly Dictionary<Vector3Int, List<BuriedCandidate>> cellBurials = new Dictionary<Vector3Int, List<BuriedCandidate>>();
+        private readonly FootprintSample[] scratchFootprint = new FootprintSample[1024];
+        private readonly float[] scratchTopVals = new float[12];
 
         private readonly List<int> members = new List<int>(160);
         private readonly List<int> subMembers = new List<int>(32);
@@ -170,6 +189,38 @@ namespace ColonyPrototype.Range
         public int Plates { get; private set; }
         public int DroppedAgain { get; private set; }
         public int SecondaryShatters { get; private set; }
+
+        public float MaxPileHeight
+        {
+            get
+            {
+                if (maxDirtyGx < minDirtyGx) return 0f;
+                float maxH = 0f;
+                for (int gz = minDirtyGz; gz <= maxDirtyGz; gz++)
+                {
+                    int row = gz * GridSize;
+                    for (int gx = minDirtyGx; gx <= maxDirtyGx; gx++)
+                        if (groundHeights[row + gx] > maxH) maxH = groundHeights[row + gx];
+                }
+                return maxH;
+            }
+        }
+
+        public float HeapVolume
+        {
+            get
+            {
+                if (maxDirtyGx < minDirtyGx) return 0f;
+                double sum = 0.0;
+                for (int gz = minDirtyGz; gz <= maxDirtyGz; gz++)
+                {
+                    int row = gz * GridSize;
+                    for (int gx = minDirtyGx; gx <= maxDirtyGx; gx++)
+                        sum += groundHeights[row + gx];
+                }
+                return (float)(sum * GridCellArea);
+            }
+        }
 
         public RangeDebris(Transform root, Material rubbleMat, Material houseMat, Material floorMat,
             Material dustMat, Material sparkMat, Material gritMat, Material shockMat,
@@ -386,13 +437,16 @@ namespace ColonyPrototype.Range
 
                     bool blast = pending[index] == 1;
                     bool megaBomb = radius >= 15f;
+                    // Compact 1..6 brick clumps (instead of stiff 38-brick flat sheets) so masonry stacks
+                    // and interlocks naturally in 3D layers without rigid wall-carpets clipping through slabs!
                     int target = removed.Count < 60 ? 1 :
-                        removed.Count < 700 ? Random.Range(1, 8) :
-                        megaBomb ? Random.Range(10, 56) : Random.Range(4, blast ? 22 : 38);
+                        removed.Count < 700 ? Random.Range(1, 5) :
+                        megaBomb ? Random.Range(2, 9) : Random.Range(1, blast ? 5 : 7);
                     if (blast && !megaBomb && (house.TransformPoint(part.box.center) - point).sqrMagnitude < .64f)
-                        target = Random.Range(1, 4);
+                        target = Random.Range(1, 3);
 
-                    Bounds bounds = Gather(model, index, target, megaBomb ? 1.85f : 1.15f, megaBomb ? 1.35f : .85f);
+                    Bounds bounds = Gather(model, index, target, megaBomb ? .85f : .56f, megaBomb ? .65f : .44f);
+                    float solidVol = ComputeClusterVolume(model, members);
                     int group = AddClusterToBatch(model, batch, members, bounds);
 
                     Vector3 center = house.TransformPoint(bounds.center);
@@ -404,19 +458,24 @@ namespace ColonyPrototype.Range
                     float speed = blast
                         ? (megaBomb ? Mathf.Min(16.5f, 6.5f + Mathf.Max(0f, 1f - distFromPoint / (radius * 1.15f)) * 11f)
                                     : Mathf.Min(9.5f, 2.5f + radius * 1.65f))
-                        : .95f;
+                        : Random.Range(1.05f, 1.95f);
                     if (mat == 5) speed *= 1.85f; // Shattered glass bursts outward fast
                     else if (mat == 6) speed *= 1.25f;
 
                     // Directional spalling jet pushes debris along projectile vector near epicenter.
-                    // Clamp excessive vertical launch on heavy masonry so bricks arc realistically instead of shooting into the sky.
-                    float spallWeight = blast ? Mathf.Lerp(.55f, .2f, Mathf.Clamp01(distFromPoint / Mathf.Max(.4f, radius))) : .12f;
-                    Vector3 velocity = (outward * .68f + direction * (megaBomb ? .12f : spallWeight) + Random.insideUnitSphere * .52f
-                        + Vector3.up * .24f) * speed;
+                    // Collapsed masonry spreads laterally out from the wall line so ruins form natural 3D embankments.
+                    Vector3 wallOut = center - houseCenterWorld;
+                    wallOut.y = 0f;
+                    wallOut = wallOut.sqrMagnitude > 1e-4f ? wallOut.normalized : outward;
+                    float spallWeight = blast ? Mathf.Lerp(.55f, .2f, Mathf.Clamp01(distFromPoint / Mathf.Max(.4f, radius))) : .08f;
+                    Vector3 baseDir = blast
+                        ? (outward * .68f + direction * (megaBomb ? .12f : spallWeight) + Random.insideUnitSphere * .52f + Vector3.up * .24f)
+                        : (wallOut * Random.Range(.28f, .72f) + Random.insideUnitSphere * .75f + Vector3.up * .12f);
+                    Vector3 velocity = baseDir * speed;
                     float maxUpVel = megaBomb ? 6.8f : ((mat == 5 || mat == 6) ? 6.2f : 3.6f);
                     if (velocity.y > maxUpVel) velocity.y = maxUpVel;
 
-                    float spinScale = mat == 5 ? 16f : (blast ? 8.5f : 3.2f);
+                    float spinScale = mat == 5 ? 16f : (blast ? 8.5f : 3.8f);
                     float delay = 0f;
                     if (!blast)
                     {
@@ -437,6 +496,7 @@ namespace ColonyPrototype.Range
                         velocity = velocity,
                         spin = Random.insideUnitSphere * spinScale,
                         releaseDelay = delay,
+                        solidVolume = solidVol,
                         released = delay <= 0f
                     };
 
@@ -479,8 +539,9 @@ namespace ColonyPrototype.Range
             {
                 int seed = members[i];
                 if (pending[seed] != 3) continue;
-                int subTarget = Random.Range(4, 13);
-                Bounds subBounds = GatherWithKind(model, seed, 3, subTarget, .95f, .72f, subMembers);
+                int subTarget = Random.Range(1, 6);
+                Bounds subBounds = GatherWithKind(model, seed, 3, subTarget, .55f, .42f, subMembers);
+                float subVol = ComputeClusterVolume(model, subMembers);
                 int subGroup = AddClusterToBatch(model, batch, subMembers, subBounds);
                 Vector3 worldSub = house.TransformPoint(subBounds.center);
                 batch.SetPose(subGroup, worldSub, house.rotation);
@@ -490,6 +551,7 @@ namespace ColonyPrototype.Range
                     group = subGroup,
                     count = subMembers.Count,
                     material = (byte)model.parts[seed].material,
+                    solidVolume = subVol,
                     localOffset = subBounds.center - macroBounds.center,
                     extents = subBounds.extents
                 });
@@ -827,17 +889,97 @@ namespace ColonyPrototype.Range
             }
         }
 
+        private static float ComputeClusterVolume(RangeModel model, List<int> cluster)
+        {
+            float vol = 0f;
+            for (int i = 0; i < cluster.Count; i++)
+            {
+                Vector3 sz = model.parts[cluster[i]].box.size;
+                vol += sz.x * sz.y * sz.z;
+            }
+            return Mathf.Max(.00015f, vol);
+        }
+
         private static float HalfHeight(in Quaternion rotation, in Vector3 extents)
         {
             Vector3 up = Quaternion.Inverse(rotation) * Vector3.up;
             return Mathf.Abs(up.x) * extents.x + Mathf.Abs(up.y) * extents.y + Mathf.Abs(up.z) * extents.z;
         }
 
-        private static Vector3Int Cell(Vector3 p, float support) =>
-            new Vector3Int(Mathf.FloorToInt(p.x * 3f), Mathf.RoundToInt(support * 4f), Mathf.FloorToInt(p.z * 3f));
+        private static int WorldToGrid(float coord) =>
+            Mathf.Clamp(Mathf.FloorToInt(coord * InvGridStep) + GridHalf, 0, GridSize - 1);
+
+        private static float GridToWorld(int g) => (g - GridHalf + .5f) * GridStep;
+
+        private int StoryBand(float support) =>
+            support <= ground + .85f ? 0 : Mathf.Max(1, Mathf.RoundToInt((support - ground) * .5f));
+
+        private static Vector3Int BurialKey(int gx, int gz, int band) => new Vector3Int(gx, band, gz);
+
+        private float ReadGridWorldY(int gx, int gz, float support, int band)
+        {
+            if (band == 0)
+            {
+                float h = groundHeights[gz * GridSize + gx];
+                return h > .0005f ? Mathf.Max(support, ground + h) : support;
+            }
+            var key = new Vector3Int(gx, band, gz);
+            return perchedHeights.TryGetValue(key, out float ph) ? Mathf.Max(support, ph) : support;
+        }
+
+        private void WriteGridWorldY(int gx, int gz, float worldY, int band)
+        {
+            if (band == 0)
+            {
+                float rel = Mathf.Max(0f, worldY - ground);
+                int idx = gz * GridSize + gx;
+                if (rel <= groundHeights[idx]) return;
+                groundHeights[idx] = rel;
+                if (gx < minDirtyGx) minDirtyGx = gx;
+                if (gx > maxDirtyGx) maxDirtyGx = gx;
+                if (gz < minDirtyGz) minDirtyGz = gz;
+                if (gz > maxDirtyGz) maxDirtyGz = gz;
+            }
+            else
+            {
+                var key = new Vector3Int(gx, band, gz);
+                if (!perchedHeights.TryGetValue(key, out float prev) || worldY > prev)
+                    perchedHeights[key] = worldY;
+            }
+        }
 
         private float Floor(Vector3 p, float support) =>
-            heights.TryGetValue(Cell(p, support), out float h) ? Mathf.Max(support, h) : support;
+            ReadGridWorldY(WorldToGrid(p.x), WorldToGrid(p.z), support, StoryBand(support));
+
+        // Fast 5-point footprint floor query for in-flight collision against growing rubble heaps.
+        private float SampleQuickFootprintFloor(Vector3 pos, in Quaternion rot, in Vector3 extents, float support)
+        {
+            int band = StoryBand(support);
+            float maxF = ReadGridWorldY(WorldToGrid(pos.x), WorldToGrid(pos.z), support, band);
+            float maxExt = Mathf.Max(extents.x, Mathf.Max(extents.y, extents.z));
+            if (maxExt < .18f) return maxF;
+
+            Vector3 r = rot * new Vector3(extents.x * .7f, 0f, 0f);
+            Vector3 f = rot * new Vector3(0f, 0f, extents.z * .7f);
+            if (extents.y > extents.x || extents.y > extents.z)
+            {
+                Vector3 u = rot * new Vector3(0f, extents.y * .7f, 0f);
+                if (Mathf.Abs(r.x) + Mathf.Abs(r.z) < Mathf.Abs(u.x) + Mathf.Abs(u.z)) r = u;
+                else if (Mathf.Abs(f.x) + Mathf.Abs(f.z) < Mathf.Abs(u.x) + Mathf.Abs(u.z)) f = u;
+            }
+
+            float h1 = ReadGridWorldY(WorldToGrid(pos.x + r.x), WorldToGrid(pos.z + r.z), support, band);
+            float h2 = ReadGridWorldY(WorldToGrid(pos.x - r.x), WorldToGrid(pos.z - r.z), support, band);
+            float h3 = ReadGridWorldY(WorldToGrid(pos.x + f.x), WorldToGrid(pos.z + f.z), support, band);
+            float h4 = ReadGridWorldY(WorldToGrid(pos.x - f.x), WorldToGrid(pos.z - f.z), support, band);
+            // Use the 2nd highest of 5 sample points so large slabs ride on top of mounds without snagging 1 stray cell.
+            float top1 = maxF, top2 = support;
+            if (h1 > top1) { top2 = top1; top1 = h1; } else if (h1 > top2) top2 = h1;
+            if (h2 > top1) { top2 = top1; top1 = h2; } else if (h2 > top2) top2 = h2;
+            if (h3 > top1) { top2 = top1; top1 = h3; } else if (h3 > top2) top2 = h3;
+            if (h4 > top1) { top2 = top1; top1 = h4; } else if (h4 > top2) top2 = h4;
+            return Mathf.Max(top2, top1 - .04f);
+        }
 
         private float Surface(Vector3 p)
         {
@@ -858,18 +1000,212 @@ namespace ColonyPrototype.Range
             return false;
         }
 
-        // Natural angle-of-repose (~34°) scree avalanching: prevents narrow vertical towers in 1/3m cells
-        // and spreads fallen bricks into organic conical talus slopes around wall bases.
+        // Estimates the 3D surface normal of the underlying rubble heap beneath a settling fragment
+        // so concrete slabs and bricks visibly lean, bridge, and layer over underlying mounds!
+        private Vector3 SampleHeapNormal(Vector3 pos, Vector3 extents, byte mat, float support)
+        {
+            int band = StoryBand(support);
+            float span = Mathf.Clamp(Mathf.Max(extents.x, Mathf.Max(extents.y, extents.z)) * .85f, .22f, 1.25f);
+            float hL = ReadGridWorldY(WorldToGrid(pos.x - span), WorldToGrid(pos.z), support, band);
+            float hR = ReadGridWorldY(WorldToGrid(pos.x + span), WorldToGrid(pos.z), support, band);
+            float hB = ReadGridWorldY(WorldToGrid(pos.x), WorldToGrid(pos.z - span), support, band);
+            float hF = ReadGridWorldY(WorldToGrid(pos.x), WorldToGrid(pos.z + span), support, band);
+
+            bool isPlate = mat == 1 || mat == 2 || mat == 3;
+            if (isPlate && band == 0)
+            {
+                // Include intact structural steps/plinth heights under large concrete slabs so slabs lean smoothly on porch/plinth edges!
+                hL = Mathf.Max(hL, Surface(new Vector3(pos.x - span, pos.y + .4f, pos.z)));
+                hR = Mathf.Max(hR, Surface(new Vector3(pos.x + span, pos.y + .4f, pos.z)));
+                hB = Mathf.Max(hB, Surface(new Vector3(pos.x, pos.y + .4f, pos.z - span)));
+                hF = Mathf.Max(hF, Surface(new Vector3(pos.x, pos.y + .4f, pos.z + span)));
+            }
+
+            float inv2Span = .5f / span;
+            float dhdx = (hR - hL) * inv2Span;
+            float dhdz = (hF - hB) * inv2Span;
+            float maxGrad = isPlate ? .45f : .64f; // ~24 deg max tilt for heavy slabs, ~32.5 deg for masonry
+            float grad = Mathf.Sqrt(dhdx * dhdx + dhdz * dhdz);
+            if (grad > maxGrad)
+            {
+                float s = maxGrad / grad;
+                dhdx *= s;
+                dhdz *= s;
+            }
+
+            Vector3 n = new Vector3(-dhdx, 1f, -dhdz).normalized;
+            // Subtle organic jumble angle on loose bricks so stacked courses look authentically tumbled
+            if (!isPlate && Mathf.Max(extents.x, extents.z) < .38f)
+            {
+                uint h = (uint)(Mathf.RoundToInt(pos.x * 137f) * 73856093 ^ Mathf.RoundToInt(pos.z * 149f) * 19349663);
+                float jx = (((h & 255u) / 255f) - .5f) * .16f;
+                float jz = ((((h >> 8) & 255u) / 255f) - .5f) * .16f;
+                n = new Vector3(n.x + jx, n.y, n.z + jz).normalized;
+            }
+            return n;
+        }
+
+        private static Vector3 PrimaryThinAxis(Vector3 e, Quaternion currentRot, byte mat, Vector3 targetNormal)
+        {
+            bool isPlate = mat == 1 || mat == 2 || mat == 3 || (Mathf.Max(e.x, Mathf.Max(e.y, e.z)) / Mathf.Max(.005f, Mathf.Min(e.x, Mathf.Min(e.y, e.z))) > 3.1f);
+            Vector3 thin = e.y <= e.x && e.y <= e.z ? Vector3.up : (e.x <= e.z ? Vector3.right : Vector3.forward);
+            if (!isPlate && mat == 0)
+            {
+                // Allow bricks that landed squarely on their 12cm stretcher side to rest on their side instead of always flattening to 6.5cm!
+                Vector3 midAxis = e.y <= e.x && e.y <= e.z ? (e.x <= e.z ? Vector3.right : Vector3.forward) : Vector3.up;
+                float midExt = Mathf.Abs(Vector3.Dot(midAxis, e));
+                if (midExt <= .075f && Mathf.Abs(Vector3.Dot(currentRot * midAxis, targetNormal)) > .80f)
+                    return midAxis;
+            }
+            return thin;
+        }
+
+        private Quaternion ComputeHeapRestRotation(Quaternion currentRot, Vector3 extents, byte mat, Vector3 heapNormal)
+        {
+            Vector3 localThin = PrimaryThinAxis(extents, currentRot, mat, heapNormal);
+            Vector3 worldThin = currentRot * localThin;
+            if (Vector3.Dot(worldThin, heapNormal) < 0f) worldThin = -worldThin;
+            Quaternion q = Quaternion.FromToRotation(worldThin, heapNormal) * currentRot;
+            float m = Mathf.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            return m > 1e-6f ? new Quaternion(q.x / m, q.y / m, q.z / m, q.w / m) : Quaternion.identity;
+        }
+
+        private static void GetOrientedAxes(in Quaternion rot, in Vector3 extents,
+            out Vector3 uAxis, out float uExt, out Vector3 vAxis, out float vExt, out Vector3 nAxis, out float nExt)
+        {
+            Vector3 a0 = rot * Vector3.right;
+            Vector3 a1 = rot * Vector3.up;
+            Vector3 a2 = rot * Vector3.forward;
+            float y0 = Mathf.Abs(a0.y), y1 = Mathf.Abs(a1.y), y2 = Mathf.Abs(a2.y);
+
+            if (y1 >= y0 && y1 >= y2)
+            {
+                nAxis = a1.y >= 0f ? a1 : -a1; nExt = extents.y;
+                uAxis = a0; uExt = extents.x;
+                vAxis = a2; vExt = extents.z;
+            }
+            else if (y0 >= y1 && y0 >= y2)
+            {
+                nAxis = a0.y >= 0f ? a0 : -a0; nExt = extents.x;
+                uAxis = a1; uExt = extents.y;
+                vAxis = a2; vExt = extents.z;
+            }
+            else
+            {
+                nAxis = a2.y >= 0f ? a2 : -a2; nExt = extents.z;
+                uAxis = a0; uExt = extents.x;
+                vAxis = a1; vExt = extents.y;
+            }
+        }
+
+        private int GatherOrientedFootprint(Vector3 pos, in Quaternion rot, in Vector3 extents, float support,
+            out float vertHalf, out float settledCenterY)
+        {
+            GetOrientedAxes(in rot, in extents, out Vector3 uAxis, out float uExt, out Vector3 vAxis, out float vExt,
+                out Vector3 nAxis, out float nExt);
+
+            float ny = Mathf.Max(.48f, nAxis.y);
+            vertHalf = nExt / ny;
+
+            float rx = Mathf.Abs(uAxis.x) * uExt + Mathf.Abs(vAxis.x) * vExt + Mathf.Abs(nAxis.x) * nExt;
+            float rz = Mathf.Abs(uAxis.z) * uExt + Mathf.Abs(vAxis.z) * vExt + Mathf.Abs(nAxis.z) * nExt;
+
+            int cGx = WorldToGrid(pos.x), cGz = WorldToGrid(pos.z);
+            int gx0 = WorldToGrid(pos.x - rx), gx1 = WorldToGrid(pos.x + rx);
+            int gz0 = WorldToGrid(pos.z - rz), gz1 = WorldToGrid(pos.z + rz);
+            int band = StoryBand(support);
+
+            float uLimit = Mathf.Max(.04f, uExt - .025f);
+            float vLimit = Mathf.Max(.04f, vExt - .025f);
+            int count = 0;
+            float maxReq = support + vertHalf;
+
+            for (int gz = gz0; gz <= gz1 && count < scratchFootprint.Length; gz++)
+            {
+                float cz = GridToWorld(gz);
+                float dz = cz - pos.z;
+                for (int gx = gx0; gx <= gx1 && count < scratchFootprint.Length; gx++)
+                {
+                    bool isCenter = gx == cGx && gz == cGz;
+                    float cx = GridToWorld(gx);
+                    float dx = cx - pos.x;
+                    float dy = -(nAxis.x * dx + nAxis.z * dz) / ny;
+                    float lu = Mathf.Abs(dx * uAxis.x + dy * uAxis.y + dz * uAxis.z);
+                    float lv = Mathf.Abs(dx * vAxis.x + dy * vAxis.y + dz * vAxis.z);
+                    if (!isCenter && (lu > uLimit || lv > vLimit)) continue;
+
+                    float cellH = ReadGridWorldY(gx, gz, support, band);
+                    float reqY = cellH - dy + vertHalf;
+                    if (reqY > maxReq) maxReq = reqY;
+
+                    float wu = 1f - Mathf.Clamp01(lu / Mathf.Max(.05f, uExt + .04f));
+                    float wv = 1f - Mathf.Clamp01(lv / Mathf.Max(.05f, vExt + .04f));
+                    scratchFootprint[count++] = new FootprintSample
+                    {
+                        gx = gx,
+                        gz = gz,
+                        dy = dy,
+                        cellH = cellH,
+                        reqPosY = reqY,
+                        weight = Mathf.Max(.15f, wu * wv)
+                    };
+                }
+            }
+
+            if (count == 0)
+            {
+                float ch = ReadGridWorldY(cGx, cGz, support, band);
+                settledCenterY = ch + vertHalf;
+                scratchFootprint[0] = new FootprintSample
+                {
+                    gx = cGx, gz = cGz, dy = 0f, cellH = ch, reqPosY = settledCenterY, weight = 1f
+                };
+                return 1;
+            }
+
+            if (count <= 4)
+            {
+                settledCenterY = maxReq - .004f;
+                return count;
+            }
+
+            // For multi-cell slabs & clusters, find the ~88th-percentile highest support cell in O(count)
+            // so slabs ride cleanly on top of underlying bricks/slabs without balancing on 1 stray spike!
+            int topK = Mathf.Clamp(count / 8, 2, 12);
+            float[] topVals = scratchTopVals;
+            for (int t = 0; t < topK; t++) topVals[t] = float.NegativeInfinity;
+            for (int s = 0; s < count; s++)
+            {
+                float v = scratchFootprint[s].reqPosY;
+                if (v <= topVals[topK - 1]) continue;
+                int ins = topK - 1;
+                while (ins > 0 && v > topVals[ins - 1])
+                {
+                    topVals[ins] = topVals[ins - 1];
+                    ins--;
+                }
+                topVals[ins] = v;
+            }
+            settledCenterY = Mathf.Max(topVals[topK - 1], maxReq - .030f);
+            return count;
+        }
+
+        // Natural angle-of-repose (~39°) scree avalanching: spreads vertical brick drops into thick,
+        // conical 3D talus embankments while letting heavy concrete slabs stay as structural terraces!
         private void SlumpDownTalus(ref Flight f)
         {
-            const float invCell = 1f / 3f;
-            const float reposeStep = .19f; // ~30-34 deg over 0.333m cell
-            int supportLayer = Mathf.RoundToInt(f.support * 4f);
+            bool isHeavySlab = (f.material == 1 || f.material == 2) && Mathf.Max(f.extents.x, f.extents.z) >= .48f;
+            if (isHeavySlab) return;
 
-            for (int iter = 0; iter < 2; iter++)
+            const float reposeStep = .162f; // ~39 deg angle of repose over 0.20m cell
+            int maxSteps = f.material == 3 ? 2 : 6;
+            int band = StoryBand(f.support);
+
+            for (int iter = 0; iter < maxSteps; iter++)
             {
-                Vector3Int curCell = new Vector3Int(Mathf.FloorToInt(f.position.x * 3f), supportLayer, Mathf.FloorToInt(f.position.z * 3f));
-                float curH = heights.TryGetValue(curCell, out float ch) ? Mathf.Max(f.support, ch) : f.support;
+                int curGx = WorldToGrid(f.position.x);
+                int curGz = WorldToGrid(f.position.z);
+                float curH = ReadGridWorldY(curGx, curGz, f.support, band);
                 if (curH <= f.support + reposeStep) break;
 
                 float bestH = curH;
@@ -879,12 +1215,13 @@ namespace ColonyPrototype.Range
                     for (int dx = -1; dx <= 1; dx++)
                     {
                         if (dx == 0 && dz == 0) continue;
-                        float threshold = (dx != 0 && dz != 0) ? reposeStep * 1.41f : reposeStep;
-                        var nbCell = new Vector3Int(curCell.x + dx, supportLayer, curCell.z + dz);
-                        float nbH = heights.TryGetValue(nbCell, out float nh) ? Mathf.Max(f.support, nh) : f.support;
+                        int nx = curGx + dx, nz = curGz + dz;
+                        if ((uint)nx >= GridSize || (uint)nz >= GridSize) continue;
+                        float threshold = (dx != 0 && dz != 0) ? reposeStep * 1.414f : reposeStep;
+                        float nbH = ReadGridWorldY(nx, nz, f.support, band);
                         if (curH - nbH <= threshold || nbH >= bestH) continue;
 
-                        Vector3 candidateWorld = new Vector3((nbCell.x + .5f) * invCell, nbH, (nbCell.z + .5f) * invCell);
+                        Vector3 candidateWorld = new Vector3(GridToWorld(nx), nbH, GridToWorld(nz));
                         if (IsBlockedByStandingWall(candidateWorld)) continue;
                         bestH = nbH;
                         bestDx = dx;
@@ -894,27 +1231,42 @@ namespace ColonyPrototype.Range
 
                 if (bestDx == 0 && bestDz == 0) break;
                 Vector3 slideDir = new Vector3(bestDx, 0f, bestDz).normalized;
-                f.position += slideDir * (invCell * .88f);
-                // Subtle rest tilt matching the scree slope
+                f.position += slideDir * (GridStep * .92f);
+                if (band == 0) f.support = Surface(new Vector3(f.position.x, f.position.y + .25f, f.position.z));
                 Vector3 slopeAxis = Vector3.Cross(Vector3.up, slideDir);
-                f.rotation = Quaternion.AngleAxis(11f, slopeAxis) * f.rotation;
+                f.rotation = Quaternion.AngleAxis(9f, slopeAxis) * f.rotation;
             }
         }
 
-        // Subsequent hits may remove the roof or floor holding a settled pile.
+        // Subsequent hits may remove the roof, floor, or plinth holding a settled pile.
         private void CheckSupports(Vector3 house)
         {
             for (int i = perched.Count - 1; i >= 0; i--)
             {
                 var f = perched[i];
-                if ((f.position - house).sqrMagnitude > 16f * 16f || Surface(f.position) >= f.support - .06f) continue;
-                Vector3Int cell = Cell(f.position, f.support);
-                heights.Remove(cell);
-                if (cellBurials.TryGetValue(cell, out var buriedList))
+                if ((f.position - house).sqrMagnitude > 16f * 16f) continue;
+                float newSurface = Surface(f.position);
+                if (newSurface >= f.support - .06f) continue;
+
+                int band = StoryBand(f.support);
+                float clearRad = Mathf.Max(.25f, Mathf.Max(f.extents.x, f.extents.z));
+                int gx0 = WorldToGrid(f.position.x - clearRad), gx1 = WorldToGrid(f.position.x + clearRad);
+                int gz0 = WorldToGrid(f.position.z - clearRad), gz1 = WorldToGrid(f.position.z + clearRad);
+                for (int gz = gz0; gz <= gz1; gz++)
                 {
-                    for (int b = 0; b < buriedList.Count; b++)
-                        if (buriedList[b].buried) buriedList[b].batch.SetBuried(buriedList[b].group, false);
-                    buriedList.Clear();
+                    for (int gx = gx0; gx <= gx1; gx++)
+                    {
+                        if (band == 0) groundHeights[gz * GridSize + gx] = 0f;
+                        else perchedHeights.Remove(new Vector3Int(gx, band, gz));
+
+                        var bKey = BurialKey(gx, gz, band);
+                        if (cellBurials.TryGetValue(bKey, out var buriedList))
+                        {
+                            for (int b = 0; b < buriedList.Count; b++)
+                                if (buriedList[b].buried) buriedList[b].batch.SetBuried(buriedList[b].group, false);
+                            buriedList.Clear();
+                        }
+                    }
                 }
 
                 f.age = f.quiet = f.contactTime = 0f;
@@ -935,63 +1287,125 @@ namespace ColonyPrototype.Range
 
         private void Land(ref Flight f, float support)
         {
-            Vector3 e = f.extents;
-            Vector3 axis = e.y <= e.x && e.y <= e.z ? Vector3.up : (e.x < e.z ? Vector3.right : Vector3.forward);
-            Vector3 n = f.rotation * axis;
-            if (n.y < 0f) n = -n;
-            f.restRotation = Quaternion.FromToRotation(n, Vector3.up) * f.rotation;
-            f.contactTime = .001f;
             f.support = support;
-            f.position.y = Floor(f.position, support) + HalfHeight(in f.rotation, in f.extents);
+            Vector3 heapNormal = SampleHeapNormal(f.position, f.extents, f.material, support);
+            f.restRotation = ComputeHeapRestRotation(f.rotation, f.extents, f.material, heapNormal);
+            f.contactTime = .001f;
+            float pileY = SampleQuickFootprintFloor(f.position, in f.rotation, in f.extents, support);
+            f.position.y = Mathf.Max(f.position.y, pileY + HalfHeight(in f.rotation, in f.extents));
         }
 
         private bool Settle(ref Flight f)
         {
             Release(ref f);
-            f.support = Surface(f.position);
-            if (f.support <= ground + .04f)
-                SlumpDownTalus(ref f);
+            f.support = Surface(new Vector3(f.position.x, f.position.y + .15f, f.position.z));
+            SlumpDownTalus(ref f);
 
-            float half = HalfHeight(in f.rotation, in f.extents);
-            float floor = Floor(f.position, f.support);
-            if (f.position.y - half > floor + .14f && f.age < 5.2f)
+            // Align resting rotation to the underlying 3D rubble slope normal (eliminating upright tombstone slabs!).
+            Vector3 heapNormal = SampleHeapNormal(f.position, f.extents, f.material, f.support);
+            f.rotation = ComputeHeapRestRotation(f.rotation, f.extents, f.material, heapNormal);
+
+            int sampleCount = GatherOrientedFootprint(f.position, in f.rotation, in f.extents, f.support,
+                out float vertHalf, out float settledCenterY);
+
+            if (f.position.y > settledCenterY + .22f && f.age < 5.0f)
             {
                 f.contactTime = 0f;
                 f.velocity = Vector3.zero;
                 return false;
             }
 
-            f.position.y = floor + half;
-            Vector3Int cell = Cell(f.position, f.support);
-            float volume = 8f * f.extents.x * f.extents.y * f.extents.z;
-            float newTop = floor + Mathf.Min(half * 1.38f, volume * 8.6f);
-            heights[cell] = newTop;
+            f.position.y = settledCenterY;
+            int band = StoryBand(f.support);
+
+            // Deposit conserved volume into the 20cm heightfield across the fragment's exact rotated 2D footprint!
+            bool isSolidPlate = (f.material == 1 || f.material == 2 || f.material == 3) && sampleCount >= 3;
+            float rawVol = f.solidVolume > 0f ? f.solidVolume : (8f * f.extents.x * f.extents.y * f.extents.z);
+            float targetBulkedVol = rawVol * (f.material == 5 ? .35f : RubbleBulking);
+
+            if (isSolidPlate || sampleCount >= 4)
+            {
+                // Multi-cell concrete slabs, roof panels & large masonry blocks establish their true tilted upper 3D surface!
+                float addedVol = 0f;
+                for (int s = 0; s < sampleCount; s++)
+                {
+                    float topY = settledCenterY + scratchFootprint[s].dy + vertHalf;
+                    if (topY > scratchFootprint[s].cellH)
+                        addedVol += (topY - scratchFootprint[s].cellH) * GridCellArea;
+                }
+                float deficitPerCell = addedVol < targetBulkedVol
+                    ? (targetBulkedVol - addedVol) / (sampleCount * GridCellArea)
+                    : 0f;
+
+                for (int s = 0; s < sampleCount; s++)
+                {
+                    var smp = scratchFootprint[s];
+                    float newTop = Mathf.Max(smp.cellH, settledCenterY + smp.dy + vertHalf) + deficitPerCell;
+                    WriteGridWorldY(smp.gx, smp.gz, newTop, band);
+                }
+            }
+            else
+            {
+                // Single bricks & compact 1-3 cell pieces conserve exact bulked volume weighted toward their center cell!
+                float weightSum = 0f;
+                for (int s = 0; s < sampleCount; s++) weightSum += scratchFootprint[s].weight;
+                float invWeightSum = weightSum > 1e-5f ? 1f / weightSum : 1f / sampleCount;
+
+                for (int s = 0; s < sampleCount; s++)
+                {
+                    var smp = scratchFootprint[s];
+                    float cellDeltaH = (targetBulkedVol * (smp.weight * invWeightSum)) / GridCellArea;
+                    float newTop = smp.cellH + cellDeltaH;
+                    // Ensure the primary center cell rises at least close to the brick's upper face so direct hits stack cleanly
+                    if (s == 0 || sampleCount == 1)
+                        newTop = Mathf.Min(settledCenterY + smp.dy + vertHalf, Mathf.Max(newTop, settledCenterY + smp.dy + vertHalf * .72f));
+                    WriteGridWorldY(smp.gx, smp.gz, newTop, band);
+                }
+            }
 
             byte settledDust = (byte)Mathf.Clamp(Mathf.RoundToInt(42f + (1f - Mathf.Clamp01((f.position.y - ground) * .45f)) * 48f), 24, 105);
             f.batch.SetPose(f.group, f.position, f.rotation, true, settledDust);
 
-            // Track small fragments so deep piles automatically cull covered bottom bricks and build a talus mound!
-            if (f.support <= ground + .04f)
+            // Conservative deep-interior burial tracking (only loose dense masonry, never hollow bridging slabs!).
+            if (band == 0)
             {
-                f.batch.RecordMoundDeposit(f.position, newTop, f.extents.magnitude);
-                if (!cellBurials.TryGetValue(cell, out var list))
+                int cGx = WorldToGrid(f.position.x), cGz = WorldToGrid(f.position.z);
+                float centerTop = ReadGridWorldY(cGx, cGz, f.support, 0);
+                f.batch.RecordMoundDeposit(f.position, centerTop, f.extents.magnitude);
+
+                float maxExt = Mathf.Max(f.extents.x, Mathf.Max(f.extents.y, f.extents.z));
+                var bKey = BurialKey(cGx, cGz, 0);
+                if (!isSolidPlate && cellBurials.TryGetValue(bKey, out var existingList) && existingList.Count > 0)
                 {
-                    list = new List<BuriedCandidate>(6);
-                    cellBurials[cell] = list;
-                }
-                for (int b = 0; b < list.Count; b++)
-                {
-                    var cand = list[b];
-                    if (!cand.buried && newTop - cand.topY > .30f)
+                    float minNb = centerTop;
+                    if (cGx > 0 && cGx < GridSize - 1 && cGz > 0 && cGz < GridSize - 1)
                     {
-                        cand.buried = true;
-                        cand.batch.SetBuried(cand.group, true);
-                        list[b] = cand;
+                        minNb = Mathf.Min(minNb, ReadGridWorldY(cGx - 1, cGz, ground, 0));
+                        minNb = Mathf.Min(minNb, ReadGridWorldY(cGx + 1, cGz, ground, 0));
+                        minNb = Mathf.Min(minNb, ReadGridWorldY(cGx, cGz - 1, ground, 0));
+                        minNb = Mathf.Min(minNb, ReadGridWorldY(cGx, cGz + 1, ground, 0));
+                    }
+                    for (int b = 0; b < existingList.Count; b++)
+                    {
+                        var cand = existingList[b];
+                        if (!cand.buried && centerTop - cand.topY > .58f && minNb - cand.topY > .42f)
+                        {
+                            cand.buried = true;
+                            cand.batch.SetBuried(cand.group, true);
+                            existingList[b] = cand;
+                        }
                     }
                 }
-                float maxExt = Mathf.Max(f.extents.x, Mathf.Max(f.extents.y, f.extents.z));
-                if (maxExt < .18f && list.Count < 10)
-                    list.Add(new BuriedCandidate { batch = f.batch, group = f.group, topY = f.position.y + half, buried = false });
+                if (maxExt < .18f)
+                {
+                    if (!cellBurials.TryGetValue(bKey, out var list))
+                    {
+                        list = new List<BuriedCandidate>(6);
+                        cellBurials[bKey] = list;
+                    }
+                    if (list.Count < 10)
+                        list.Add(new BuriedCandidate { batch = f.batch, group = f.group, topY = f.position.y + vertHalf, buried = false });
+                }
             }
 
             if (f.support > ground + .03f) perched.Add(f);
@@ -1033,9 +1447,9 @@ namespace ColonyPrototype.Range
                     Vector3 vel = m.body.linearVelocity;
                     m.spin = m.body.angularVelocity;
                     float hh = HalfHeight(in m.rotation, in m.extents);
-                    float floorY = Floor(m.position, ground);
-                    // Detect hard impact against ground or lower slab
-                    bool hitFloor = m.position.y - hh <= floorY + .16f && m.age > m.releaseDelay + .12f;
+                    float floorY = SampleQuickFootprintFloor(m.position, in m.rotation, in m.extents, ground);
+                    // Detect hard impact against ground, lower slab, or growing rubble pile
+                    bool hitFloor = m.position.y - hh <= floorY + .16f && m.age > m.releaseDelay + .10f;
                     bool sharpDecel = m.prevVelY < -2.1f && vel.y > m.prevVelY * .52f;
                     m.prevVelY = vel.y;
                     m.velocity = vel;
@@ -1057,7 +1471,8 @@ namespace ColonyPrototype.Range
                     else
                     {
                         m.position += delta;
-                        if (m.position.y - hh <= Floor(m.position, ground) + .08f || m.age > 3.2f)
+                        float floorY = SampleQuickFootprintFloor(m.position, in m.rotation, in m.extents, ground);
+                        if (m.position.y - hh <= floorY + .08f || m.age > 3.2f)
                             shatterNow = true;
                     }
                 }
@@ -1103,7 +1518,8 @@ namespace ColonyPrototype.Range
             {
                 MicroSlice slice = macroSlices[s];
                 Vector3 worldPos = m.position + m.rotation * slice.localOffset;
-                worldPos.y = Mathf.Max(worldPos.y, ground + slice.extents.y + .03f);
+                float slicePile = Floor(worldPos, ground);
+                worldPos.y = Mathf.Max(worldPos.y, slicePile + slice.extents.y + .03f);
                 Vector3 radial = worldPos - m.position;
                 radial.y = Mathf.Abs(radial.y) * .25f + .18f;
                 radial = radial.sqrMagnitude > 1e-4f ? radial.normalized : Random.onUnitSphere;
@@ -1124,6 +1540,7 @@ namespace ColonyPrototype.Range
                     velocity = subVel,
                     spin = m.spin * .5f + Random.insideUnitSphere * (2.5f + impactSpeed * .65f),
                     releaseDelay = 0f,
+                    solidVolume = slice.solidVolume,
                     released = true
                 };
 
@@ -1222,13 +1639,55 @@ namespace ColonyPrototype.Range
                     f.spin = f.body.angularVelocity;
                     hh = HalfHeight(in f.rotation, in f.extents);
 
-                    bool quiet = f.body.IsSleeping() || (f.velocity.sqrMagnitude < .018f && f.spin.sqrMagnitude < .06f);
-                    f.quiet = quiet ? f.quiet + dt : 0f;
-                    done = f.quiet > .62f;
-                    if (!done && (f.position.y < ground - .1f || f.age > 4.6f))
+                    // Collide active PhysX bodies against the live settled rubble heap so slabs & bricks
+                    // never sink through existing rubble piles down to y = ground while still simulating!
+                    float liveSupport = f.position.y - ground < 1.1f ? Surface(new Vector3(f.position.x, f.position.y + .2f, f.position.z)) : ground;
+                    if (liveSupport <= ground + .85f)
                     {
-                        Release(ref f);
-                        f.velocity = Vector3.ClampMagnitude(f.velocity, 2.5f);
+                        float pileTop = SampleQuickFootprintFloor(f.position, in f.rotation, in f.extents, liveSupport);
+                        if (pileTop > liveSupport + .025f && f.position.y - hh < pileTop)
+                        {
+                            f.position.y = pileTop + hh;
+                            if (f.velocity.y < -1.4f && f.age < 2.2f)
+                            {
+                                f.velocity.y = -f.velocity.y * .15f;
+                                f.velocity.x *= .55f;
+                                f.velocity.z *= .55f;
+                                f.spin *= .58f;
+                                f.body.transform.position = f.position;
+                                f.body.position = f.position;
+                                f.body.linearVelocity = f.velocity;
+                                f.body.angularVelocity = f.spin;
+                            }
+                            else
+                            {
+                                Release(ref f);
+                                Land(ref f, liveSupport);
+                            }
+                        }
+                    }
+
+                    if (f.body != null)
+                    {
+                        bool quiet = f.body.IsSleeping() || (f.velocity.sqrMagnitude < .022f && f.spin.sqrMagnitude < .07f);
+                        f.quiet = quiet ? f.quiet + dt : 0f;
+                        if (f.quiet > .50f)
+                        {
+                            // Smoothly topple any edge-balanced slabs onto the local heap normal before freezing.
+                            float sup = Surface(new Vector3(f.position.x, f.position.y + .15f, f.position.z));
+                            Vector3 thin = PrimaryThinAxis(f.extents, f.rotation, f.material, Vector3.up);
+                            if (Mathf.Abs((f.rotation * thin).y) < .84f)
+                            {
+                                Release(ref f);
+                                Land(ref f, sup);
+                            }
+                            else done = true;
+                        }
+                        else if (f.position.y < ground - .1f || f.age > 4.4f)
+                        {
+                            Release(ref f);
+                            Land(ref f, Surface(new Vector3(f.position.x, Mathf.Max(ground + .2f, f.position.y + .2f), f.position.z)));
+                        }
                     }
                 }
                 else
@@ -1237,11 +1696,12 @@ namespace ColonyPrototype.Range
                     if (f.contactTime > 0f)
                     {
                         f.contactTime += dt;
-                        f.rotation = Quaternion.Slerp(f.rotation, f.restRotation, Mathf.Min(1f, dt * 13f));
-                        f.position.y = Floor(f.position, f.support) + HalfHeight(in f.rotation, in f.extents);
-                        done = f.contactTime > .30f;
+                        f.rotation = Quaternion.Slerp(f.rotation, f.restRotation, Mathf.Min(1f, dt * 14f));
+                        float pileFloor = SampleQuickFootprintFloor(f.position, in f.rotation, in f.extents, f.support);
+                        f.position.y = pileFloor + HalfHeight(in f.rotation, in f.extents);
+                        done = f.contactTime > .26f;
                     }
-                    else if (f.age > 5.4f)
+                    else if (f.age > 5.2f)
                     {
                         Land(ref f, Surface(f.position));
                         done = true;
@@ -1339,11 +1799,22 @@ namespace ColonyPrototype.Range
                 }
                 else
                 {
-                    f.position += f.velocity * dt;
+                    Vector3 nextPos = f.position + f.velocity * dt;
+                    // Prevent ballistic bricks from flying horizontally straight inside a tall settled rubble mound.
+                    float nextPile = SampleQuickFootprintFloor(nextPos, in f.rotation, in f.extents, ground);
+                    if (nextPile > f.position.y - bottom + .22f && f.position.y - ground < nextPile - ground + .35f)
+                    {
+                        f.velocity.x *= -.25f;
+                        f.velocity.z *= -.25f;
+                        nextPos.x = f.position.x;
+                        nextPos.z = f.position.z;
+                    }
+                    f.position = nextPos;
                 }
 
-                if (f.velocity.y <= 0f && f.position.y <= Floor(f.position, ground) + bottom)
-                    Land(ref f, ground);
+                float groundPile = SampleQuickFootprintFloor(f.position, in f.rotation, in f.extents, ground);
+                if (f.velocity.y <= 0f && f.position.y <= groundPile + bottom)
+                    Land(ref f, Surface(new Vector3(f.position.x, f.position.y + .15f, f.position.z)));
 
                 flying[idx] = f;
             }
@@ -1376,7 +1847,15 @@ namespace ColonyPrototype.Range
             macroFlying.Clear();
             macroSlices.Clear();
             perched.Clear();
-            heights.Clear();
+            if (maxDirtyGx >= minDirtyGx)
+            {
+                int width = maxDirtyGx - minDirtyGx + 1;
+                for (int gz = minDirtyGz; gz <= maxDirtyGz; gz++)
+                    Array.Clear(groundHeights, gz * GridSize + minDirtyGx, width);
+            }
+            minDirtyGx = minDirtyGz = GridSize;
+            maxDirtyGx = maxDirtyGz = -1;
+            perchedHeights.Clear();
             cellBurials.Clear();
             foreach (var pile in piles.Values) pile.Dispose();
             piles.Clear();
@@ -1392,7 +1871,7 @@ namespace ColonyPrototype.Range
                 if (rings[i].transform != null) rings[i].transform.gameObject.SetActive(false);
 
             groundMarkCount = groundMarkCursor = 0;
-            if (floorMaterial != null) floorMaterial.SetInt("_GroundMarkCount", 0);
+            if (floorMaterial != null) floorMaterial.SetFloat("_GroundMarkCount", 0f);
         }
 
         public void Dispose() => Clear();
