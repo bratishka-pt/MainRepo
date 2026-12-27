@@ -289,7 +289,7 @@ namespace ColonyPrototype
 
             float width = Mathf.Min(530f, Screen.width - 2f * Margin);
             float height = Mathf.Min(game.InternetWaiting ? (game.InternetHost && game.OnlineInvite.LocalRoom ? 635f : 440f) :
-                creating && networkPage == NetworkPage.Internet ? 590f : 505f,
+                creating && networkPage == NetworkPage.Internet ? 630f : 545f,
                 Screen.height - 2f * Margin);
             var menu = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             Frame(menu);
@@ -308,6 +308,8 @@ namespace ColonyPrototype
             {
                 if (GUILayout.Button("Играть одному", button))
                     pendingAction = () => { creating = false; menuLoadOpen = false; game.StartSolo(); };
+                if (GUILayout.Button("Тестовый мир  ·  Полигон разрушений", button))
+                    pendingAction = () => { creating = false; game.StartRange(); };
                 if (GUILayout.Button("Загрузить игру", button))
                     pendingAction = () =>
                     {
