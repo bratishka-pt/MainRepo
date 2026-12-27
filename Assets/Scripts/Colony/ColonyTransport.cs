@@ -55,24 +55,31 @@ namespace ColonyPrototype
                     l.dwell = Math.Max(0, l.dwell - seconds);
                     continue;
                 }
-                float speed = l.kind == ServiceKind.Passenger ? 7f : 5.7f;
-                if (state.frontier.logisticsUntil > state.tick) speed *= 1.25f;
+                float speed = l.Speed(state);
                 float shift = speed * GetSpeedMultiplier(l.X, l.Z) * seconds;
                 l.progress = Math.Clamp(l.progress + (l.reverse ? -shift : shift), 0, l.Length);
                 bool arrived = l.reverse ? l.progress <= 0 : l.progress >= l.Length;
                 l.riders = 0;
+                bool productive = false;
                 foreach (Walker w in walkers)
                 {
                     if (w.Person.riding != l.id) continue;
                     w.Person.x = l.X;
                     w.Person.z = l.Z;
                     w.Cell = Pack((int)Math.Round(l.X), (int)Math.Round(l.Z));
-                    if (arrived) LeaveVehicle(w);
+                    if (arrived)
+                    {
+                        l.completedRides++;
+                        if (l.kind == ServiceKind.Freight) l.carriedUnits += w.Person.cargo;
+                        if (l.kind == ServiceKind.Passenger || w.Person.cargo > 0) productive = true;
+                        LeaveVehicle(w);
+                    }
                     else l.riders++;
                 }
                 if (!arrived) continue;
                 l.reverse = !l.reverse;
                 l.journeys++;
+                if (productive) l.productiveTrips++;
                 l.dwell = 1.4f;
             }
             return moved;
@@ -89,7 +96,7 @@ namespace ColonyPrototype
             float wait = float.MaxValue;
             foreach (CityLine l in state.city.lines)
             {
-                if (!l.Running || l.kind != (freight ? ServiceKind.Freight : ServiceKind.Passenger)) continue;
+                if (!l.Running || l.kind != (freight ? ServiceKind.Freight : ServiceKind.Passenger) || !l.CanBoard(w.Person)) continue;
                 int first = 0, last = l.Length * 2;
                 if (Heuristic(x, z, l.cells[first], l.cells[first + 1]) > 1)
                 {
@@ -113,7 +120,7 @@ namespace ColonyPrototype
                 }
                 bool approaching = first == 0 ? l.reverse : !l.reverse;
                 if (approaching && !entranceNodes.Contains(w.Node))
-                    wait = Math.Min(wait, Math.Abs(l.progress - first / 2f) / (freight ? 5.7f : 7f) + l.dwell);
+                    wait = Math.Min(wait, Math.Abs(l.progress - first / 2f) / l.Speed(state) + l.dwell);
             }
             // Continue on foot if waiting for a ride would take longer.
             if (wait >= Math.Min(4f, walk / 7f)) { w.Waited = 0; return false; }

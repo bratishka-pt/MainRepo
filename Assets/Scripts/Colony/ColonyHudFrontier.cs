@@ -91,6 +91,9 @@ namespace ColonyPrototype
             CityMeter("Загрязнение почвы", s.border.contamination + " / 60", s.border.contamination / 60f, Amber);
             CityMeter("Загрязнение реки", s.border.riverPollution + " / 50", s.border.riverPollution / 50f, Amber);
             GUILayout.Label($"Выбросы за сутки · {f.lastEmissions}    Очаги пыли · {s.soil.clouds.Count}", body);
+            int mats = s.soil.protectedCells?.Count ?? 0;
+            GUILayout.Label($"Вскрыто клеток {s.soil.brokenCells.Count} · защищено от бурь {mats}", body);
+            GUILayout.Label("Рекультивация в питомнике пепельных вееров защищает вскрытый грунт от ветра. Глубокая выемка снова поднимет пыль.", quiet);
             GUILayout.Label("Уберите мусор и подключите промышленность к очистным. При загрязнении реки от 20 страдают орошаемые фермы. Загрязнение усиливает трения с соседями.", quiet);
             for (int d = 0; d < 3; d++)
                 CityMeter(FrontierState.Regions[d] + " · растительность", f.vegetation[d] + "%", f.vegetation[d] / 100f,
@@ -152,6 +155,12 @@ namespace ColonyPrototype
             for (int m = 0; m < 3; m++)
                 FrontierButton(game, (b.husbandry == m ? "• " : "") + HerdModes[m], civil && b.husbandry != m,
                     CommandKind.ManageHabitat, 4 + m, b.id);
+            if (b.species == 2)
+            {
+                FrontierButton(game, (b.husbandry == 3 ? "• " : "") + "Рекультивация", civil && b.husbandry != 3,
+                    CommandKind.ManageHabitat, 8, b.id);
+                GUILayout.Label($"Волокно {b.bins[(int)ColonyCargo.Fiber]}/2. Приручённые веера с помощью смотрителя закрепляют до 4 клеток за 1 волокно в сутки. Нужен корм. Сухая добыча по-прежнему опасна.", quiet);
+            }
             FrontierButton(game, "Выпустить стадо в этом районе", civil, CommandKind.ManageHabitat, 7, b.id);
         }
 
@@ -263,8 +272,17 @@ namespace ColonyPrototype
                 if (b.subsidedUntil > s.tick) GUILayout.Label($"Просадка грунта · ещё {b.subsidedUntil - s.tick} такт.", danger);
             }
             if (ColonyDevelopment.IsFactory(b.kind))
+            {
                 GUILayout.Label($"Готово к вывозу {b.productStock}/{CargoStock.ProductLimit} · " +
-                    (b.retrofitted ? "местный станок, с током +1 ед." : "земная оснастка"), body);
+                    (!b.retrofitted ? "земная оснастка" : b.ToolReady ? "местный станок, с током +1 ед." : "ручной режим"), body);
+                if (b.retrofitted)
+                {
+                    GUILayout.Label($"Износ станка {b.toolWear}/{ColonyBuilding.ToolLife} · ремонтов {b.repairedTools} · деталей {b.bins[(int)ColonyCargo.Parts]}",
+                        b.ToolReady ? quiet : alert);
+                    GUILayout.Label(b.ToolReady ? "На половине ресурса снабженцы закажут 1 деталь для ремонта." :
+                        "Нужны рабочий и 1 деталь на месте. До ремонта нет прибавки от станка.", quiet);
+                }
+            }
             if (b.kind == BuildingKind.Preserve) HerdPanel(game, s, b);
             if (b.kind == BuildingKind.Warehouse) WarehousePanel(game, s, b);
             if (b.kind == BuildingKind.Depot) GUILayout.Label($"Местные машины {b.wearCycles}/3 · до {3 + b.wearCycles} участков на вид транспорта.", body);
@@ -339,8 +357,24 @@ namespace ColonyPrototype
         private void StrategyReport(ColonyRuntime game, ColonyState s)
         {
             FrontierState f = s.frontier;
+            GUILayout.Label("Автономия колонии", heading);
+            if (f.autonomyDay > 0)
+                GUILayout.Label($"Декларация подписана на {f.autonomyDay}-й день. Колония продолжает развиваться.", positive);
+            else
+            {
+                GUILayout.Label($"Целей разных курсов · {ColonyPaths.Completed(f)}/2", body);
+                CityMeter("Стабильность", $"{f.stableDays}/5 суток", f.stableDays / 5f, Green);
+                string issue = ColonyPaths.StabilityIssue(s);
+                GUILayout.Label(issue ?? (f.stableDays == 5 ? "Можно подписать декларацию." : "Все условия выполняются."), issue == null ? positive : quiet);
+                GUILayout.Label("Проверка каждые сутки. 30 жителей в модулях, запас еды на сутки без голода, лояльность от 60%, без забастовок и прорывов. При угрозе нужны двое боеспособных и снабжение или перемирие.", quiet);
+            }
             GUILayout.Label("Совместные решения", heading);
             GUILayout.Label(f.councilReport, body);
+            for (int i = 0; i < s.border.settlements.Count; i++)
+            {
+                int remaining = s.border.settlements[i].truceUntil - s.tick;
+                if (remaining > 0) GUILayout.Label($"Перемирие · поселение {i + 1} · ещё {remaining} такт.", positive);
+            }
             bool pending = f.proposal != 0;
             int id = pending ? f.proposal : proposedCourse;
             if (pending)
@@ -368,6 +402,12 @@ namespace ColonyPrototype
                 {
                     int option = i;
                     if (i == 6) GUILayout.Label("Разовые программы", heading);
+                    if (i == ColonyPaths.FirstTruce && s.border.settlements.Count > 0)
+                        GUILayout.Label("Переговоры", heading);
+                    if (i == ColonyPaths.Autonomy && f.autonomyDay == 0)
+                        GUILayout.Label("Итог экспедиции", heading);
+                    if (i >= ColonyPaths.FirstTruce + s.border.settlements.Count && i < ColonyPaths.Autonomy) continue;
+                    if (i == ColonyPaths.Autonomy && f.autonomyDay > 0) continue;
                     bool achieved = (f.achieved & (1 << option)) != 0;
                     string item = (id == i ? "• " : "") + ColonyPaths.Names[i] + (achieved ? " · цель достигнута" : f.path == i ? " · действует" : "");
                     if (GUILayout.Button(item, splitButton)) pendingAction = () => proposedCourse = option;

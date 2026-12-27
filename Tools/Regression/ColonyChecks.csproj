@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <StartupObject>Regression</StartupObject>
+    <LangVersion>9.0</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>UNITY_STANDALONE_WIN</DefineConstants>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)NuGet.Config</RestoreConfigFile>
+    <UnityRoot Condition="'$(UnityRoot)' == ''">$(ProgramFiles)/Unity/Hub/Editor/6000.5.6f1/Editor/Data</UnityRoot>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../..</GameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Checks.cs" />
+    <Compile Include="$(GameDir)/Assets/Scripts/**/*.cs" />
+    <Compile Include="$(GameDir)/Tools/RoomServer/RoomServer.cs" />
+    <Reference Include="$(UnityRoot)/Managed/UnityEngine/UnityEngine*.dll" />
+    <Reference Include="$(GameDir)/Library/ScriptAssemblies/Unity.RenderPipelines.*.Runtime*.dll" />
+  </ItemGroup>
+</Project>

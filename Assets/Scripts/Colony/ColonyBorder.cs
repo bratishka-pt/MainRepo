@@ -25,6 +25,50 @@ namespace ColonyPrototype
             }
         }
 
+        internal void DiscoverVein(Settlement town)
+        {
+            if (town.surveyed) return;
+            Vector2 middle = Vector2.Lerp(Base, new Vector2(town.x, town.z), 0.52f);
+            var path = new List<Vector2>();
+            Vector2 point = Nearby(new Vector2(Round(middle.X), Round(middle.Y)));
+            if (logistics.FieldPath(HomeX, HomeZ, town.x, town.z, path) && path.Count > 2)
+                point = path[path.Count / 2];
+            town.veinX = Round(point.X);
+            town.veinZ = Round(point.Y);
+            town.oreLeft = 80 + Math.Abs(town.x * 17 + town.z * 31) % 41;
+            town.surveyed = true;
+        }
+
+        internal void SecureVeins()
+        {
+            foreach (Settlement town in World.settlements)
+            {
+                if (!town.surveyed || town.oreLeft <= 0) continue;
+                town.contested = town.covered = false;
+                foreach (ColonyFighter f in Battle.fighters)
+                {
+                    if (f.health <= 0 || f.fleeing || !town.InRange(f.x, f.z)) continue;
+                    if (f.attacker) town.contested = true;
+                    else if (f.health > 50 && !f.admitted && f.Current?.action == FieldAction.Guard &&
+                        (f.meals > 0 || f.suppliedUntil > state.tick)) town.covered = true;
+                }
+                if (!town.covered)
+                    foreach (ColonyBuilding post in state.buildings)
+                    {
+                        if (post.kind != BuildingKind.Outpost || !post.IsComplete ||
+                            !town.InRange(post.Footprint.X, post.Footprint.Z)) continue;
+                        if (logistics.ReadyAtPost(post)) { town.covered = true; break; }
+                    }
+                bool secured = town.secured;
+                town.hold = town.contested ? 0 : town.covered ? Math.Min(Settlement.HoldTicks, town.hold + 1) :
+                    town.secured ? Math.Max(0, town.hold - 1) : 0;
+                town.secured = town.hold >= Settlement.HoldTicks || (town.secured && town.hold > 0);
+                if (secured != town.secured)
+                    World.report = $"Жила {town.veinX}, {town.veinZ} · " +
+                        (town.secured ? "добыча усилена." : "охрана потеряна, действует обычная добыча.");
+            }
+        }
+
         internal void EconomyTick()
         {
             foreach (ColonyPerson p in state.logistics.people)
@@ -56,8 +100,14 @@ namespace ColonyPrototype
                 int pollution = s.riverside ? World.riverPollution : 0;
                 s.food = Math.Clamp(s.food + 9 + s.industry - s.population / 4 - (World.contamination + pollution) / 6, 0, 120);
                 s.ore = Math.Min(100, s.ore + 1 + s.population / 12);
+                if (s.surveyed && !s.secured && !s.contested && s.oreLeft > 0 && s.ore < 100)
+                {
+                    int taken = Math.Min(100 - s.ore, Math.Min(2, s.oreLeft));
+                    s.oreLeft -= taken;
+                    s.ore += taken;
+                }
                 if (s.ore >= 22 && s.industry < 6) { s.ore -= 18; s.industry++; }
-                if (s.food >= 15 && s.population < 55) { s.food -= 2; s.population++; }
+                if (s.food >= 15 && s.population + s.committed < 55) { s.food -= 2; s.population++; }
                 else if (s.food == 0) s.population = Math.Max(8, s.population - 1);
                 int target = 10 + World.unrest + pollution + encroachment + s.industry * 2 + World.occupation - (state.frontier.path == 4 ? 25 : 0)
                     - (state.society.charter == 2 && state.society.missionUntil >= state.tick ? 12 : 0);
@@ -114,13 +164,21 @@ namespace ColonyPrototype
         {
             if (World.planned || World.settlements.Count == 0) return;
             int count = state.raidsSurvived + state.raidBreaches;
-            int index = count % World.settlements.Count;
+            int index = -1;
             int best = int.MinValue;
             for (int i = 0; i < World.settlements.Count; i++)
             {
                 Settlement candidate = World.settlements[i];
+                if (candidate.Mobilizable(state.tick) == 0) continue;
                 int score = candidate.tension + candidate.food / 4 + candidate.ore / 3 + (i == count % World.settlements.Count ? 9 : 0);
                 if (score > best) { best = score; index = i; }
+            }
+            if (index < 0)
+            {
+                state.nextRaidTick = state.tick + ColonySimulation.TicksPerDay + ColonySimulation.RaidWarningTicks;
+                state.raidStrength = 0;
+                World.report = "На границе тихо. Соседи связаны перемирием или восстанавливают запасы.";
+                return;
             }
             World.source = index;
             Settlement source = World.settlements[index];
@@ -129,6 +187,7 @@ namespace ColonyPrototype
             if (count > 1 && source.tension >= 80 && count % 3 == 2) World.incident = Incident.Offensive;
             state.raidStrength = Math.Clamp(3 + source.industry + source.tension / 16 + Math.Min(4, count)
                 + (World.incident == Incident.Offensive ? 4 : 0) - World.relief, 2, 18);
+            state.raidStrength = Math.Min(state.raidStrength, 2 * source.Mobilizable(state.tick));
             World.relief = 0;
             state.raidArea.tiles.Clear();
             if (World.incident != Incident.Offensive)
@@ -174,13 +233,23 @@ namespace ColonyPrototype
             Plan();
             if (!World.planned) return false;
             Settlement s = World.settlements[World.source];
-            int count = Math.Clamp(Math.Min((state.raidStrength + 1) / 2,
-                Math.Min(s.population / 4, 1 + s.food / 3)), 1, 9);
+            int count = Math.Min((state.raidStrength + 1) / 2, s.Mobilizable(state.tick));
+            if (count < 1)
+            {
+                World.planned = false;
+                World.civilian = 0;
+                state.raidArea.tiles.Clear();
+                state.raidStrength = 0;
+                World.report = "Выход сорван. Поселение не смогло снарядить отряд.";
+                return false;
+            }
+            s.committed = count;
+            s.population -= count;
             foreach (ColonyFighter f in Battle.fighters) f.incidentShots = f.shot;
             Battle.active = true;
             Battle.defenderLosses = Battle.attackerLosses = 0;
-            s.food = Math.Max(0, s.food - count * 2);
-            s.ore = Math.Max(0, s.ore - count);
+            s.food -= count * 2;
+            s.ore -= count;
             for (int i = 0; i < count; i++)
             {
                 Vector2 origin = Nearby(new Vector2(s.x, s.z), i);
@@ -288,7 +357,10 @@ namespace ColonyPrototype
         internal void Finish(BattleResult result)
         {
             Settlement town = World.settlements[World.source];
-            town.population = Math.Max(8, town.population - Battle.attackerLosses);
+            // Legacy battles did not remove the deployed population on departure.
+            town.population = Math.Max(8, town.population + town.committed - Battle.attackerLosses);
+            town.committed = 0;
+            town.remobilizeAt = state.tick + ColonySimulation.TicksPerDay + Battle.attackerLosses;
             bool won = result == BattleResult.Repelled;
             bool partial = result == BattleResult.Partial;
             if (partial) World.partialCount++;

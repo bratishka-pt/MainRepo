@@ -15,7 +15,10 @@ namespace ColonyPrototype
         public string firstName;
         public string lastName;
         public int age;
+        public int partnerId, settledDays, settledHome, mourningUntil, daysOfLife;
+        public bool sharesHome;
         public int squad, experience, wound;
+        public bool commander;
         public int initiative; // -1 holds the assigned spot, 0 normal, +1 independent
         public int home, civicGroup, approval, riding;
         public bool bornHere, refusing;
@@ -30,7 +33,15 @@ namespace ColonyPrototype
         public bool CanMine => service == ServiceStatus.Civilian && !detached && pitId == 0;
         public float dustRecovery;
         public ColonyEducation education;
-        public int DrawingSpeedPercent => education == ColonyEducation.Engineer || education == ColonyEducation.Architect ? 100 : 50;
+        public float drawingPractice;
+        public const int TrainingTime = 180;
+        public bool QualifiedDesigner => education == ColonyEducation.Engineer || education == ColonyEducation.Architect;
+        public int DrawingSpeedPercent => QualifiedDesigner ? 100 : drawingPractice >= TrainingTime ? 90 :
+            drawingPractice >= TrainingTime / 2 ? 70 : 50;
+        internal void PracticeDrawing(float seconds)
+        {
+            if (!QualifiedDesigner && seconds > 0) drawingPractice = Math.Min(TrainingTime, drawingPractice + seconds);
+        }
         public string EducationName => education == ColonyEducation.Engineer ? "Инженер" :
             education == ColonyEducation.Architect ? "Архитектор" : "Без профильного образования";
         public string workplace;
@@ -909,7 +920,7 @@ namespace ColonyPrototype
                     continue;
 
                 int seats = ColonySimulation.RestPlacesPerModule - CountWalkers(walker => walker.RestSite == room);
-                while (!state.GarrisonOnAlert && seats > 0)
+                while (!state.GarrisonOnAlert && state.frontier.emergencyUntil <= state.tick && seats > 0)
                 {
                     Walker guard = FindGuardForRest(room, survey);
                     if (guard == null)
@@ -1068,6 +1079,10 @@ namespace ColonyPrototype
 
             return present;
         }
+
+        internal bool ReadyAtPost(ColonyBuilding site) => walkers.Exists(w => w.JobSite == site &&
+            w.Person.insideBuildingId == site.id && w.Person.Serving && w.Person.wound == 0 &&
+            !w.Person.Striking && IsReadyGarrison(w));
 
         internal int DeployedGarrison => CountWalkers(walker => walker.Deployment != Deployment.None);
         internal int DeployedAt(ColonyBuilding post) =>
@@ -2292,9 +2307,7 @@ namespace ColonyPrototype
 
             float x = (UnpackX(walker.Node) - 1) / (float)Lanes;
             float z = (UnpackZ(walker.Node) - 1) / (float)Lanes;
-            float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
-            if (walker.Person.dustRecovery > 0f)
-                rate *= 0.5f;
+            float rate = WalkRate(walker.Person);
             if (WalkToPoint(walker.Person, x, z, GroundSpeed * rate * seconds))
             {
                 ColonyFootprint lot = walker.Threshold.Footprint;
@@ -2321,6 +2334,17 @@ namespace ColonyPrototype
             walker.DistanceCredit = 0f;
         }
 
+        private float WalkRate(ColonyPerson person)
+        {
+            float rate = 1f;
+            if (IsCourier(person.job))
+            {
+                rate = state.WorkPercent / 100f;
+                if (state.frontier.emergencyUntil > state.tick) rate *= 1.3f;
+            }
+            return person.dustRecovery > 0f ? rate * 0.5f : rate;
+        }
+
         private bool Move(Walker walker, long goal, float seconds, out bool arrived, ColonyBuilding site = null)
         {
             arrived = site != null && walker.Person.insideBuildingId == site.id;
@@ -2328,9 +2352,7 @@ namespace ColonyPrototype
                 return false;
             if (TryBoard(walker, seconds)) return true;
 
-            float rate = IsCourier(walker.Person.job) ? state.WorkPercent / 100f : 1f;
-            if (walker.Person.dustRecovery > 0f)
-                rate *= 0.5f;
+            float rate = WalkRate(walker.Person);
 
             float baseSpeed = (visits.TryGetValue(walker.Cell, out byte v) && v >= TrailThreshold) ? TrailSpeed : GroundSpeed;
             // Smooth slope slowdown (0.5x on slopes > 5 deg, smoothly blended so there are no abrupt jumps).

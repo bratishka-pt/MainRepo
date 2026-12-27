@@ -82,6 +82,18 @@ namespace ColonyPrototype
         public int x, z, population = 24, food = 45, ore = 10, industry = 1, tension = 15, cooldown, scoutedUntil;
         public bool riverside;
         public int control;
+        public bool surveyed, secured, contested, covered;
+        public int veinX, veinZ, oreLeft, hold, truceUntil, remobilizeAt, committed;
+        public const int Reach = 7, HoldTicks = 2;
+        public bool InRange(float px, float pz) => surveyed &&
+            (px - veinX) * (px - veinX) + (pz - veinZ) * (pz - veinZ) <= Reach * Reach;
+        public bool ActiveVein => secured && !contested && oreLeft > 0;
+        public string VeinStatus => oreLeft <= 0 ? "истощена" : contested ? "бой в районе" :
+            secured ? (covered ? "под охраной" : $"охрана ушла · ещё {hold} такт.") :
+            covered ? $"закрепление {hold}/{HoldTicks}" : "нужна охрана";
+        internal int Mobilizable(int tick) => tick < truceUntil || tick < remobilizeAt ? 0 :
+            Math.Max(0, Math.Min(Math.Min(population / 4, population - 8), Math.Min(food / 2, ore)));
+
         public int Radius => Math.Max(4, 5 + industry + population / 10 - control);
     }
 
@@ -91,6 +103,8 @@ namespace ColonyPrototype
         public List<Settlement> settlements = new List<Settlement>();
         public int version, source, unrest, contamination, riverPollution, lastBreaks, relief, outcome;
         public int request, requested, requestId, partialCount, controlled, suppliesDelivered;
+        public int requestDeadline, answerUntil;
+        public bool urgent;
         public bool autoDefense = true, planned, moving, met, succeeded, storm, retreat;
         public bool trading;
         public int tradeFrom, tradeTo, tradeFood, tradeOre;
@@ -99,6 +113,18 @@ namespace ColonyPrototype
         public float progress, travellerX, travellerZ, contact, waiting, reclaim;
         public Incident incident;
         public string report, message;
+        internal Settlement VeinAt(ColonyFootprint site)
+        {
+            Settlement best = null;
+            foreach (Settlement town in settlements)
+            {
+                if (!town.InRange(site.X, site.Z)) continue;
+                if (town.ActiveVein) return town;
+                if (best == null || town.oreLeft > best.oreLeft) best = town;
+            }
+            return best;
+        }
+
         public string Title => incident switch
         {
             Incident.Blockade => "Блокада района",
@@ -158,6 +184,8 @@ namespace ColonyPrototype
         {
             state.border ??= new BorderState();
             World.settlements ??= new List<Settlement>();
+            if (World.request != 0 && World.requestDeadline == 0)
+                World.requestDeadline = state.tick + ColonySimulation.SupportWindow(false);
             if (World.version == 0)
             {
                 // Older saves detached guards for timed sorties and a short-lived battle.
@@ -184,6 +212,12 @@ namespace ColonyPrototype
                 World.lastBreaks = state.soil.brokenCells.Count;
                 state.medicine = 6;
                 SeedSettlements();
+            }
+            if (World.version < 2)
+            {
+                foreach (Settlement town in World.settlements)
+                    if (town.scoutedUntil > state.tick && !town.surveyed) DiscoverVein(town);
+                World.version = 2;
             }
             foreach (ColonyFighter f in Battle.fighters)
             {
@@ -303,6 +337,24 @@ namespace ColonyPrototype
             var ids = new HashSet<int>(cmd.personIds);
             var crew = state.logistics.people.FindAll(p => p.Serving && ids.Contains(p.id));
             if (crew.Count != ids.Count) return Reject("Состав изменился. Выберите отряд заново.", out error);
+            if (cmd.kind == CommandKind.SetCommander)
+            {
+                if (crew.Count != 1 || crew[0].squad == 0 || crew[0].squad != cmd.targetId ||
+                    (cmd.value != 0 && cmd.value != 1))
+                    return Reject("Состав изменился. Выберите одного бойца своего отряда.", out error);
+                ColonyPerson officer = crew[0];
+                if (cmd.value == 1)
+                {
+                    if (officer.experience < 1 || officer.wound != 0 || officer.morale < 25)
+                        return Reject("Для командования нужны опыт боя, здоровье и дух от 25%.", out error);
+                    foreach (ColonyPerson member in state.logistics.people)
+                        if (member.squad == officer.squad) member.commander = false;
+                }
+                officer.commander = cmd.value == 1;
+                state.eventText = officer.commander ? $"Командир отряда №{officer.squad} · {officer.firstName} {officer.lastName}" :
+                    $"Командир отряда №{officer.squad} освобождён от должности.";
+                return true;
+            }
             if (cmd.kind == CommandKind.SetInitiative)
             {
                 if (cmd.value < -1 || cmd.value > 1) return Reject("Неизвестный уровень инициативы.", out error);
@@ -314,8 +366,16 @@ namespace ColonyPrototype
             {
                 if (cmd.value < 0 || cmd.value > 9) return Reject("Номер отряда от 1 до 9.", out error);
                 foreach (ColonyPerson p in state.logistics.people)
-                    if (ids.Contains(p.id)) p.squad = cmd.value;
-                    else if (!cmd.append && cmd.value != 0 && p.squad == cmd.value) p.squad = 0;
+                    if (ids.Contains(p.id))
+                    {
+                        if (p.squad != cmd.value) p.commander = false;
+                        p.squad = cmd.value;
+                    }
+                    else if (!cmd.append && cmd.value != 0 && p.squad == cmd.value)
+                    {
+                        p.squad = 0;
+                        p.commander = false;
+                    }
                 state.eventText = cmd.value == 0 ? $"Вне отрядов · {crew.Count} чел." :
                     $"В отряд №{cmd.value} зачислено {crew.Count} чел.";
                 return true;
@@ -331,9 +391,25 @@ namespace ColonyPrototype
                 if (cmd.targetId < 0 || cmd.targetId >= World.settlements.Count)
                     return Reject("Выберите местное поселение.", out error);
                 Settlement site = World.settlements[cmd.targetId];
+                if (site.truceUntil > state.tick && action != FieldAction.Survey)
+                    return Reject("Перемирие с поселением запрещает изъятие запасов и диверсии.", out error);
                 if (site.cooldown > state.tick) return Reject("Район временно недоступен для вылазок.", out error);
                 cmd.x = site.x;
                 cmd.z = site.z;
+            }
+            else if (action == FieldAction.Guard && cmd.targetId != 0)
+            {
+                if (cmd.targetId < 1 || cmd.targetId > World.settlements.Count || cmd.spread)
+                    return Reject("Неизвестный участок охраны.", out error);
+                Settlement site = World.settlements[cmd.targetId - 1];
+                if (!site.surveyed || site.oreLeft <= 0)
+                    return Reject("Жила ещё не разведана или уже истощена.", out error);
+                // The quarry itself may now occupy the original survey marker.
+                Vector2 anchor = Nearby(new Vector2(site.veinX, site.veinZ));
+                if (!Open(anchor) || !site.InRange(anchor.X, anchor.Y))
+                    return Reject("У жилы нет свободной позиции. Укажите точку охраны вручную.", out error);
+                cmd.x = Round(anchor.X);
+                cmd.z = Round(anchor.Y);
             }
             else if (action == FieldAction.Escort)
             {
@@ -469,15 +545,23 @@ namespace ColonyPrototype
         private void CompleteMission(ColonyFighter f, FieldTask task)
         {
             Settlement location = World.settlements[task.target];
+            if (task.action != FieldAction.Survey && location.truceUntil > state.tick)
+            {
+                World.report = "Вступило в силу перемирие. Отряд возвращается без нападения.";
+                Recall(f);
+                return;
+            }
             if (state.tick >= location.cooldown)
             {
                 location.cooldown = state.tick + 5;
                 location.scoutedUntil = state.tick + 12;
                 if (task.action == FieldAction.Disrupt)
                 {
-                    World.relief = Math.Min(4, World.relief + 2);
+                    int lost = Math.Min(location.ore, 4);
+                    location.ore -= lost;
+                    location.remobilizeAt = Math.Max(location.remobilizeAt, state.tick + ColonySimulation.TicksPerDay);
                     location.tension = Math.Min(100, location.tension + 7);
-                    World.report = "Активность противника на следующий налёт снижена.";
+                    World.report = $"Поселение потеряло {lost} руды. Сбор сил сорван на сутки.";
                 }
                 else if (task.action == FieldAction.Collect)
                 {
@@ -485,6 +569,7 @@ namespace ColonyPrototype
                     {
                         location.food -= 5;
                         location.ore -= 4;
+                        location.tension = Math.Min(100, location.tension + 5);
                         f.cargo = 2;
                         World.report = "Груз найден. Доставьте его в часть.";
                     }
@@ -493,7 +578,8 @@ namespace ColonyPrototype
                 else
                 {
                     f.cargo = 1;
-                    World.report = "Район изучен. Группа возвращается с чертежом.";
+                    DiscoverVein(location);
+                    World.report = $"Разведка завершена. Жила у {location.veinX}, {location.veinZ}. Отряд везёт чертёж.";
                 }
             }
             Recall(f);
@@ -534,12 +620,25 @@ namespace ColonyPrototype
             action == FieldAction.Attack ? (initiative < 0 ? 2 : initiative > 0 ? 10 : 6) :
             action == FieldAction.Guard && initiative > 0 ? 2 : 0;
 
+        internal static bool UnderCommand(ColonyState s, ColonyFighter member, ColonyPerson p)
+        {
+            if (member == null || member.Casualty || member.fleeing || p.squad == 0 || p.commander) return false;
+            ColonyPerson leader = s.logistics.people.Find(other => other.commander && other.squad == p.squad &&
+                other.Serving && other.morale >= 25 && other.wound < 2);
+            if (leader == null) return false;
+            ColonyFighter f = s.battle.fighters.Find(other => other.id == leader.id);
+            return f != null && !f.Casualty && !f.fleeing && !f.admitted &&
+                (f.meals > 0 || f.suppliedUntil > s.tick) && Vector2.DistanceSquared(f.Position, member.Position) <= 36f;
+        }
+
         private bool StepGuard(ColonyFighter f, ColonyPerson p, float dt)
         {
             if (state.soil.DustAt(f.x, f.z)) p.dustRecovery = SilverDust.Recovery;
             if (f.Casualty) return Treat(f, p, dt);
             if (f.automatic && !World.autoDefense) { Recall(f); f.automatic = false; }
-            p.fatigue = Math.Min(100, p.fatigue + dt * (f.arrived ? 0.19f : 0.39f) * state.army.FatiguePercent / 100f);
+            float leadership = UnderCommand(state, f, p) ? 0.8f : 1f;
+            p.fatigue = Math.Min(100, p.fatigue + dt * (f.arrived ? 0.19f : 0.39f) *
+                state.army.FatiguePercent / 100f * leadership);
             if (p.dustRecovery > 0) p.morale = Math.Max(0, p.morale - dt * 0.3f);
             if (!f.fleeing && (p.fatigue >= 94 || p.morale <= 15 || f.health <= 50 ||
                 (f.meals == 0 && f.suppliedUntil <= state.tick))) Recall(f);
@@ -767,7 +866,8 @@ namespace ColonyPrototype
                         if (member.attacker || member.Casualty) continue;
                         ColonyPerson peer = Person(member.id);
                         if (peer != null && p.squad > 0 && p.squad == peer.squad)
-                            peer.morale = Math.Max(0, peer.morale - 12);
+                            peer.morale = Math.Max(0, peer.morale -
+                                (p.commander ? 18 : UnderCommand(state, member, peer) ? 6 : 12));
                     }
                     f.orders.Clear();
                     f.recovery = 0;

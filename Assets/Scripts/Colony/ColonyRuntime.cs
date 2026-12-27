@@ -12,7 +12,7 @@ namespace ColonyPrototype
         private const float TickDuration = ColonySimulation.TickDuration;
         private const float MovementStep = 0.125f;
         private const float PauseReservation = 30f;
-        internal const int ProtocolVersion = 26;
+        internal const int ProtocolVersion = 28;
 
         [SerializeField] private Camera mapCamera;
         [SerializeField] private Terrain terrain;
@@ -34,6 +34,7 @@ namespace ColonyPrototype
             public ColonyRole guestRole;
             public string error;
             public float resumeLockSeconds;
+            public bool hostInMenu;
             public int worldRevision;
             public int terrainSeed;
             public int riverLayout;
@@ -63,7 +64,8 @@ namespace ColonyPrototype
         private bool ranInBackground;
         private int selectedPersonId;
         private int selectedBuildingId = -1;
-        private bool pausedBeforeEscapeMenu;
+        private float rejectionUntil;
+        internal bool HostInMenu { get; private set; }
         private int guestTerrainSeed;
         private readonly SoilSurvey previewSoil = new SoilSurvey();
         private readonly SoilSurvey appliedSoil = new SoilSurvey();
@@ -84,7 +86,7 @@ namespace ColonyPrototype
         public bool SoilHazard => previewSoil.Hazard;
         public bool IsInGame => mode != Mode.Menu;
         public bool IsConnected => lan != null && lan.IsConnected &&
-            (onlineInvite == null || (internetReady && peerId == lan.ConnectionId));
+            internetReady && peerId == lan.ConnectionId;
         internal bool InternetWaiting => onlineInvite != null && !internetReady;
         internal bool InternetHost => onlineInvite != null && mode == Mode.Host;
         internal bool InternetFinished { get; private set; }
@@ -269,6 +271,8 @@ namespace ColonyPrototype
             worldRevision = 0;
             guestMayResumeAt = 0;
             guestTerrainSeed = 0;
+            rejectionUntil = 0;
+            HostInMenu = false;
             hud.CloseRoster();
             hud.CloseSidePanels();
             mode = Mode.Menu;
@@ -392,11 +396,11 @@ namespace ColonyPrototype
             if (!IsInGame || State == null || IsEscapeMenuOpen)
                 return;
 
-            pausedBeforeEscapeMenu = State.paused;
             IsEscapeMenuOpen = true;
             CancelPlacement();
             ClearSelection();
             hud.OnOpenEscapeMenu(this);
+            if (mode == Mode.Host && IsConnected) SendWorld();
             if (cameraMovement != null)
                 cameraMovement.InputSuspended = true;
         }
@@ -410,8 +414,8 @@ namespace ColonyPrototype
             hud.OnCloseEscapeMenu();
             if (cameraMovement != null)
                 cameraMovement.InputSuspended = false;
-            if (restorePause && State != null)
-                State.paused = pausedBeforeEscapeMenu;
+            // The menu freezes the host's clock independently of the shared pause.
+            if (restorePause && mode == Mode.Host && IsConnected) SendWorld();
         }
 
         public bool SaveToSlot(int slotNumber, out string message, string overrideDirectory = null)
@@ -449,7 +453,7 @@ namespace ColonyPrototype
                 simulationSnapshot = simulation.CaptureRuntimeSnapshot(),
                 timeToTick = timeToTick,
                 timeSinceMovementStep = timeSinceMovementStep,
-                pausedState = IsEscapeMenuOpen ? pausedBeforeEscapeMenu : State.paused,
+                pausedState = State.paused,
                 cameraX = camPos.x,
                 cameraY = camPos.y,
                 cameraZ = camPos.z,
@@ -512,19 +516,20 @@ namespace ColonyPrototype
                 simulation = ColonySimulation.RestoreFromSave(loaded.colonyState, loaded.simulationSnapshot, firstNames, lastNames, terrainSystem);
                 State = simulation.State;
                 State.paused = loaded.pausedState;
-                pausedBeforeEscapeMenu = loaded.pausedState;
+                guestMayResumeAt = 0;
                 timeToTick = Mathf.Clamp(loaded.timeToTick, 0f, TickDuration);
                 timeSinceMovementStep = Mathf.Clamp(loaded.timeSinceMovementStep, 0f, MovementStep * 4f);
 
                 // Acknowledgments for an older world must never resume a newly loaded game.
-                if (InternetHost)
+                if (mode == Mode.Host)
                 {
                     worldRevision++;
                     internetReady = false;
                     syncDeadline = Time.realtimeSinceStartup + 120f;
                 }
+                CloseEscapeMenu(restorePause: false);
                 PresentState();
-                if (InternetHost && peerId != 0) SendWorld();
+                if (mode == Mode.Host && peerId != 0) SendWorld();
 
                 if (cameraMovement != null)
                 {
@@ -533,7 +538,6 @@ namespace ColonyPrototype
                     cameraMovement.SetPose(new Vector3(loaded.cameraX, loaded.cameraY, loaded.cameraZ), loaded.cameraYaw, loaded.cameraPitch);
                 }
 
-                CloseEscapeMenu(restorePause: false);
                 message = $"Загружено сохранение из ячейки {slotNumber}.";
                 Status = message;
                 return true;
@@ -549,7 +553,7 @@ namespace ColonyPrototype
 
         public void Send(ColonyCommand command)
         {
-            if (State == null || InternetWaiting)
+            if (State == null || InternetWaiting || HostInMenu)
                 return;
 
             if (command.kind == CommandKind.TogglePause)
@@ -716,6 +720,7 @@ namespace ColonyPrototype
                 kind = MessageKind.Snapshot,
                 worldRevision = worldRevision,
                 state = State,
+                hostInMenu = IsEscapeMenuOpen,
                 guestRole = GuestRole,
                 resumeLockSeconds = Mathf.Max(0, guestMayResumeAt - Time.realtimeSinceStartup),
                 terrainSeed = terrainSystem.Seed,
@@ -727,12 +732,9 @@ namespace ColonyPrototype
         private void SendMessage(SessionMessage message)
         {
             message.version = ProtocolVersion;
-            if (onlineInvite != null)
-            {
-                if (peerId == 0) return;
-                message.worldRevision = worldRevision;
-            }
-            lan.Send(JsonUtility.ToJson(message), message.kind == MessageKind.Snapshot, onlineInvite == null ? 0 : peerId);
+            if (peerId == 0) return;
+            message.worldRevision = worldRevision;
+            lan.Send(JsonUtility.ToJson(message), message.kind == MessageKind.Snapshot, peerId);
         }
 
         private void Update()
@@ -772,7 +774,7 @@ namespace ColonyPrototype
             if (Input.GetKeyDown(KeyCode.Space) && !State.ended && (mode == Mode.Solo || IsConnected))
                 Send(new ColonyCommand { kind = CommandKind.TogglePause });
 
-            if (!State.paused && !State.ended && (mode == Mode.Solo || IsConnected))
+            if (!HostInMenu && !State.paused && !State.ended && (mode == Mode.Solo || IsConnected))
             {
                 float elapsed = Mathf.Min(Time.unscaledDeltaTime, MovementStep * 4f);
                 if (simulation != null)
@@ -858,9 +860,17 @@ namespace ColonyPrototype
                 return;
 
             while (lan.TryGetStatus(out string message))
+            {
+                rejectionUntil = 0;
                 Status = message;
+            }
 
-            if (onlineInvite != null)
+            if (rejectionUntil > 0 && Time.realtimeSinceStartup >= rejectionUntil)
+            {
+                rejectionUntil = 0;
+                Status = "";
+            }
+            // Direct LAN and invitations both require a ready acknowledgment for the current world.
             {
                 InternetFinished = lan.Finished;
                 RoomRegistered = lan.RoomRegistered;
@@ -868,6 +878,8 @@ namespace ColonyPrototype
                 if (peerId != current)
                 {
                     peerId = current;
+                    HostInMenu = false;
+                    rejectionUntil = 0;
                     internetReady = false;
                     StopOrders();
                     CancelPlacement();
@@ -890,14 +902,7 @@ namespace ColonyPrototype
                     return;
                 }
             }
-            else if (mode == Mode.Host && IsConnected && peerId != lan.ConnectionId)
-            {
-                peerId = lan.ConnectionId;
-                PresentState();
-            }
-
-            int expected = onlineInvite == null ? 0 : peerId;
-            for (int count = 0; count < 32 && lan.TryRead(out string payload, expected); count++)
+            for (int count = 0; count < 32 && lan.TryRead(out string payload, peerId); count++)
                 Receive(payload);
         }
 
@@ -911,7 +916,7 @@ namespace ColonyPrototype
             catch (ArgumentException)
             {
                 Status = "Получено повреждённое сообщение.";
-                if (onlineInvite != null) lan.Drop(peerId, Status);
+                lan.Drop(peerId, Status);
                 return;
             }
 
@@ -920,17 +925,19 @@ namespace ColonyPrototype
                 if (mode == Mode.Host && IsConnected)
                     SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = "Версии игры не совпадают." });
                 Status = "Версии игры не совпадают.";
-                if (onlineInvite != null) lan.Drop(peerId, Status);
+                lan.Drop(peerId, Status);
                 return;
             }
 
-            if (InternetHost)
+            if (mode == Mode.Host)
             {
                 if (message.worldRevision != worldRevision) return;
                 if (message.kind == MessageKind.Ready && !internetReady)
                 {
                     internetReady = true;
                     Status = "";
+                    // An Esc menu may have opened or closed during the initial transfer.
+                    SendWorld();
                     return;
                 }
                 if (!IsConnected) return;
@@ -938,7 +945,9 @@ namespace ColonyPrototype
 
             if (mode == Mode.Host && message.kind == MessageKind.Order && message.command != null)
             {
-                if (TryApply(GuestRole, message.command, out string error))
+                if (IsEscapeMenuOpen)
+                    SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = "Хост открыл меню. Повторите приказ после закрытия." });
+                else if (TryApply(GuestRole, message.command, out string error))
                     PresentState();
                 else if (IsConnected)
                     SendMessage(new SessionMessage { kind = MessageKind.Rejection, error = error });
@@ -949,7 +958,7 @@ namespace ColonyPrototype
                 {
                     if (message.guestRole != ColonyRole.Civilian && message.guestRole != ColonyRole.Military)
                         return;
-                    bool newWorld = onlineInvite != null && (!internetReady || message.worldRevision != worldRevision);
+                    bool newWorld = !internetReady || message.worldRevision != worldRevision;
                     if (newWorld && State != null)
                     {
                         StopOrders();
@@ -978,7 +987,9 @@ namespace ColonyPrototype
                     Role = message.guestRole;
                     State = message.state;
                     guestMayResumeAt = Time.realtimeSinceStartup + message.resumeLockSeconds;
-                    Status = "";
+                    HostInMenu = message.hostInMenu;
+                    if (newWorld) rejectionUntil = 0;
+                    if (rejectionUntil == 0) Status = "";
                     map.Render(State);
                     if (newWorld)
                     {
@@ -989,6 +1000,8 @@ namespace ColonyPrototype
                 }
                 else if (message.kind == MessageKind.Rejection && !string.IsNullOrEmpty(message.error))
                 {
+                    if (message.worldRevision != worldRevision) return;
+                    rejectionUntil = Time.realtimeSinceStartup + 5f;
                     Status = message.error;
                 }
             }
@@ -1160,6 +1173,13 @@ namespace ColonyPrototype
                     SoilHint += State.HasResearch(plan.SurfaceDrawing)
                         ? " · F — без выемки"
                         : $" · без выемки по чертежу «{ColonyDevelopment.GetResearch(plan.SurfaceDrawing).Name}»";
+                if (SelectedBuilding == BuildingKind.Quarry || SelectedBuilding == BuildingKind.Outpost)
+                {
+                    Settlement vein = State.border.VeinAt(footprint);
+                    if (vein != null) SoilHint += SelectedBuilding == BuildingKind.Quarry
+                        ? $" · Жила {vein.oreLeft} · " + (vein.ActiveVein ? "+2 сырья" : vein.VeinStatus)
+                        : $" · Охват жилы {vein.veinX}, {vein.veinZ}";
+                }
                 map.ShowSoilPreview(previewSoil);
             }
             if (clicked)

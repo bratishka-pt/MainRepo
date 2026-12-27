@@ -28,14 +28,14 @@ namespace ColonyPrototype
         {
             new[] { "8 часов", "10 часов", "12 часов" },
             new[] { "Экономия", "Норма", "Усиленное" },
-            new[] { "По очереди", "Работникам", "Местным", "Гарнизону" },
+            new[] { "По очереди", "Работникам", "Местным", "Гарнизону", "Семьям" },
             new[] { "Баланс", "Экология", "Соседство", "Гарнизон", "Самоуправление" }
         };
         public static readonly string[][] Effects =
         {
             new[] { "Темп 85%, довольство +3 в сутки.", "Обычный темп и отдых.", "Темп 115%, довольство −5 в сутки." },
             new[] { "На 20% меньше еды, рост замедлен, довольство −5.", "Один брикет на человека в сутки.", "До 20% добавки, довольство +3 при наличии еды." },
-            new[] { "Сначала получают модули заселившиеся раньше.", "Работающие гражданские получают модули первыми.", "Приоритет родившимся на Аргирее.", "Приоритет военнослужащим." },
+            new[] { "Сначала получают модули заселившиеся раньше.", "Работающие гражданские получают модули первыми.", "Приоритет родившимся на Аргирее.", "Приоритет военнослужащим.", "Сначала вместе селятся семьи. Общий модуль даёт обоим +6 к лояльности, раздельное жильё даёт −5." },
             new[] { "Общие правила для всех групп.", "Загрязнение реки убывает быстрее, ручная добыча и стройка замедлены на 10%.",
                 "Снижает враждебность соседей, содержание миссии стоит один брикет в сутки.",
                 "Ускоряет восстановление духа гарнизона, вызывает протесты сторонников мира.",
@@ -52,6 +52,53 @@ namespace ColonyPrototype
 
     public sealed partial class ColonySimulation
     {
+        private static void RefreshHouseholds(ColonyState state)
+        {
+            var residents = state.logistics.people;
+            var index = new Dictionary<int, ColonyPerson>(residents.Count);
+            foreach (ColonyPerson p in residents) index[p.id] = p;
+            foreach (ColonyPerson p in residents)
+            {
+                p.sharesHome = false;
+                if (p.partnerId <= 0) continue;
+                if (!index.TryGetValue(p.partnerId, out ColonyPerson partner) || partner.partnerId != p.id)
+                {
+                    p.partnerId = 0;
+                    p.mourningUntil = state.tick + TicksPerDay * 3;
+                    p.settledDays = 0;
+                }
+                else p.sharesHome = p.home > 0 && p.home == partner.home;
+            }
+        }
+
+        private void HouseholdDay()
+        {
+            // Stable IDs keep families intact through transfers, mobilisation and changes of job.
+            var candidates = new Dictionary<int, ColonyPerson>();
+            var formed = new HashSet<int>();
+            var residents = new List<ColonyPerson>(State.logistics.people);
+            residents.Sort((a, b) => a.id.CompareTo(b.id));
+            foreach (ColonyPerson p in residents)
+            {
+                if (++p.daysOfLife >= 365) { p.age++; p.daysOfLife = 0; }
+                if (p.home != p.settledHome) { p.settledDays = 0; p.settledHome = p.home; }
+                if (p.partnerId > 0 || p.age < 18 || p.home <= 0 || p.mourningUntil > State.tick ||
+                    p.detached || p.wound > 0 || State.cityShortage > 0) continue;
+                p.settledDays = Math.Min(3, p.settledDays + 1);
+                if (p.settledDays < 3 || formed.Contains(p.home)) continue;
+                if (!candidates.TryGetValue(p.home, out ColonyPerson other))
+                {
+                    candidates.Add(p.home, p);
+                    continue;
+                }
+                p.partnerId = other.id;
+                other.partnerId = p.id;
+                p.sharesHome = other.sharesHome = true;
+                formed.Add(p.home);
+            }
+            if (formed.Count > 0 && State.society.housing == 4) AssignHomes();
+        }
+
         private void AssignHomes()
         {
             var homes = State.buildings.FindAll(b => b.IsComplete && b.kind == BuildingKind.Housing);
@@ -65,6 +112,7 @@ namespace ColonyPrototype
                 p.bornHere = p.id > InitialResidents;
                 p.civicGroup = p.bornHere && p.id % 3 != 0 ? 5 : 1 + (p.id * 7 % 4);
             }
+            RefreshHouseholds(State);
             ColonyOpinion.SortHomes(residents, policy);
             for (int i = 0; i < residents.Count; i++)
             {
@@ -77,6 +125,7 @@ namespace ColonyPrototype
                 }
                 else { p.home = CityGrid.Ship; State.landingResidents++; }
             }
+            RefreshHouseholds(State);
             logistics.UpdateHomes();
             gridDirty = true;
         }
@@ -171,6 +220,7 @@ namespace ColonyPrototype
 
         private void CivicDay()
         {
+            HouseholdDay();
             SocietyState s = State.society;
             foreach (ColonyPerson p in State.logistics.people) p.refusing = false;
             if (s.charter == 2 && State.food > 0)

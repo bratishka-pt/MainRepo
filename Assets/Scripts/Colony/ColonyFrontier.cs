@@ -19,7 +19,8 @@ namespace ColonyPrototype
         public string natureReport = "Биосфера в равновесии.";
         public int[] trust = { 65, 65 }, funds = { 7, 7 };
         public int proposal, proposedBy, decisionId, expires, nextProposal, path, nextPath, pathDays, achieved;
-        public int civicUntil, reliefUntil, guardUntil, logisticsUntil;
+        public int stableDays, breachesAtReview, autonomyDay;
+        public int civicUntil, reliefUntil, guardUntil, logisticsUntil, emergencyUntil, nextEmergency;
         public string councilReport = "Совместных решений пока нет.";
         public static readonly string[] Regions = { "Запад", "Долина", "Восток" };
         public static readonly string[] Animals = { "Стеклопряды", "Речные гребни", "Пепельные веера", "Вьючные складни" };
@@ -66,6 +67,7 @@ namespace ColonyPrototype
 
         internal void Restore(ColonyState s)
         {
+            if (s.soil != null) s.soil.protectedCells ??= new System.Collections.Generic.List<long>();
             foreach (ColonyBuilding b in s.buildings)
                 if (b.bins == null || b.bins.Length != CargoStock.Count) Array.Resize(ref b.bins, CargoStock.Count);
             if (stock == null || stock.Length != CargoStock.Count) Array.Resize(ref stock, CargoStock.Count);

@@ -237,6 +237,29 @@ namespace ColonyPrototype
             string position = line.buried ? "Под землёй" : line.Vehicle || line.kind == ServiceKind.Refuse ? "Дорога" : "На опорах";
             string status = line.fault == LineFault.Installing && state.city.crew == 0 ? "Ждёт техника" : line.Status;
             GUILayout.Label($"{position} · {line.Length} кл. · {status} · износ {line.wear}%", line.Running ? quiet : alert);
+            if (line.Vehicle)
+            {
+                bool freight = line.kind == ServiceKind.Freight;
+                GUILayout.Label($"Рейсов с нагрузкой {line.productiveTrips}/{line.journeys} · перевезено людей {line.completedRides}" +
+                    (freight ? $" · груза {line.carriedUnits} ед." : ""), quiet);
+                GUILayout.Label($"{(line.express ? "Экспресс" : "Обычный")} · скорость {line.Speed(state):0.#} кл/с · износ +{line.DailyWear}% в сутки", body);
+                if (civil && GUILayout.Button(line.express ? "Обычный режим" : "Экспресс · +30% к скорости, +6 п. п. износа", splitButton))
+                    pendingAction = () => game.Send(new ColonyCommand { kind = CommandKind.SetExpress, targetId = line.id, value = line.express ? 0 : 1 });
+                if (freight)
+                {
+                    GUILayout.Label("Снабжение · еда, вода, медкомплекты. Промышленность · остальные грузы. На выделенном маршруте пустые носильщики идут пешком.", quiet);
+                    GUILayout.BeginHorizontal();
+                    for (int i = 0; i < CityLine.CargoRules.Length; i++)
+                    {
+                        int rule = i;
+                        string label = (rule == line.cargoRule ? "• " : "") + CityLine.CargoRules[i];
+                        if (civil && GUILayout.Button(label, splitButton))
+                            pendingAction = () => game.Send(new ColonyCommand { kind = CommandKind.SetCargoRule, targetId = line.id, value = rule });
+                        if (!civil && rule == line.cargoRule) GUILayout.Label(label, body);
+                    }
+                    GUILayout.EndHorizontal();
+                }
+            }
             if (civil)
             {
                 GUILayout.BeginHorizontal();

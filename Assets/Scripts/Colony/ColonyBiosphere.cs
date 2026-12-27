@@ -12,7 +12,7 @@ namespace ColonyPrototype
             f.crisisSite = 0;
             if (weather == PlanetEvent.SilverStorm)
             {
-                var exposed = State.soil.brokenCells;
+                var exposed = State.soil.brokenCells.FindAll(cell => !State.soil.IsProtected(cell));
                 int count = Math.Min(5, exposed.Count);
                 for (int i = 0; i < count; i++)
                 {
@@ -164,6 +164,7 @@ namespace ColonyPrototype
             }
             else if (b.captive <= 0) return Reject("Питомник пуст.", out error);
             else if (option == 7) ReleaseHerd(b);
+            else if (option == 8 && b.species == 2) b.husbandry = 3;
             else if (option >= 4 && option <= 6) b.husbandry = option - 4;
             else return Reject("Неизвестный режим питомника.", out error);
             State.eventText = $"Питомник №{b.id} · " + (b.captive == 0 ? "стадо выпущено" : FrontierState.Animals[b.species]);
@@ -198,6 +199,24 @@ namespace ColonyPrototype
                 return;
             }
             int output = b.captive * (b.husbandry == 1 ? 2 : 1) + (f.path == 3 ? 2 : 0);
+            if (b.husbandry == 3 && b.species == 2)
+            {
+                int fiber = (int)ColonyCargo.Fiber;
+                int n = b.bins[fiber] == 0 ? 0 : State.soil.CoverGround(b, Math.Min(4, output * 2));
+                if (n == 0)
+                {
+                    b.supplyNote = b.bins[fiber] == 0 ? "Ждём волокно" : "Нет открытых участков без пыли";
+                    return;
+                }
+                b.bins[fiber]--;
+                b.lastAnimalYield = n;
+                int region = FrontierState.Region(b.Footprint.X);
+                f.vegetation[region] = Math.Min(100, f.vegetation[region] + n);
+                f.dustBonus += 1;
+                b.supplyNote = $"Защищено от ветра · {n} клеток";
+                f.natureReport += $" {FrontierState.Regions[region]} · укрыто клеток {n}.";
+                return;
+            }
             if (b.husbandry == 2) output = 0;
             if (b.species == 0)
             {

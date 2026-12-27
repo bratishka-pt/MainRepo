@@ -20,7 +20,7 @@ namespace ColonyPrototype
         FieldOrder, SetSquad, AutoDefense, RequestSupport, AnswerSupport, PackMedicine,
         LayLine, RemoveLine, MaintainLine, SwitchLine, ChangeLaw, Negotiate, SetPriority,
         ManageHabitat, SetProduction, SetDepotPolicy, CouncilProposal, CouncilResponse, DepartmentFund,
-        CouncilSeat, SetInitiative, SetArmyPolicy
+        CouncilSeat, SetInitiative, SetArmyPolicy, CancelSupport, SetExpress, SetCargoRule, SetCommander
     }
 
     [Serializable]
@@ -58,6 +58,7 @@ namespace ColonyPrototype
         public int targetId;
         public int pathSignature;
         public bool buried;
+        public bool urgent;
     }
 
     [Serializable]
@@ -82,7 +83,10 @@ namespace ColonyPrototype
         public int[] bins = new int[CargoStock.Count];
         public int species, captive, husbandry, trained, lostFeedDays, productionMode, warehouseMode;
         public int subsidedUntil, wearCycles, lastAnimalYield;
+        public const int ToolLife = 24;
+        public int toolWear, repairedTools;
         public bool retrofitted;
+        internal bool ToolReady => retrofitted && toolWear < ToolLife;
         public string supplyNote;
         public float fractionalOutput;
         public int assignedWorkers;
@@ -522,6 +526,8 @@ namespace ColonyPrototype
                 case CommandKind.RemoveLine:
                 case CommandKind.MaintainLine:
                 case CommandKind.SwitchLine:
+                case CommandKind.SetExpress:
+                case CommandKind.SetCargoRule:
                 case CommandKind.SetPriority:
                     applied = ChangeNetwork(command, out error);
                     break;
@@ -533,10 +539,12 @@ namespace ColonyPrototype
                 case CommandKind.FieldOrder:
                 case CommandKind.SetInitiative:
                 case CommandKind.SetSquad:
+                case CommandKind.SetCommander:
                 case CommandKind.AutoDefense:
                     applied = combat.Command(command, out error);
                     break;
                 case CommandKind.RequestSupport:
+                case CommandKind.CancelSupport:
                 case CommandKind.AnswerSupport:
                 case CommandKind.PackMedicine:
                     applied = Support(command, out error);
@@ -605,14 +613,16 @@ namespace ColonyPrototype
                 return false;
 
             State.tick++;
+            ExpireSupport();
             if (State.frontier.proposal != 0 && State.tick >= State.frontier.expires) ExpireDecision();
             AdvanceWeather();
             combat.EconomyTick();
-            if (State.GarrisonOnAlert)
+            if (State.GarrisonOnAlert || State.frontier.emergencyUntil > State.tick)
                 logistics.RecallGarrisonRest();
             RefreshIndustryPresence();
             RefreshGrid(true);
             HarvestAndFeed();
+            combat.SecureVeins();
             RefreshIndustryPresence();
             ProduceIndustry();
             AdvanceFrontier();
@@ -679,6 +689,8 @@ namespace ColonyPrototype
                 case CommandKind.RemoveLine:
                 case CommandKind.MaintainLine:
                 case CommandKind.SwitchLine:
+                case CommandKind.SetExpress:
+                case CommandKind.SetCargoRule:
                 case CommandKind.CouncilSeat:
                 case CommandKind.ChangeLaw:
                 case CommandKind.Negotiate:
@@ -700,8 +712,10 @@ namespace ColonyPrototype
                 case CommandKind.FieldOrder:
                 case CommandKind.SetInitiative:
                 case CommandKind.SetSquad:
+                case CommandKind.SetCommander:
                 case CommandKind.AutoDefense:
                 case CommandKind.RequestSupport:
+                case CommandKind.CancelSupport:
                     return role == ColonyRole.Military || role == ColonyRole.Solo;
                 case CommandKind.Research:
                 case CommandKind.TogglePause:
@@ -920,6 +934,7 @@ namespace ColonyPrototype
                 {
                     if (person.detached || person.wound > 0) continue;
                     person.squad = 0;
+                    person.commander = false;
                     person.ready = false;
                     person.militiaVolunteer = false;
                     person.service = ServiceStatus.Reserve;
@@ -1189,6 +1204,14 @@ namespace ColonyPrototype
                 return false;
 
             ResearchPlan plan = ColonyDevelopment.GetResearch((ResearchKind)State.activeResearch);
+            float worked = Math.Min(seconds, Math.Max(0f, plan.WorkSeconds - State.drawingProgress) *
+                100f / State.drawingRatePercent);
+            foreach (ColonyBuilding office in State.buildings)
+            {
+                if (office.kind != BuildingKind.DesignOffice || !office.IsComplete || !office.designerPresent) continue;
+                ColonyPerson designer = logistics.DesignerAt(office);
+                if (designer != null) designer.PracticeDrawing(worked);
+            }
             State.drawingProgress += seconds * State.drawingRatePercent / 100f;
             if (State.drawingProgress >= plan.WorkSeconds)
                 FinishProject(plan);
@@ -1261,6 +1284,19 @@ namespace ColonyPrototype
                 int output = ShiftYield(building, ColonyDevelopment.QuarryOutput(State),
                     State.society.charter == 1 ? 0.9f : 1f);
                 output = Math.Min(output, CargoStock.OreLimit - building.rawStock);
+                Settlement vein = State.border.VeinAt(building.Footprint);
+                if (output > 0 && vein != null && vein.ActiveVein)
+                {
+                    int bonus = Math.Min(2, Math.Min(vein.oreLeft, CargoStock.OreLimit - building.rawStock - output));
+                    output += bonus;
+                    vein.oreLeft -= bonus;
+                    if (vein.oreLeft == 0)
+                    {
+                        vein.secured = false;
+                        vein.hold = 0;
+                        State.eventText = $"Богатая жила у {vein.veinX}, {vein.veinZ} исчерпана. Шахта работает в обычном режиме.";
+                    }
+                }
                 building.rawStock += output;
                 State.frontier.emissions += building.waterStock == 0 ? 3 : 1;
                 State.today.rawOreIn += output;
@@ -1284,7 +1320,8 @@ namespace ColonyPrototype
                     continue;
                 bool workshop = building.kind == BuildingKind.Workshop;
                 bool powered = building.Served(ServiceKind.Power);
-                int extra = powered && building.retrofitted ? 1 : 0;
+                bool machining = powered && building.ToolReady;
+                int extra = machining ? 1 : 0;
                 if (automation && powered)
                     extra += workshop ? ColonyDevelopment.AutomationWorkshopBonus : ColonyDevelopment.AutomationFoundryBonus;
                 int units = workshop ? ColonyDevelopment.WorkshopOutput(State) : 1;
@@ -1295,6 +1332,7 @@ namespace ColonyPrototype
                 State.today.rawOreOut += ColonyDevelopment.FactoryRawCost;
                 int before = building.productStock;
                 building.productStock += ShiftYield(building, units, scale) + extra;
+                if (machining) building.toolWear++;
                 State.frontier.emissions += workshop ? 1 : 2;
                 if (workshop) State.today.materialsIn += building.productStock - before;
                 else State.today.metalIn += building.productStock - before;

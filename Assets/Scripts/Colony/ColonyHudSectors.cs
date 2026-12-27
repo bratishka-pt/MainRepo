@@ -98,6 +98,8 @@ namespace ColonyPrototype
                     if (state.army.foodSpent > 0 || state.army.materialsSpent > 0 || state.army.foodMissing || state.army.armorMissing)
                         GUILayout.Label($"Армия сверх нормы за сутки · брикеты {state.army.foodSpent}, материалы {state.army.materialsSpent}", quiet);
                     if (state.army.lastRiotTick > 0) GUILayout.Label(state.army.lastRiot, alert);
+                    foreach (Settlement town in state.border.settlements)
+                        if (town.surveyed) VeinInfo(town);
                     DrawResources(state);
                     if (CanSend(game, state))
                         DrawAdjustment(game, $"Гарнизону · {state.garrisonRationLimit}", CommandKind.GarrisonRations,

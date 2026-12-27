@@ -253,6 +253,7 @@ namespace ColonyPrototype
                 pendingAction = () => game.SetSquad(0);
             GUI.enabled = enabled;
             GUILayout.Label("1–9 выбирает отряд. Ctrl + цифра заменяет весь состав. Автозащита вызывает только бойцов вне отрядов.", quiet);
+            GUILayout.Label("Командир с пайком в радиусе 6 клеток замедляет рост усталости на 20% и вдвое снижает потерю духа при ранении товарища. Потеря командира стоит 18 духа.", quiet);
             foreach (ColonyPerson p in state.logistics.people)
             {
                 if (!p.Serving) continue;
@@ -261,6 +262,18 @@ namespace ColonyPrototype
                 bool chosen = game.Selection.Contains(p.id);
                 if (GUILayout.Button((chosen ? "✓ " : "") + $"[{squad}] {p.firstName} {p.lastName}", button))
                     pendingAction = () => game.SelectMember(p.id);
+                if (p.squad > 0)
+                {
+                    GUILayout.Label((p.commander ? "Командир" : ColonyCombat.UnderCommand(state, f, p) ?
+                        "Рядом с командиром" : "Боец") + $" · опыт {p.experience}", p.commander ? positive : body);
+                    if (p.commander || p.experience > 0 && p.wound == 0 && p.morale >= 25)
+                    {
+                        if (canSend && GUILayout.Button(p.commander ? "Снять с должности" : "Назначить командиром", splitButton))
+                            pendingAction = () => game.Send(new ColonyCommand { kind = CommandKind.SetCommander,
+                                personIds = new[] { p.id }, value = p.commander ? 0 : 1, targetId = p.squad });
+                    }
+                    else GUILayout.Label("Для командования нужны опыт от 1, здоровье и дух от 25%.", quiet);
+                }
                 string initiative = p.initiative < 0 ? "строго" : p.initiative > 0 ? "свободно" : "обычно";
                 if (p.militiaVolunteer)
                     GUILayout.Label($"Ополчение · скорость по приказу {state.army.OrderSpeed(true)}%", state.army.Hesitates(p) ? alert : positive);

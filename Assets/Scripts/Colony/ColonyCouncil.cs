@@ -5,7 +5,10 @@ namespace ColonyPrototype
     internal static class ColonyPaths
     {
         internal static readonly string[] Names = { "Курс не выбран", "Вторая Земля", "Адаптация", "Симбиоз", "Интеграция", "Индустриализация",
-            "Совместная помощь", "Восстановление реки" };
+            "Совместная помощь", "Восстановление реки", "Чрезвычайное положение",
+            "Перемирие · поселение 1", "Перемирие · поселение 2", "Перемирие · поселение 3", "Декларация автономии" };
+        internal const int FirstTruce = 9, Autonomy = 12;
+        private const string PactText = "На 4 суток поселение прекращает налёты. Нельзя изымать грузы и проводить диверсии. Нужна свежая разведка. Враждебность −10.";
         internal static readonly string[] Effects = {
             "Согласуйте долгосрочный курс. Достигнутые цели сохраняются при смене курса.",
             "Урожай +20%. Задача — обеспечить жителей домами, водой, теплом и стабильным питанием.",
@@ -14,7 +17,10 @@ namespace ColonyPrototype
             "Напряжённость соседей стремится к более низкому уровню. Торговые караваны ускоряются.",
             "Выпуск мастерских и литейных +25%. Загрязнение почвы +3 в сутки.",
             "Передать 6 брикетов с корабля нуждающимся. Довольство +8, напряжённость совета −12.",
-            "Израсходовать 3 стройматериала. Загрязнение реки −15, недоверие соседей −5."
+            "Израсходовать 3 стройматериала. Загрязнение реки −15, недоверие соседей −5.",
+            "На 2 суток отозвать смены с отдыха и ускорить носильщиков на 30%. Довольство −6. Повторно через 5 суток.",
+            PactText, PactText, PactText,
+            "Подписать декларацию и закрепить результат экспедиции. Игра продолжится, дата автономии сохранится в стратегии."
         };
         internal static readonly string[] Programs = { "Восстановить растительность", "Поддержать семьи", "Организовать дежурства", "Выделить транспорт" };
         internal static readonly string[] ProgramText = { "+6 к восстановлению флоры в каждом районе за сутки. Нужна полевая биология.",
@@ -29,7 +35,33 @@ namespace ColonyPrototype
             Supports[path] == group ? 10 : Opposes[path] == group ? -8 : 0;
         internal static string Reactions(int path) => path < 1 || path > 5 ? "" :
             SocietyState.Groups[Supports[path]] + " +10   ·   " + SocietyState.Groups[Opposes[path]] + " −8";
-        internal static int Price(int id) => id <= 5 ? 4 : 2;
+        internal static int Price(int id) => id == Autonomy ? 6 : id <= 5 ? 4 : 2;
+
+        internal static int Completed(FrontierState f)
+        {
+            int n = 0;
+            for (int i = 1; i <= 5; i++) if ((f.achieved & (1 << i)) != 0) n++;
+            return n;
+        }
+
+        internal static string StabilityIssue(ColonyState s)
+        {
+            if (Completed(s.frontier) < 2) return "Выполните цели двух разных курсов.";
+            if (s.population < 30 || s.landingResidents > 0) return "Нужно от 30 жителей и место в модуле для каждого.";
+            if (s.cityShortage > 0 || s.food + s.enrichedFood < s.population)
+                return "Не допускайте голода и оставляйте на корабле запас еды на сутки.";
+            if (s.society.approval < 60 || s.society.refusing > 0) return "Нужны лояльность к совету от 60% и отсутствие забастовок.";
+            if (s.raidBreaches != s.frontier.breachesAtReview || s.raidArea.IsClosed)
+                return "Прорыв или блокада. Восстановите снабжение.";
+            int defenders = s.garrisonReady;
+            foreach (ColonyFighter f in s.battle.fighters)
+                if (!f.attacker && f.health > 50 && !f.fleeing && !f.admitted &&
+                    (f.meals > 0 || f.suppliedUntil > s.tick)) defenders++;
+            if (s.border.settlements.Exists(t => t.tension > 35 && t.truceUntil <= s.tick) &&
+                (s.garrisonWorkers == 0 || s.garrisonShortage > 0 || defenders < 2))
+                return "Нужны двое готовых бойцов и пайки либо мир со всеми враждебными поселениями.";
+            return null;
+        }
         internal static string Blocker(ColonyState s, int id)
         {
             FrontierState f = s.frontier;
@@ -38,6 +70,27 @@ namespace ColonyPrototype
             if (id <= 5 && s.tick < f.nextPath) return $"Смена курса через {f.nextPath - s.tick} такт.";
             if (id == 6 && s.food < 6) return "Нужно 6 брикетов на корабле.";
             if (id == 7 && s.materials < 3) return "Нужно 3 стройматериала на корабле.";
+            if (id == 8 && f.nextEmergency > s.tick)
+                return $"Следующий режим ЧП через {f.nextEmergency - s.tick} такт.";
+            if (id == Autonomy)
+            {
+                if (f.autonomyDay > 0) return "Декларация уже подписана.";
+                string issue = StabilityIssue(s);
+                if (issue != null) return issue;
+                if (f.stableDays < 5) return "Удерживайте условия пять суток подряд.";
+            }
+            else if (id >= FirstTruce)
+            {
+                int index = id - FirstTruce;
+                if (index >= s.border.settlements.Count) return "Поселение недоступно.";
+                Settlement town = s.border.settlements[index];
+                if (town.truceUntil > s.tick) return $"Уже действует · ещё {town.truceUntil - s.tick} такт.";
+                if (s.border.planned && s.border.source == index)
+                    return "Поселение уже выдвинуло отряд. Дождитесь окончания столкновения.";
+                if (town.scoutedUntil <= s.tick || !town.surveyed)
+                    return "Нужна разведка. Откройте «Отряды» → «Вылазки».";
+                if (town.tension >= 80) return "Враждебность слишком высока. Снизьте её до 79% или ниже.";
+            }
             if (Math.Min(f.funds[0], f.funds[1]) < Price(id)) return "Недостаточно средств у одного из ведомств.";
             return null;
         }
@@ -78,10 +131,10 @@ namespace ColonyPrototype
                     foreach (ColonyBuilding b in s.buildings)
                     {
                         if (!b.IsComplete) continue;
-                        if (ColonyDevelopment.IsFactory(b.kind)) { plants++; if (b.retrofitted) upgraded++; }
+                        if (ColonyDevelopment.IsFactory(b.kind)) { plants++; if (b.ToolReady) upgraded++; }
                         if (b.kind == BuildingKind.Depot) cars += b.wearCycles;
                     }
-                    text = $"Заменить земные станки во всех мастерских и литейных · {upgraded}/{plants}, минимум 2. Машины в депо · {cars}/1.";
+                    text = $"Обеспечить все мастерские и литейные исправными местными станками · {upgraded}/{plants}, минимум 2. Машины в депо · {cars}/1.";
                     return plants >= 2 && upgraded == plants && cars > 0;
                 default: text = ""; return false;
             }
@@ -153,12 +206,29 @@ namespace ColonyPrototype
                         State.satisfaction = Math.Min(100, State.satisfaction + 8);
                         State.society.tension = Math.Max(0, State.society.tension - 12);
                     }
-                    else
+                    else if (request == 7)
                     {
                         State.materials -= 3;
                         State.today.materialsOut += 3;
                         State.border.riverPollution = Math.Max(0, State.border.riverPollution - 15);
                         foreach (Settlement town in State.border.settlements) town.tension = Math.Max(0, town.tension - 5);
+                    }
+                    else if (request == 8)
+                    {
+                        f.emergencyUntil = State.tick + 2 * TicksPerDay;
+                        f.nextEmergency = State.tick + 5 * TicksPerDay;
+                        State.satisfaction = Math.Max(0, State.satisfaction - 6);
+                        logistics.RecallGarrisonRest();
+                    }
+                    else if (request == ColonyPaths.Autonomy)
+                    {
+                        f.autonomyDay = FrontierState.Day(State.tick) + 1;
+                    }
+                    else
+                    {
+                        Settlement town = State.border.settlements[request - ColonyPaths.FirstTruce];
+                        town.truceUntil = State.tick + 4 * TicksPerDay;
+                        town.tension = Math.Max(0, town.tension - 10);
                     }
                     f.councilReport = "Согласовано · " + ColonyPaths.Names[request];
                 }
@@ -197,6 +267,11 @@ namespace ColonyPrototype
             f.trust[0] = Math.Clamp(f.trust[0] + Math.Clamp((civil - f.trust[0]) / 3, -8, 6), 0, 100);
             f.trust[1] = Math.Clamp(f.trust[1] + Math.Clamp((guards - f.trust[1]) / 3, -8, 6), 0, 100);
             for (int i = 0; i < 2; i++) f.funds[i] = Math.Min(20, f.funds[i] + 1 + f.trust[i] / 50);
+            if (f.autonomyDay == 0)
+            {
+                f.stableDays = ColonyPaths.StabilityIssue(State) == null ? Math.Min(f.stableDays + 1, 5) : 0;
+                f.breachesAtReview = State.raidBreaches;
+            }
             if (f.path == 0) return;
             f.pathDays = ColonyPaths.MeetsGoal(State, f.path, out _) ? f.pathDays + 1 : 0;
             if (f.pathDays >= 3 && (f.achieved & (1 << f.path)) == 0)

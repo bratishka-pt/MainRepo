@@ -69,6 +69,8 @@ namespace ColonyPrototype
                     break;
                 case BuildingKind.Preserve:
                     if (k == ColonyCargo.Food && b.captive > 0) target = 6;
+                    if (k == ColonyCargo.Fiber && b.captive > 0 && b.husbandry == 3 && b.species == 2)
+                        target = 2;
                     break;
                 case BuildingKind.BrickPress:
                     if (k == ColonyCargo.Food && b.assignedWorkers > 0 && b.bins[(int)ColonyCargo.Enriched] < 16) target = 12;
@@ -90,6 +92,8 @@ namespace ColonyPrototype
                 case BuildingKind.Workshop:
                 case BuildingKind.Foundry:
                     if (k == ColonyCargo.Machines && !b.retrofitted) target = 1;
+                    if (k == ColonyCargo.Parts && b.retrofitted && b.toolWear >= ColonyBuilding.ToolLife / 2)
+                        target = 1;
                     if (k == ColonyCargo.Fiber && b.kind == BuildingKind.Workshop) target = 4;
                     break;
                 case BuildingKind.Depot:
@@ -127,7 +131,8 @@ namespace ColonyPrototype
                 b.kind == BuildingKind.ClayPit && k == ColonyCargo.Clay ||
                 b.kind == BuildingKind.BrickFactory && k == ColonyCargo.Bricks ||
                 b.kind == BuildingKind.BrickPress && k == ColonyCargo.Enriched ||
-                b.kind == BuildingKind.Preserve && (k == ColonyCargo.Fiber || k == ColonyCargo.Food && b.captive == 0) ||
+                b.kind == BuildingKind.Preserve && (k == ColonyCargo.Fiber && (b.captive == 0 || b.husbandry != 3) ||
+                    k == ColonyCargo.Food && b.captive == 0) ||
                 b.kind == BuildingKind.PrecisionShop && k == ColonyCargo.Parts ||
                 b.kind == BuildingKind.ElectronicsPlant && k == ColonyCargo.Circuits ||
                 b.kind == BuildingKind.AssemblyHall && (k == ColonyCargo.Machines || k == ColonyCargo.Vehicles) ||
@@ -167,6 +172,13 @@ namespace ColonyPrototype
                 {
                     bins[(int)ColonyCargo.Machines]--;
                     b.retrofitted = true;
+                    b.toolWear = 0;
+                }
+                if (b.retrofitted && b.toolWear >= ColonyBuilding.ToolLife && bins[(int)ColonyCargo.Parts] > 0)
+                {
+                    bins[(int)ColonyCargo.Parts]--;
+                    b.toolWear = 0;
+                    b.repairedTools++;
                 }
                 if (b.kind == BuildingKind.Workshop && bins[(int)ColonyCargo.Fiber] >= 2 &&
                     b.productStock + 2 <= CargoStock.ProductLimit)

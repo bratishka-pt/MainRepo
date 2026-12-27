@@ -6,6 +6,8 @@ namespace ColonyPrototype
     {
         private int fieldPage;
         private int helpCount = 2;
+        private bool urgentHelp;
+        private int pendingHelpId = -1, helpOffer;
         private int townIndex;
 
         internal void ShowOrders()
@@ -66,6 +68,8 @@ namespace ColonyPrototype
             GUILayout.Label($"{(p.militiaVolunteer ? "Доброволец ополчения" : "Мобилизован из резерва")} · скорость по приказу {game.State.army.OrderSpeed(p.militiaVolunteer)}%", body);
             GUILayout.Label($"{(p.squad == 0 ? "Без отряда" : "Отряд " + p.squad)} · {p.Condition} · опыт {p.experience}", body);
             GUILayout.Label($"Дух {p.morale:0}% · усталость {p.fatigue:0}% · {FieldStatus(p, unit)}", p.wound > 0 ? alert : quiet);
+            if (p.commander) GUILayout.Label("Командир отряда", positive);
+            else if (ColonyCombat.UnderCommand(game.State, unit, p)) GUILayout.Label("Поддержка командира · усталость растёт на 20% медленнее.", positive);
             if (unit != null) GUILayout.Label($"Здоровье {unit.health}% · с собой {unit.meals} брик.", body);
             if (!game.State.ended && game.Role != ColonyRole.Civilian && GUILayout.Button("Управлять бойцом", button))
                 pendingAction = () => game.SelectMember(p.id);
@@ -126,17 +130,30 @@ namespace ColonyPrototype
                 if (GUILayout.Button("К спорному участку", button))
                     pendingAction = () => game.Order(FieldAction.Guard, 0, w.startX, w.startZ);
             }
+            if (town.surveyed)
+            {
+                VeinInfo(town);
+                if (game.Selection.Count > 0 && town.oreLeft > 0 && GUILayout.Button("Охранять жилу", button))
+                    pendingAction = () => game.Order(FieldAction.Guard, townIndex + 1, town.veinX, town.veinZ);
+            }
             if (town.riverside) GUILayout.Label("Зависит от чистоты реки.", quiet);
+            if (town.truceUntil > state.tick)
+                GUILayout.Label($"Перемирие · осталось {town.truceUntil - state.tick} такт.", positive);
             if (town.scoutedUntil > state.tick)
-                GUILayout.Label($"Население {town.population} · производство {town.industry}\nЕда {town.food} · руда {town.ore} · враждебность {town.tension}%", quiet);
+            {
+                GUILayout.Label($"Дома {town.population} · в походе {town.committed} · производство {town.industry}\nЕда {town.food} · руда {town.ore} · враждебность {town.tension}%", quiet);
+                GUILayout.Label(town.remobilizeAt > state.tick ? $"Восстановление · {town.remobilizeAt - state.tick} такт." :
+                    $"Могут отправить до {Mathf.Min(9, town.Mobilizable(state.tick))} бойцов. На каждого нужны 2 еды и 1 руда.", quiet);
+            }
             else GUILayout.Label("Нужна разведка для оценки запасов и населения.", quiet);
             if (town.cooldown > state.tick)
                 GUILayout.Label($"Вылазки будут доступны через {town.cooldown - state.tick} такт.", alert);
             bool canAct = GUI.enabled;
             GUI.enabled = canAct && game.Selection.Count > 0 && town.cooldown <= state.tick;
-            Mission(FieldAction.Survey, "Открывает сведения на 12 тактов. При возвращении в часть приносит чертёж.");
-            Mission(FieldAction.Collect, "Если запасов хватит, группа доставит в часть 5 брикетов и 4 стройматериала.");
-            Mission(FieldAction.Disrupt, "Ослабляет следующий налёт. Враждебность поселения вырастет на 7 п. п.");
+            Mission(FieldAction.Survey, "Отмечает жилу навсегда. Данные о поселении актуальны 12 тактов. В часть доставят чертёж.");
+            GUI.enabled = GUI.enabled && town.truceUntil <= state.tick;
+            Mission(FieldAction.Collect, "5 брикетов и 4 стройматериала из запасов поселения. Враждебность +5.");
+            Mission(FieldAction.Disrupt, "Срывает сбор войск на сутки и уничтожает до 4 руды. Враждебность +7.");
             GUI.enabled = canAct;
             void Mission(FieldAction action, string help)
             {
@@ -146,14 +163,36 @@ namespace ColonyPrototype
             }
         }
 
-        private static string RequestName(int kind) => kind == 1 ? "Резервисты" : kind == 2 ? "Норма пайков" : "Медкомплекты";
+        private void VeinInfo(Settlement town)
+        {
+            GUILayout.Label($"Рудная жила · {town.veinX}, {town.veinZ} · {town.oreLeft} ед.", body);
+            GUILayout.Label(town.VeinStatus, town.ActiveVein ? positive : alert);
+            if (town.oreLeft <= 0) return;
+            WorkBar(town.hold / (float)Settlement.HoldTicks);
+            GUILayout.Label("В радиусе 7 клеток шахта получает до +2 сырья за такт. Нужны 2 такта охраны с пайком в поле или в части. Без охраны руду забирают местные.", quiet);
+        }
+
+        private static string RequestCaption(ColonyState state)
+        {
+            BorderState w = state.border;
+            return (w.urgent ? "Срочно · " : "") + ColonySimulation.SupportName(w.request) +
+                $" +{w.requested} · осталось {Mathf.Max(0, w.requestDeadline - state.tick)} такт.";
+        }
 
         private void DrawRequest(ColonyRuntime game, ColonyState state)
         {
             BorderState w = state.border;
-            GUILayout.Label("Запрос гражданскому управлению", heading);
+            GUILayout.Label("Запрос администрации", heading);
+            if (w.request > 0)
+            {
+                GUILayout.Label(RequestCaption(state), w.urgent ? danger : alert);
+                int id = w.requestId;
+                if (GUILayout.Button("Отозвать запрос", button))
+                    pendingAction = () => game.Send(new ColonyCommand { kind = CommandKind.CancelSupport, targetId = id });
+                return;
+            }
             if (!string.IsNullOrEmpty(w.message)) GUILayout.Label(w.message, quiet);
-            if (w.request > 0) { GUILayout.Label($"{RequestName(w.request)} · {w.requested}", alert); return; }
+            if (GUILayout.Button(urgentHelp ? "Срочно · 1 сутки" : "Обычный · 3 суток", button)) urgentHelp = !urgentHelp;
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("−", button)) helpCount = Mathf.Max(1, helpCount - 1);
             GUILayout.Label(helpCount.ToString(), heading);
@@ -162,9 +201,10 @@ namespace ColonyPrototype
             for (int i = 1; i <= 3; i++)
             {
                 int request = i;
-                if (GUILayout.Button(RequestName(request), button))
+                int available = ColonySimulation.SupportAvailable(state, i);
+                if (GUILayout.Button(ColonySimulation.SupportName(i) + $" · доступно {available}", button))
                     pendingAction = () => game.Send(new ColonyCommand { kind = CommandKind.RequestSupport,
-                        value = request, targetId = helpCount });
+                        value = request, targetId = helpCount, urgent = urgentHelp });
             }
         }
 
@@ -174,24 +214,33 @@ namespace ColonyPrototype
             if (w.planned) GUILayout.Label(w.Title + " · " + w.Goal, alert);
             GUILayout.Label($"Госпитали · врачей {state.doctors} · на корабле {state.medicine} комплектов", quiet);
             if (w.request == 0) return;
-            GUILayout.Label($"Запрос · {RequestName(w.request)} +{w.requested}", heading);
+            int id = w.requestId;
+            int available = ColonySimulation.SupportAvailable(state, w.request);
+            int limit = Mathf.Min(w.requested, available);
+            if (pendingHelpId != id) { pendingHelpId = id; helpOffer = Mathf.Max(1, limit); }
+            helpOffer = Mathf.Clamp(helpOffer, 1, Mathf.Max(1, limit));
+            GUILayout.Label(RequestCaption(state), w.urgent ? danger : heading);
+            GUILayout.Label($"Доступно сейчас · {available}", body);
+            int amount = limit == 0 ? 0 : helpOffer;
             if (w.request == 1)
+                GUILayout.Label($"До мобилизации резервисты продолжают работать. Потом замена может понадобиться для {Mathf.Max(0, amount - state.freeColonists)} чел.", quiet);
+            else GUILayout.Label(w.request == 2 ?
+                $"Норма гарнизона · {state.garrisonRationLimit} → {state.garrisonRationLimit + amount}. Еду ещё нужно доставить." :
+                $"Стройматериалы · {state.materials} → {state.materials - amount}. Нужны врач в госпитале и место на корабле.", quiet);
+            if (!CanSend(game, state)) return;
+            if (limit > 0)
             {
-                int eligible = state.logistics.people.FindAll(ColonySimulation.Volunteer).Count;
-                GUILayout.Label($"Доступно {eligible}. После мобилизации потребуется заменить до {Mathf.Max(0, w.requested - state.freeColonists)} работников.", quiet);
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("−", button)) helpOffer = Mathf.Max(1, helpOffer - 1);
+                Answer($"Выделить {amount} из {w.requested}", amount);
+                if (GUILayout.Button("+", button)) helpOffer = Mathf.Min(limit, helpOffer + 1);
+                GUILayout.EndHorizontal();
             }
-            else GUILayout.Label(w.request == 2 ? "Изменится лимит. Носильщикам предстоит доставить еду." :
-                "Каждый медкомплект расходует 1 стройматериал. Нужен врач на месте.", quiet);
-            GUILayout.BeginHorizontal();
-            Answer("Да", w.requested);
-            if (w.requested > 1) Answer("Часть · " + w.requested / 2, w.requested / 2);
-            Answer("Нет", 0);
-            GUILayout.EndHorizontal();
-            void Answer(string label, int amount)
+            Answer("Отклонить", 0);
+            void Answer(string label, int quantity)
             {
-                int id = w.requestId;
                 if (GUILayout.Button(label, button)) pendingAction = () => game.Send(new ColonyCommand
-                    { kind = CommandKind.AnswerSupport, value = amount, targetId = id });
+                    { kind = CommandKind.AnswerSupport, value = quantity, targetId = id });
             }
         }
 

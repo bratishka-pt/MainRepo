@@ -11,6 +11,20 @@ namespace ColonyPrototype
     {
         public int id, from, to, cost, wear, load, journeys, riders;
         public ServiceKind kind;
+        public int cargoRule, completedRides, carriedUnits, productiveTrips;
+        public bool express;
+        internal static readonly string[] CargoRules = { "Все", "Снабжение", "Промышленность" };
+        internal bool CanBoard(ColonyPerson p)
+        {
+            if (kind != ServiceKind.Freight || cargoRule == 0) return true;
+            if (p.cargo <= 0) return false;
+            bool essential = p.cargoKind == ColonyCargo.Food || p.cargoKind == ColonyCargo.Enriched ||
+                p.cargoKind == ColonyCargo.Water || p.cargoKind == ColonyCargo.Medicine;
+            return cargoRule == 1 ? essential : !essential;
+        }
+        internal float Speed(ColonyState state) => (kind == ServiceKind.Passenger ? 7f : 5.7f) *
+            (express ? 1.3f : 1f) * (state.frontier.logisticsUntil > state.tick ? 1.25f : 1f);
+        internal int DailyWear => (Vehicle ? (express ? 15 : 9) : buried ? 4 : 6) + Length / 20;
         public bool buried, disabled, started, reverse;
         public float work, progress, dwell;
         public LineFault fault;

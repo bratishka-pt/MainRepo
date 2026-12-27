@@ -45,6 +45,18 @@ namespace ColonyPrototype
                         return Reject("Монтаж уже начался. Проверьте сумму возврата.", out error);
                     Dismantle(line);
                 }
+                else if (cmd.kind == CommandKind.SetExpress)
+                {
+                    if (!line.Vehicle || cmd.value < 0 || cmd.value > 1)
+                        return Reject("Экспресс доступен только на транспортном маршруте.", out error);
+                    line.express = cmd.value == 1;
+                }
+                else if (cmd.kind == CommandKind.SetCargoRule)
+                {
+                    if (line.kind != ServiceKind.Freight || cmd.value < 0 || cmd.value >= CityLine.CargoRules.Length)
+                        return Reject("Выберите грузовой маршрут и допустимый вид груза.", out error);
+                    line.cargoRule = cmd.value;
+                }
                 else if (cmd.kind == CommandKind.SwitchLine) line.disabled = cmd.value != 0;
                 else if (cmd.kind == CommandKind.MaintainLine)
                 {
@@ -174,7 +186,7 @@ namespace ColonyPrototype
             {
                 if (daily && l.work == 0 && !l.disabled && l.wear < 100)
                 {
-                    l.wear = Math.Min(100, l.wear + (l.Vehicle ? 9 : l.buried ? 4 : 6) + l.Length / 20);
+                    l.wear = Math.Min(100, l.wear + l.DailyWear);
                     if (l.wear >= 100 && State.materials > 0 && city.crew > 0)
                     {
                         State.materials--;

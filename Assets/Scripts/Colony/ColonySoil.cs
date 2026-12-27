@@ -29,6 +29,30 @@ namespace ColonyPrototype
         public int terrainRevision;
         public List<long> brokenCells = new List<long>();
         public List<SilverDust> clouds = new List<SilverDust>();
+        // Protective mats suppress wind erosion. They do not reconstruct the geological crust.
+        public List<long> protectedCells = new List<long>();
+        [NonSerialized] private HashSet<long> mats;
+        internal bool IsProtected(long key)
+        {
+            mats ??= new HashSet<long>(protectedCells ??= new List<long>());
+            return mats.Contains(key);
+        }
+
+        internal int CoverGround(ColonyBuilding preserve, int capacity)
+        {
+            int treated = 0;
+            int region = FrontierState.Region(preserve.Footprint.X);
+            foreach (long cell in brokenCells)
+            {
+                if (treated >= capacity) break;
+                int x = (int)cell, z = (int)(cell >> 32);
+                if (FrontierState.Region(x) != region || IsProtected(cell) || DustAt(x, z)) continue;
+                mats.Add(cell);
+                protectedCells.Add(cell);
+                treated++;
+            }
+            return treated;
+        }
         [NonSerialized] private HashSet<long> opened;
 
         internal bool IsBroken(long key)
@@ -55,12 +79,20 @@ namespace ColonyPrototype
                 return false;
             if (opened == null)
                 opened = new HashSet<long>(brokenCells);
-            int count = brokenCells.Count;
+            bool changed = false;
             foreach (long cell in survey.Breaks)
-                if (opened.Add(cell))
-                    brokenCells.Add(cell);
-            if (count == brokenCells.Count)
-                return false;
+            {
+                if (IsProtected(cell))
+                {
+                    mats.Remove(cell);
+                    protectedCells.Remove(cell);
+                    changed = true;
+                }
+                if (!opened.Add(cell)) continue;
+                brokenCells.Add(cell);
+                changed = true;
+            }
+            if (!changed) return false;
             clouds.Add(new SilverDust
             {
                 x = survey.CenterX, z = survey.CenterZ, radius = survey.Radius,
@@ -109,7 +141,7 @@ namespace ColonyPrototype
     {
         internal readonly List<long> Breaks = new List<long>();
         private int minX, minZ, maxX, maxZ;
-        private bool cut, silver, alreadyOpen;
+        private bool cut, silver, alreadyOpen, matAtRisk;
         internal float MinCover { get; private set; }
         internal bool Hazard => Breaks.Count > 0;
         internal float CenterX => (minX + maxX) * 0.5f;
@@ -128,7 +160,7 @@ namespace ColonyPrototype
             Breaks.Clear();
             minX = minZ = int.MaxValue;
             maxX = maxZ = int.MinValue;
-            cut = silver = alreadyOpen = false;
+            cut = silver = alreadyOpen = matAtRisk = false;
             MinCover = float.MaxValue;
         }
 
@@ -147,11 +179,12 @@ namespace ColonyPrototype
             if (removal <= 0.0001f)
                 return;
             cut = true;
-            float cover = ColonySoilState.CrustMeters;
-            if (terrain != null && !terrain.TryGetSilverCover(x, z, out cover))
-                return;
             long key = ((long)z << 32) | (uint)x;
-            if (soil.IsBroken(key) || cover <= 0.0001f)
+            bool protectedSite = soil.IsProtected(key);
+            float cover = ColonySoilState.CrustMeters;
+            if (!protectedSite && terrain != null && !terrain.TryGetSilverCover(x, z, out cover))
+                return;
+            if (!protectedSite && (soil.IsBroken(key) || cover <= 0.0001f))
             {
                 alreadyOpen = true;
                 return;
@@ -161,6 +194,7 @@ namespace ColonyPrototype
             if (removal + 0.0001f < cover)
                 return;
 
+            matAtRisk |= protectedSite;
             Breaks.Add(key);
             minX = Math.Min(minX, x);
             maxX = Math.Max(maxX, x);
@@ -187,7 +221,7 @@ namespace ColonyPrototype
                 trail = true;
                 break;
             }
-            string warning = trail ? " · заденет тропу" : "";
+            string warning = (matAtRisk ? " · сорвёт защитное покрытие" : "") + (trail ? " · заденет тропу" : "");
             foreach (ColonyBuilding building in state.buildings)
             {
                 if (building.kind == BuildingKind.Road)
@@ -199,7 +233,8 @@ namespace ColonyPrototype
                 warning += " · перекроет вход";
                 break;
             }
-            return $"Вскроется серебряная корка · до рыхлого слоя от {MinCover * 100f:0.#} см · пыль на {SilverDust.Lifetime:0} с{warning}";
+            string hazard = matAtRisk ? "Повторное вскрытие грунта" : "Вскроется серебряная корка";
+            return $"{hazard} · до рыхлого слоя от {MinCover * 100f:0.#} см · пыль на {SilverDust.Lifetime:0} с{warning}";
         }
     }
 }

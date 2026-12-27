@@ -158,7 +158,7 @@ namespace ColonyPrototype
                 if (peer == null || (expectedPeer != 0 && connectionId != expectedPeer))
                     return;
 
-                if (snapshot && invitation != null)
+                if (snapshot)
                 {
                     peer.NextSnapshot = data;
                     return;
@@ -563,6 +563,7 @@ namespace ColonyPrototype
             {
                 if (peer == connection)
                 {
+                    if (roomHost) registered = false;
                     peer = null;
                     AddStatus(message);
                 }

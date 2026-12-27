@@ -218,7 +218,7 @@ namespace ColonyPrototype
             DrawResearchNode(game, state, selectedTech, selected);
             if (state.DrawingInProgress && state.activeResearch == (int)selectedTech) DrawDrawingStatus(state);
             if (selected.IsDrawing)
-                GUILayout.Label("Проектное бюро · инженер и архитектор работают с полной скоростью, остальные вдвое медленнее.", quiet);
+                GUILayout.Label("Проектное бюро · инженер и архитектор работают на 100%. Остальные с практикой ускоряются с 50% до 90%.", quiet);
             if (selected.Requires.HasValue && GUILayout.Button("← " + ColonyDevelopment.GetResearch(selected.Requires.Value).Name, button))
                 pendingAction = () => FocusTech(selected.Requires.Value);
             bool printed = false;

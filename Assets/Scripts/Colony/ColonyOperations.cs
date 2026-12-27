@@ -40,8 +40,8 @@ namespace ColonyPrototype
         {
             if (!combat.Begin())
             {
-                State.nextRaidTick = State.tick + 4;
-                State.eventText = "Временно нет доступных путей из местных поселений.";
+                State.nextRaidTick = Math.Max(State.nextRaidTick, State.tick + 4);
+                State.eventText = State.border.report ?? "Временно нет доступных путей из местных поселений.";
                 return;
             }
             State.eventText = State.border.Title + ". " + State.border.Goal;
@@ -57,6 +57,43 @@ namespace ColonyPrototype
         internal static bool Volunteer(ColonyPerson p) => !p.detached && p.service == ServiceStatus.Civilian &&
             p.cargo == 0 && p.pitId == 0 && p.job != ColonyJob.Designer && p.job != ColonyJob.Doctor;
 
+        internal static int SupportWindow(bool urgent) => TicksPerDay * (urgent ? 1 : 3);
+
+        internal static string SupportName(int kind) =>
+            kind == 1 ? "Резервисты" : kind == 2 ? "Норма пайков" : "Медкомплекты";
+
+        internal static int SupportAvailable(ColonyState state, int kind)
+        {
+            if (kind == 2) return Math.Max(0, MaxRations - state.garrisonRationLimit);
+            if (kind == 3)
+            {
+                bool staffed = state.buildings.Exists(b => b.kind == BuildingKind.Hospital && b.IsComplete &&
+                    state.logistics.people.Exists(p => p.job == ColonyJob.Doctor && !p.Striking && !p.detached && p.insideBuildingId == b.id));
+                return staffed ? Math.Min(state.materials, CargoStock.Room(state, ColonyCargo.Medicine)) : 0;
+            }
+            int available = 0;
+            foreach (ColonyPerson p in state.logistics.people)
+                if (Volunteer(p) && p.id != state.border.civilian) available++;
+            return available;
+        }
+
+        private void FinishSupport(string result)
+        {
+            BorderState front = State.border;
+            front.message = $"{SupportName(front.request)} · {result}";
+            front.answerUntil = State.tick + TicksPerDay;
+            front.request = front.requested = front.requestDeadline = 0;
+            front.urgent = false;
+            State.eventText = front.message;
+        }
+
+        private void ExpireSupport()
+        {
+            BorderState front = State.border;
+            if (front.request != 0 && State.tick >= front.requestDeadline)
+                FinishSupport("срок истёк, помощь не выделена.");
+        }
+
         private bool Support(ColonyCommand cmd, out string error)
         {
             BorderState front = State.border;
@@ -65,11 +102,23 @@ namespace ColonyPrototype
                 if (cmd.value < 1 || cmd.value > 3 || cmd.targetId < 1 || cmd.targetId > 10)
                     return Reject("Выберите вид и количество помощи.", out error);
                 if (front.request != 0) return Reject("Предыдущий запрос ещё открыт.", out error);
+                if (cmd.value == 2 && cmd.targetId > SupportAvailable(State, 2))
+                    return Reject("Норма гарнизона превысит допустимый предел.", out error);
+                front.urgent = cmd.urgent;
+                front.requestDeadline = State.tick + SupportWindow(cmd.urgent);
+                front.answerUntil = 0;
                 front.request = cmd.value;
                 front.requested = cmd.targetId;
                 front.requestId++;
-                front.message = "Ожидается ответ гражданского управления.";
+                front.message = "Запрос передан администрации.";
                 State.eventText = front.message;
+                return Accept(out error);
+            }
+            if (cmd.kind == CommandKind.CancelSupport)
+            {
+                if (front.request == 0 || cmd.targetId != front.requestId)
+                    return Reject("Запрос уже закрыт или заменён.", out error);
+                FinishSupport("запрос отозван гарнизоном.");
                 return Accept(out error);
             }
             bool direct = cmd.kind == CommandKind.PackMedicine;
@@ -81,7 +130,7 @@ namespace ColonyPrototype
             if (amount == 0) front.message = "Запрос отклонён.";
             else if (request == 1)
             {
-                var people = State.logistics.people.FindAll(Volunteer);
+                var people = State.logistics.people.FindAll(p => Volunteer(p) && p.id != front.civilian);
                 if (people.Count < amount) return Reject("Недостаточно доступных жителей.", out error);
                 people.Sort((a, b) => (a.job == ColonyJob.Idle ? 0 : 1).CompareTo(b.job == ColonyJob.Idle ? 0 : 1));
                 for (int i = 0; i < amount; i++)
@@ -109,7 +158,11 @@ namespace ColonyPrototype
                 State.medicine += amount;
                 if (!direct) front.message = $"Подготовлено медкомплектов · {amount}.";
             }
-            if (!direct) { front.request = front.requested = 0; }
+            if (!direct)
+            {
+                string result = amount == 0 ? front.message : $"выделено {amount} из {front.requested}. " + front.message;
+                FinishSupport(result);
+            }
             State.eventText = direct ? $"Медкомплектов · {State.medicine}" : front.message;
             return Accept(out error);
         }

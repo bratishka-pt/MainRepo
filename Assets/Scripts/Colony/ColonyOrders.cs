@@ -310,7 +310,7 @@ namespace ColonyPrototype
                         TintRect(new Rect(at.x - 10, Screen.height - at.y + 6, 20, 5), Color.black);
                         TintRect(new Rect(at.x - 9, Screen.height - at.y + 7, 18, 3), new Color(.26f, 1f, .8f));
                     }
-                    UnitTag(at + Vector3.up * 17, 24, p.squad > 0 ? p.squad.ToString() : "•", chosen);
+                    UnitTag(at + Vector3.up * 17, 24, p.squad > 0 ? (p.commander ? "★" : "") + p.squad : "•", chosen);
                 }
             }
             foreach (ColonyBuilding b in State.buildings)
@@ -359,6 +359,11 @@ namespace ColonyPrototype
                 GUI.Box(new Rect(at.x - width * 0.5f, Screen.height - at.y - 28, width, 22), caption);
             }
             BorderState w = State.border;
+            if (OrdersMode || (IsPlacing && (SelectedBuilding == BuildingKind.Quarry || SelectedBuilding == BuildingKind.Outpost)))
+                foreach (Settlement town in w.settlements)
+                    if (town.surveyed)
+                        Mark(town.veinX, town.veinZ, $"Руда {town.oreLeft} · {town.VeinStatus}",
+                            town.ActiveVein ? Color.green : town.contested ? Color.red : Color.yellow);
             if (w.planned) Mark(w.x, w.z, w.Title, Color.yellow);
             if (w.moving) Mark(w.travellerX, w.travellerZ, w.met ? "В пути" : "Ждёт сопровождения", Color.cyan);
             if (OrdersMode)

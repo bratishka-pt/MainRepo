@@ -13,7 +13,7 @@ namespace ColonyPrototype
             "Холод без отопления", "Нехватка еды", "Продолжительность смены", "Экономия еды",
             "Стратегия колонии", "Связь в доме", "Курс администрации", "Загрязнение воды и почвы",
             "Напряжённость соседей", "Готовность и пайки гарнизона", "Жильё местного поколения",
-            "Представительство в совете", "Ограничение от 0 до 100"
+            "Представительство в совете", "Ограничение от 0 до 100", "Семья и жильё", "Утрата близкого"
         };
 
         internal static int Rank(ColonyPerson p, int policy) => policy switch
@@ -21,6 +21,7 @@ namespace ColonyPrototype
             1 => !p.Serving && p.job != ColonyJob.Idle ? 0 : 1,
             2 => p.bornHere ? 0 : 1,
             3 => p.Serving ? 0 : 1,
+            4 => p.partnerId > 0 ? 0 : 1,
             _ => 0
         };
 
@@ -29,12 +30,18 @@ namespace ColonyPrototype
             residents.Sort((a,b) =>
             {
                 int order = Rank(a, policy).CompareTo(Rank(b, policy));
-                return order == 0 ? a.id.CompareTo(b.id) : order;
+                if (order != 0) return order;
+                if (policy == 4 && a.partnerId > 0 && b.partnerId > 0)
+                {
+                    int household = Math.Min(a.id, a.partnerId).CompareTo(Math.Min(b.id, b.partnerId));
+                    if (household != 0) return household;
+                }
+                return a.id.CompareTo(b.id);
             });
         }
 
         internal static int Score(ColonyState state, ColonyPerson p, ColonyBuilding home,
-            int tension, int[] reasons = null, int law = -1, int choice = -1, int seat = -1)
+            int tension, int[] reasons = null, int law = -1, int choice = -1, int seat = -1, bool? together = null)
         {
             SocietyState s = state.society;
             int group = Math.Clamp(p.civicGroup - 1, 0, 4);
@@ -85,6 +92,8 @@ namespace ColonyPrototype
                     break;
             }
             if (delegateId > 0) Add(17, delegateId == group + 1 ? 12 : -3);
+            if (p.partnerId > 0) Add(19, (together ?? p.sharesHome) ? 6 : -5);
+            if (p.mourningUntil > state.tick) Add(20, -8);
             Add(18, Math.Clamp(value, 0, 100) - value);
             return value;
         }
@@ -103,6 +112,12 @@ namespace ColonyPrototype
             var homes = state.buildings.FindAll(b => b.IsComplete && b.kind == BuildingKind.Housing);
             var byId = new Dictionary<int, ColonyBuilding>(homes.Count);
             foreach (ColonyBuilding h in homes) byId[h.id] = h;
+            Dictionary<int, int> proposed = null;
+            if (law == 2)
+            {
+                proposed = new Dictionary<int, int>(residents.Count);
+                for (int j = 0; j < residents.Count; j++) proposed[residents[j].id] = j / ColonySimulation.HousingPlaces;
+            }
             int tension = ColonyPaths.Tension(state);
             for (int i = 0; i < residents.Count; i++)
             {
@@ -112,7 +127,9 @@ namespace ColonyPrototype
                 ColonyBuilding home;
                 if (law == 2) home = slot < homes.Count ? homes[slot] : state.city.ship;
                 else if (!byId.TryGetValue(p.home, out home)) home = state.city.ship;
-                result[group] += Score(state, p, home, tension, group == focus ? reasons : null, law, choice, seat);
+                bool together = proposed == null ? p.sharesHome :
+                    slot < homes.Count && proposed.TryGetValue(p.partnerId, out int partnerSlot) && slot == partnerSlot;
+                result[group] += Score(state, p, home, tension, group == focus ? reasons : null, law, choice, seat, together);
             }
             for (int g = 0; g < result.Length; g++) result[g] /= Math.Max(1, state.society.people[g]);
         }
