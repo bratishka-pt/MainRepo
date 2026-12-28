@@ -114,14 +114,6 @@ namespace ColonyPrototype.Range
         private Bounds bounds;
         private readonly float groundY;
 
-        // Low-poly procedural talus mound filling the core of deep settled rubble heaps.
-        private readonly GameObject moundObj;
-        private readonly MeshFilter moundFilter;
-        private readonly MeshRenderer moundRenderer;
-        private Mesh moundMesh;
-        private readonly Dictionary<Vector2Int, float> moundHeights = new Dictionary<Vector2Int, float>();
-        private bool moundDirty;
-
         public int Parts { get; private set; }
         public int Bricks { get; private set; }
         public int Plates { get; private set; }
@@ -151,16 +143,6 @@ namespace ColonyPrototype.Range
                 clearKernel = cullShader.FindKernel("ClearVisBits");
                 cullKernel = cullShader.FindKernel("CullPoses");
             }
-
-            moundObj = new GameObject("Rubble talus mound");
-            moundObj.transform.SetParent(root, false);
-            moundFilter = moundObj.AddComponent<MeshFilter>();
-            moundRenderer = moundObj.AddComponent<MeshRenderer>();
-            moundRenderer.sharedMaterial = houseMat;
-            var moundProps = new MaterialPropertyBlock();
-            moundProps.SetVector("_Weather", weather);
-            moundRenderer.SetPropertyBlock(moundProps);
-            moundRenderer.enabled = false;
         }
 
         public void SyncImpacts(Vector4[] spheres, Vector4[] meta, int count)
@@ -225,21 +207,6 @@ namespace ColonyPrototype.Range
             pose.flagsAndGround = (pose.flagsAndGround & 0xFF00FFFFu) | (flags & 0x00FF0000u);
             poses[group] = pose;
             MarkPoseDirty(group);
-        }
-
-        public void RecordMoundDeposit(Vector3 worldPos, float pileTopY, float radius)
-        {
-            float depth = pileTopY - groundY;
-            if (depth < .26f) return;
-            int cx = Mathf.RoundToInt(worldPos.x * 1.5f);
-            int cz = Mathf.RoundToInt(worldPos.z * 1.5f);
-            var key = new Vector2Int(cx, cz);
-            float moundH = Mathf.Min(depth * .62f, 1.35f);
-            if (!moundHeights.TryGetValue(key, out float prev) || moundH > prev + .04f)
-            {
-                moundHeights[key] = moundH;
-                if (moundHeights.Count >= 6) moundDirty = true;
-            }
         }
 
         private void MarkPoseDirty(int group)
@@ -450,7 +417,6 @@ namespace ColonyPrototype.Range
             }
 
             UploadPoses();
-            if (moundDirty) UpdateTalusMoundMesh();
             if (totalVertexCount == 0 || poses.Count == 0) return;
 
             DispatchGpuPoseCulling(cam, sunDir);
@@ -526,85 +492,6 @@ namespace ColonyPrototype.Range
             properties.SetFloat("_UseGpuCull", 1f);
         }
 
-        private void UpdateTalusMoundMesh()
-        {
-            moundDirty = false;
-            // Strictly keep the core mesh recessed >= 0.28m inside deep interior heaps (never poking out on slopes),
-            // so the visible rubble surface consists 100% of individually textured bricks and concrete slabs.
-            if (moundHeights.Count < 16)
-            {
-                moundRenderer.enabled = false;
-                return;
-            }
-
-            const float cellStep = 1f / 1.5f;
-            var verts = new List<Vector3>(128);
-            var norms = new List<Vector3>(128);
-            var uvs = new List<Vector4>(128);
-            var cols = new List<Color32>(128);
-            var tris = new List<int>(192);
-            var tint = new Color32(204, 204, 204, 0);
-
-            foreach (var kv in moundHeights)
-            {
-                Vector2Int k = kv.Key;
-                float h00 = RecessedCoreHeight(k.x, k.y);
-                float h10 = RecessedCoreHeight(k.x + 1, k.y);
-                float h11 = RecessedCoreHeight(k.x + 1, k.y + 1);
-                float h01 = RecessedCoreHeight(k.x, k.y + 1);
-                if (h00 <= .02f && h10 <= .02f && h11 <= .02f && h01 <= .02f) continue;
-
-                float x0 = k.x * cellStep, x1 = (k.x + 1) * cellStep;
-                float z0 = k.y * cellStep, z1 = (k.y + 1) * cellStep;
-                Vector3 p00 = new Vector3(x0, h00, z0);
-                Vector3 p10 = new Vector3(x1, h10, z0);
-                Vector3 p11 = new Vector3(x1, h11, z1);
-                Vector3 p01 = new Vector3(x0, h01, z1);
-                Vector3 n = Vector3.Cross(p01 - p00, p10 - p00).normalized;
-                if (n.y < .1f) n = Vector3.up;
-
-                int baseIdx = verts.Count;
-                verts.Add(p00); verts.Add(p01); verts.Add(p11); verts.Add(p10);
-                norms.Add(n); norms.Add(n); norms.Add(n); norms.Add(n);
-                uvs.Add(new Vector4(x0 * 3.2f, z0 * 3.2f, 9f, 0f));
-                uvs.Add(new Vector4(x0 * 3.2f, z1 * 3.2f, 9f, 0f));
-                uvs.Add(new Vector4(x1 * 3.2f, z1 * 3.2f, 9f, 0f));
-                uvs.Add(new Vector4(x1 * 3.2f, z0 * 3.2f, 9f, 0f));
-                cols.Add(tint); cols.Add(tint); cols.Add(tint); cols.Add(tint);
-                tris.Add(baseIdx); tris.Add(baseIdx + 1); tris.Add(baseIdx + 2);
-                tris.Add(baseIdx); tris.Add(baseIdx + 2); tris.Add(baseIdx + 3);
-            }
-
-            if (tris.Count == 0)
-            {
-                moundRenderer.enabled = false;
-                return;
-            }
-
-            moundObj.transform.SetPositionAndRotation(new Vector3(0f, groundY, 0f), Quaternion.identity);
-            moundMesh ??= new Mesh { name = "Rubble core mound" };
-            moundMesh.Clear();
-            moundMesh.SetVertices(verts);
-            moundMesh.SetNormals(norms);
-            moundMesh.SetColors(cols);
-            moundMesh.SetUVs(0, uvs);
-            moundMesh.SetTriangles(tris, 0);
-            moundMesh.RecalculateBounds();
-            moundFilter.sharedMesh = moundMesh;
-            moundRenderer.enabled = true;
-        }
-
-        private float RecessedCoreHeight(int gx, int gz)
-        {
-            if (!moundHeights.TryGetValue(new Vector2Int(gx - 1, gz - 1), out float a) ||
-                !moundHeights.TryGetValue(new Vector2Int(gx, gz - 1), out float b) ||
-                !moundHeights.TryGetValue(new Vector2Int(gx - 1, gz), out float c) ||
-                !moundHeights.TryGetValue(new Vector2Int(gx, gz), out float d))
-                return 0f;
-            float minH = Mathf.Min(Mathf.Min(a, b), Mathf.Min(c, d));
-            return Mathf.Max(0f, minH - .28f);
-        }
-
         private GraphicsBuffer dummyBoxes, dummyFaces, dummyDetails;
         private void EnsureNonEmptyBuffer<T>(AppendStream<T> stream, string propName, int stride, ref GraphicsBuffer dummy) where T : struct
         {
@@ -659,8 +546,6 @@ namespace ColonyPrototype.Range
             dummyDetails?.Dispose();
             poseBuffer?.Dispose();
             poseVisBuffer?.Dispose();
-            if (moundMesh != null) Object.Destroy(moundMesh);
-            if (moundObj != null) Object.Destroy(moundObj);
         }
     }
 }

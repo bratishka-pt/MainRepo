@@ -281,9 +281,9 @@ public static class RangeVerification
                 Capture("HM10-stress");
                 float pileHeight = (float)debris.GetType().GetProperty("MaxPileHeight").GetValue(debris);
                 float heapVolume = (float)debris.GetType().GetProperty("HeapVolume").GetValue(debris);
-                // ~35k bricks/slabs (~0.002 m3 each) must form real 3D layered heaps instead of sinking into one flat carpet.
-                Check(pileHeight > .45f && heapVolume > 35f,
-                    $"rubble layers keep volume (max pile {pileHeight:F2} m, heap {heapVolume:F1} m3)");
+                // ~35k bricks/slabs across 5 houses must form compact, multi-layered 3D ruins (neither flat carpet nor tall pyramid).
+                Check(pileHeight >= .32f && pileHeight <= 1.35f && heapVolume >= 22f && heapVolume <= 165f,
+                    $"compact non-pyramidal rubble layers (max pile {pileHeight:F2} m, heap {heapVolume:F1} m3)");
                 var houses = (IList)Field(range, "houses");
                 object center = houses[12];
                 int bricksPerImpact = Count("Bricks") / 5;
@@ -320,18 +320,36 @@ public static class RangeVerification
                     if ((float)Field(shotsArr.GetValue(sIdx), "remaining") > 0f) flyingShots++;
                 Check(flyingShots == 0 && Count("Parts") >= 6,
                     $"rapid-fire brick volley zero tunneling (flying={flyingShots}, detached={Count("Parts")})");
-                // Verify Weapon 4 ("5 Бомба" — 50x power) obliterates a fresh intact house in one hit!
+                // Verify Weapon 4 ("5 Бомба" — 50x power) obliterates two adjacent intact houses (>40k parts) in one hit
+                // and settles into a realistic, compact, flat-topped ruin without floating slabs or a tall pyramid!
                 Call("Reset");
+                Call("Place", origin + new Vector3(14f, 0f, 0f), Quaternion.identity);
                 Call("SetTool", 4);
-                Call("Fire", new Ray(origin + new Vector3(.5f, 2.4f, -14f), Vector3.forward));
+                Call("Fire", new Ray(origin + new Vector3(3.5f, 2.4f, -14f), Vector3.forward));
                 Call("AdvanceShots", .7f);
                 int bombLoss = (int)Field(range, "lastLoss");
-                Check(bombLoss >= 20153, $"bomb 50x weapon obliterates entire house ({bombLoss})");
+                Check(bombLoss >= 40306, $"bomb 50x weapon obliterates two houses ({bombLoss})");
+                shotTime = Time.realtimeSinceStartup;
+            }
+            else if (stage == 11)
+            {
+                if (Time.realtimeSinceStartup - shotTime < 6.5) return;
+                var debris = Field(range, "debris");
+                float bombPileH = (float)debris.GetType().GetProperty("MaxPileHeight").GetValue(debris);
+                Check(Count("Moving") == 0 && bombPileH >= .28f && bombPileH <= 1.25f,
+                    $"bomb ruin compact non-pyramidal pile (moving={Count("Moving")}, maxH={bombPileH:F2} m)");
+                var cam = (Camera)Field(range, "camera");
+                Vector3 savedPos = cam.transform.position;
+                Quaternion savedRot = cam.transform.rotation;
+                cam.transform.position = origin + new Vector3(6.5f, 1.35f, -12.5f);
+                cam.transform.LookAt(origin + new Vector3(6.5f, .42f, 1.5f));
+                Capture("HM10-bomb-pile");
+                cam.transform.SetPositionAndRotation(savedPos, savedRot);
                 Call("Clear");
                 Check(((IList)Field(range, "houses")).Count == 0, "clear");
                 game.Leave();
             }
-            else if (stage == 11)
+            else if (stage == 12)
             {
                 Check(Field(game, "range") == null && ((Camera)Field(game, "mapCamera")).enabled, "menu restored");
                 game.StartRange();
