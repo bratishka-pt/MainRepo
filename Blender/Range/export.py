@@ -2,6 +2,7 @@
 import bpy
 import math
 import struct
+import sys
 from itertools import product
 from collections import defaultdict
 from pathlib import Path
@@ -12,7 +13,8 @@ objects = bpy.data.collections["HM10 | Жилой блок"].all_objects
 images = bpy.data.images
 worn = "HM10_Grime.png" in images
 textures = ["кирпич 2", "HM10_Slabs", "HM10_Concrete", "HM10_Roof", "HM10_Metal", "HM10_Glass"]
-for i, name in enumerate(textures):
+keep_slab_layout = "--keep-slab-layout" in sys.argv
+for i, name in enumerate(textures + ["HM10_Door"]):
     (out / ("Brick.png" if i == 0 else name + ".png")).write_bytes(images[name + ".png"].packed_file.data)
 if worn:
     mask = images["HM10_Grime.png"]
@@ -94,6 +96,9 @@ def components(mesh):
 
 def material(mat):
     for node in mat.node_tree.nodes:
+        if node.type == 'TEX_IMAGE' and node.image.name == "HM10_Door.png":
+            # 6 is untextured, 7–9 are reserved for generated surfaces.
+            return 10, np.ones(3)
         if node.type == 'TEX_IMAGE' and node.image.name[:-4] in textures:
             return textures.index(node.image.name[:-4]), np.ones(3)
     return 6, np.array(mat.diffuse_color[:3])
@@ -163,6 +168,14 @@ for obj in objects:
         # Tile large slabs, long copings and fascia into staggered irregular spans
         # so collapsed concrete plates break along varied fracture lines rather than uniform squares.
         if len(group) == 8 and mat in (1, 2, 3):
+            if keep_slab_layout:
+                # The checked-in HM11 models predate staggered cuts. Keep their part IDs stable.
+                cuts = np.ceil((hi-lo) / [1.50, 2, 1.50]).astype(int).clip(1)
+                step = (hi-lo) / cuts
+                for index in product(*(range(n) for n in cuts)):
+                    start = lo + step * index
+                    add("slabs", start, start + step, mat, tint)
+                continue
             cuts = np.ceil((hi-lo) / [1.35, 2.0, 1.35]).astype(int).clip(1)
             xs = np.linspace(lo[0], hi[0], cuts[0] + 1)
             ys = np.linspace(lo[1], hi[1], cuts[1] + 1)

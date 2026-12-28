@@ -7,6 +7,7 @@ Shader "Colony/Range"
         _Concrete ("Concrete", 2D) = "white" {}
         _Roof ("Roof", 2D) = "white" {}
         _Metal ("Metal", 2D) = "white" {}
+        _Door ("Painted steel door", 2D) = "white" {}
         _Glass ("Glass", 2D) = "white" {}
         _Grime ("Weather mask", 2D) = "black" {}
         _Weather ("Intensity, variation, phase, mirror", Vector) = (1,0,0,1)
@@ -31,7 +32,7 @@ Shader "Colony/Range"
             #pragma multi_compile_fragment _ _ADDITIONAL_LIGHTS
             #include "RangeGeometry.hlsl"
 
-            sampler2D _Brick, _Slabs, _Concrete, _Roof, _Metal, _Glass, _Grime;
+            sampler2D _Brick, _Slabs, _Concrete, _Roof, _Metal, _Glass, _Door, _Grime;
             CBUFFER_START(UnityPerMaterial)
                 half4 _Tint;
                 float4 _Weather;
@@ -217,6 +218,7 @@ Shader "Colony/Range"
                     else if (mat == 3) col *= tex2D(_Roof, uv).rgb;
                     else if (mat == 4) col *= tex2D(_Metal, uv).rgb;
                     else if (mat == 5) col *= tex2D(_Glass, uv).rgb;
+                    else if (mat == 10) col *= tex2D(_Door, uv).rgb;
                     else if (mat == 6)
                     {
                         bool wood = col.r > col.b;
@@ -248,7 +250,7 @@ Shader "Colony/Range"
 
                     // Exclude horizontal concrete floor slabs (mat == 1) from vertical XY facade grime projection
                     // so slabs keep full 2D HM10_Slabs texture without 1D horizontal streaks.
-                    if (i.tint.a > 0 && mat != 1 && mat != 5 && mat != 6)
+                    if (i.tint.a > 0 && mat != 1 && mat != 5 && mat != 6 && mat != 10)
                     {
                         float2 w = i.weather;
                         float variation = saturate(_Weather.y * 5);

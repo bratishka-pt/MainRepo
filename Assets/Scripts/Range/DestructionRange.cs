@@ -91,7 +91,7 @@ namespace ColonyPrototype.Range
             Resources.UnloadAsset(mask);
             houseMat.SetTexture("_Grime", grime);
             houseMat.SetTexture("_Brick", Resources.Load<Texture2D>("Range/Brick"));
-            foreach (string key in new[] { "Slabs", "Concrete", "Roof", "Metal", "Glass" })
+            foreach (string key in new[] { "Slabs", "Concrete", "Roof", "Metal", "Glass", "Door" })
                 houseMat.SetTexture("_" + key, Resources.Load<Texture2D>("Range/HM10_" + key));
 
             var floor = NewMaterial(1, Color.white);

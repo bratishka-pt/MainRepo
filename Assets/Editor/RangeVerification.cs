@@ -20,6 +20,25 @@ public static class RangeVerification
     private static double shotTime;
     private static int expected;
 
+    private static void VerifyDoor(object house, string variant)
+    {
+        var model = Field(house, "model");
+        var root = (Transform)Field(house, "root");
+        var material = (Material)Field(range, "houseMat");
+        var door = Resources.Load<Texture2D>("Range/HM10_Door");
+        Check(door != null && material.GetTexture("_Door") == door, variant + " door texture");
+        foreach (string lod in new[] { "near", "far" })
+        {
+            var uv = new System.Collections.Generic.List<Vector4>();
+            ((Mesh)Field(model, lod)).GetUVs(0, uv);
+            Check(uv.FindAll(v => v.z == 10 && v.x >= 0 && v.x <= 1 && v.y >= 0 && v.y <= 1).Count == 4 * 36,
+                variant + " " + lod + " door panel and frame");
+        }
+        var cam = (Camera)Field(range, "camera");
+        cam.transform.SetPositionAndRotation(root.TransformPoint(0, 1.36f, -7.8f), root.rotation);
+        Capture("HM10-door-" + variant);
+    }
+
     private static void VerifyStrength(object house)
     {
         var parts = (Array)Field(Field(house, "model"), "parts");
@@ -169,6 +188,9 @@ public static class RangeVerification
                 Call("NextModel");
                 Call("Place", origin - 18 * Vector3.right, Quaternion.identity);
                 var houses = (IList)Field(range, "houses");
+                VerifyDoor(houses[0], "Worn");
+                VerifyDoor(houses[1], "Standard");
+                cam.transform.SetPositionAndRotation(start, rotation);
                 Check((Vector4)Field(houses[0], "weather") != (Vector4)Field(houses[2], "weather"), "house variation");
                 VerifyStrength(houses[2]);
                 cam.transform.position = start - 18 * Vector3.right;

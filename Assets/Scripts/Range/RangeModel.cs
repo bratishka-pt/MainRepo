@@ -47,6 +47,7 @@ namespace ColonyPrototype.Range
             public byte intactFaces; // 6-bit mask (+X,-X,+Y,-Y,+Z,-Z) of faces touching intact structural neighbors
             public ushort voxel;     // Packed 14-bit cell in 32x16x32 house grid
             public int material, axis, brickId, firstVertex, vertexCount, firstLink, links;
+            public byte detailMaterial; // Shader ID for exported triangles, including detached pieces.
             public bool Structural => axis >= 0 || material == 1 || material == 2 || material == 3;
 
             public float Resistance
@@ -115,7 +116,9 @@ namespace ColonyPrototype.Range
             {
                 ref Part p = ref parts[i];
                 p.box.SetMinMax(ReadVector(reader), ReadVector(reader));
-                p.material = reader.ReadByte();
+                byte surface = reader.ReadByte();
+                p.material = surface == 10 ? 4 : surface; // Painted doors retain steel physics.
+                p.detailMaterial = surface == 0 ? (byte)7 : surface;
                 p.axis = reader.ReadByte() - 1;
                 p.tint = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte());
                 p.role = (Role)reader.ReadByte();
@@ -310,7 +313,7 @@ namespace ColonyPrototype.Range
 
                 if (p.vertexCount > 0)
                 {
-                    int matId = p.material == 0 ? 7 : p.material;
+                    int matId = p.detailMaterial;
                     EnsureCapacity(p.vertexCount, p.vertexCount);
                     for (int j = p.firstVertex; j < p.firstVertex + p.vertexCount; j += 3)
                     {

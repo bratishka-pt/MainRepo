@@ -276,7 +276,7 @@ namespace ColonyPrototype.Range
             }
             else
             {
-                int mat = part.material == 0 ? 7 : part.material;
+                int mat = part.detailMaterial;
                 for (int j = part.firstVertex; j < part.firstVertex + part.vertexCount; j += 3)
                 {
                     Vector3 normal = Vector3.Cross(model.points[j + 1] - model.points[j],
